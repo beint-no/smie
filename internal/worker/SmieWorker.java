@@ -13,9 +13,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class SmieWorker {
     private static URL[] compilerURLs;
+    private static final long START_TIME_MS = System.currentTimeMillis();
+    private static final AtomicLong TOTAL_REQUESTS = new AtomicLong();
     private static final ConcurrentHashMap<String, URLClassLoader> TOOL_CLASSLOADERS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, KspSlotPool> KSP_POOLS = new ConcurrentHashMap<>();
 
@@ -156,12 +159,27 @@ public class SmieWorker {
                     id = asString(req.get("id"));
                     String op = asString(req.get("op"));
                     if (op.isEmpty()) op = "compile";
+                    TOTAL_REQUESTS.incrementAndGet();
 
                     List<Diag> diags = new ArrayList<>();
                     boolean ok;
                     String err = null;
 
                     switch (op) {
+                        case "status" -> {
+                            Runtime rt = Runtime.getRuntime();
+                            long usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024);
+                            long maxMb = rt.maxMemory() / (1024 * 1024);
+                            err = String.format("{\"pid\":%d,\"uptime_ms\":%d,\"requests\":%d,\"heap_used_mb\":%d,\"heap_max_mb\":%d,\"ksp_pools\":%d,\"tool_loaders\":%d}",
+                                    ProcessHandle.current().pid(),
+                                    System.currentTimeMillis() - START_TIME_MS,
+                                    TOTAL_REQUESTS.get(),
+                                    usedMb,
+                                    maxMb,
+                                    KSP_POOLS.size(),
+                                    TOOL_CLASSLOADERS.size());
+                            ok = true;
+                        }
                         case "compile" -> ok = handleCompile(req, slotLocal, diags);
                         case "ksp" -> ok = handleKsp(req, diags);
                         case "vev" -> ok = handleVev(req, diags);
@@ -186,6 +204,20 @@ public class SmieWorker {
                         case "verify_conventions" -> {
                             boolean reqAuth = "true".equalsIgnoreCase(asString(req.get("require_auth")));
                             err = SmieBytecodeTools.verifyBytecodeConventions(asStringList(req.get("inputs")), reqAuth);
+                            ok = err == null;
+                        }
+                        case "verify_module_deps" -> {
+                            err = SmieBytecodeTools.verifyModuleDependencies(asStringList(req.get("specs")));
+                            ok = err == null;
+                        }
+                        case "verify_call_graph" -> {
+                            err = SmieCallGraphVerifier.verify(
+                                    asStringList(req.get("inputs")),
+                                    asStringList(req.get("prefixes")),
+                                    asStringList(req.get("tenant_binders")),
+                                    !"false".equalsIgnoreCase(asString(req.get("forbid_transactional"))),
+                                    !"false".equalsIgnoreCase(asString(req.get("forbid_external_io")))
+                            );
                             ok = err == null;
                         }
                         case "java_exec" -> ok = handleJavaExec(req, diags);

@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"os"
@@ -57,6 +58,11 @@ type TestSuiteResult struct {
 	Failures   []TestFailure       `json:"failures,omitempty"`
 }
 
+type cachedTestSummary struct {
+	Passed  int `json:"passed"`
+	Skipped int `json:"skipped"`
+}
+
 func RunTests(proj *config.Project, opts TestOptions) (*TestSuiteResult, error) {
 	start := time.Now()
 	if opts.Jobs <= 0 {
@@ -83,7 +89,6 @@ func RunTests(proj *config.Project, opts TestOptions) (*TestSuiteResult, error) 
 	}
 
 	// 2. Find modules with test sources
-	var testTargets []string
 	targetFilter := make(map[string]bool)
 	for _, t := range opts.Targets {
 		targetFilter[strings.TrimPrefix(t, ":")] = true
@@ -106,7 +111,6 @@ func RunTests(proj *config.Project, opts TestOptions) (*TestSuiteResult, error) 
 		rs, _ := cache.CollectFiles(m.Dir, m.TestResourceDirs, nil)
 		if len(kt) > 0 || len(jv) > 0 {
 			toTest = append(toTest, testModInfo{mod: m, ktFiles: kt, javaFiles: jv, resFiles: rs})
-			testTargets = append(testTargets, id)
 		}
 	}
 
@@ -131,6 +135,8 @@ func RunTests(proj *config.Project, opts TestOptions) (*TestSuiteResult, error) 
 	}
 
 	store := cache.NewStore()
+	sc := cache.LoadStatCache(proj.RootDir)
+	defer sc.Save()
 	pool := worker.NewPool(proj.Kotlin, proj.Repositories, opts.Jobs)
 	defer pool.Close()
 
@@ -148,22 +154,62 @@ func RunTests(proj *config.Project, opts TestOptions) (*TestSuiteResult, error) 
 
 			mStart := time.Now()
 			m := tm.mod
-			cpJars, _, abiInputs, mavenHashes := graph.ComputeClasspath(
+			// In "test" mode, ComputeClasspath returns FULL transitive runtime dependency cache keys
+			// (NOT just ABI hashes!) so implementation-only edits in upstream dependencies soundly
+			// invalidate and re-run downstream tests!
+			cpJars, _, runtimeDepKeys, mavenHashes := graph.ComputeClasspath(
 				proj, m, buildRes.Modules, &mu, buildRes.Artifacts, buildRes.Closures, "test",
 			)
 
-			// Include test cache key (depends on main JAR + test sources + test classpath + filter)
+			// Wire Kotlin compiler plugins & javac annotation processors identically to main compilation
+			ktArgs := append([]string{}, m.KotlinArgs...)
+			for _, p := range m.Plugins {
+				if coord, ok := graph.PluginArtifactCoord(p, proj.Kotlin); ok {
+					if c, err := maven.ParseCoord(coord); err == nil {
+						if art, ok := buildRes.Artifacts[c.GA()]; ok && art.Path != "" {
+							ktArgs = append(ktArgs, "-Xplugin="+art.Path)
+							mavenHashes[coord] = art.SHA256
+							if strings.EqualFold(p, "spring") || strings.EqualFold(p, "kotlin-spring") {
+								ktArgs = append(ktArgs, "-P", "plugin:org.jetbrains.kotlin.allopen:preset=spring")
+							}
+						}
+					}
+				}
+			}
+
+			var procCp []string
+			var procHashParts []string
+			seenProc := make(map[string]bool)
+			for _, ap := range m.AnnotationProcessors {
+				for _, ga := range buildRes.Closures[ap] {
+					if art, ok := buildRes.Artifacts[ga]; ok && art.Path != "" && !seenProc[art.Path] {
+						seenProc[art.Path] = true
+						procCp = append(procCp, art.Path)
+						procHashParts = append(procHashParts, ga+"="+art.SHA256)
+					}
+				}
+			}
+			sort.Strings(procCp)
+			sort.Strings(procHashParts)
+
 			mainRes := buildRes.Modules[m.ID]
 			mainKey := ""
 			if mainRes != nil {
 				mainKey = mainRes.CacheKey
 			}
 			components := map[string]string{
-				"test_module": m.ID,
-				"main_key":    mainKey,
-				"abi_inputs":  abiInputs,
-				"junit":       junitHash,
-				"filter":      opts.Filter,
+				"v":               "2",
+				"test_module":     m.ID,
+				"main_key":        mainKey,
+				"runtime_deps":    runtimeDepKeys,
+				"junit":           junitHash,
+				"kotlin_args":     strings.Join(ktArgs, "|"),
+				"javac_args":      strings.Join(m.JavacArgs, "|"),
+				"plugins":         strings.Join(m.Plugins, "|"),
+				"ap_cp":           strings.Join(procHashParts, ";"),
+				"test_jvm_args":   strings.Join(m.TestJVMArgs, "|"),
+				"test_workdir":    m.TestWorkingDir,
+				"filter":          opts.Filter,
 			}
 			for k, v := range mavenHashes {
 				components["mvn:"+k] = v
@@ -173,12 +219,16 @@ func RunTests(proj *config.Project, opts TestOptions) (*TestSuiteResult, error) 
 			allFiles = append(allFiles, tm.javaFiles...)
 			allFiles = append(allFiles, tm.resFiles...)
 
-			testKey, err := cache.ComputeKeyWithRelFiles(components, m.Dir, allFiles)
+			testKey, err := sc.ComputeKeyFast(components, m.Dir, allFiles)
 			if err == nil && !opts.NoCache && opts.Filter == "" {
-				if store.HasTestPass(testKey) {
+				if raw, hit := store.GetTestPass(testKey); hit {
+					var cs cachedTestSummary
+					_ = json.Unmarshal(raw, &cs)
 					modResults[i] = &ModuleTestResult{
 						Module:     m.ID,
 						Status:     "cached",
+						Passed:     cs.Passed,
+						Skipped:    cs.Skipped,
 						DurationMs: time.Since(mStart).Milliseconds(),
 					}
 					return
@@ -193,13 +243,14 @@ func RunTests(proj *config.Project, opts TestOptions) (*TestSuiteResult, error) 
 
 			compileCp := append([]string{junitJar}, cpJars...)
 			resp, err := pool.Compile(worker.CompileRequest{
-				KtFiles:    tm.ktFiles,
-				JavaFiles:  tm.javaFiles,
-				Classpath:  compileCp,
-				KotlinArgs: m.KotlinArgs,
-				JavacArgs:  m.JavacArgs,
-				OutDir:     testClassesDir,
-				ModuleName: safeID + "_test",
+				KtFiles:            tm.ktFiles,
+				JavaFiles:          tm.javaFiles,
+				Classpath:          compileCp,
+				ProcessorClasspath: procCp,
+				KotlinArgs:         ktArgs,
+				JavacArgs:          m.JavacArgs,
+				OutDir:             testClassesDir,
+				ModuleName:         safeID + "_test",
 			})
 			if err != nil {
 				modResults[i] = &ModuleTestResult{
@@ -259,7 +310,7 @@ func RunTests(proj *config.Project, opts TestOptions) (*TestSuiteResult, error) 
 				jArgs = append(jArgs, "--include-classname", opts.Filter)
 			}
 
-			cmd := exec.Command("java", jArgs...)
+			cmd := exec.Command(worker.FindJavaTool("java"), jArgs...)
 			if m.TestWorkingDir == "root" {
 				cmd.Dir = proj.RootDir
 			} else {
@@ -276,7 +327,8 @@ func RunTests(proj *config.Project, opts TestOptions) (*TestSuiteResult, error) 
 					errMsg = fmt.Sprintf("%v\n%s", runErr, string(out))
 				}
 			} else if testKey != "" && opts.Filter == "" {
-				_ = store.PutTestPass(testKey, []byte("ok"))
+				raw, _ := json.Marshal(cachedTestSummary{Passed: passed, Skipped: skipped})
+				_ = store.PutTestPass(testKey, raw)
 			}
 
 			modResults[i] = &ModuleTestResult{
@@ -363,10 +415,12 @@ func RunMain(proj *config.Project, moduleID string, extraArgs []string) error {
 			cleanCp = append(cleanCp, j)
 		}
 	}
-	sort.Strings(cleanCp[1:])
+	if len(cleanCp) > 1 {
+		sort.Strings(cleanCp[1:])
+	}
 
-	args := append([]string{"-cp", strings.Join(cleanCp, string(os.PathListSeparator)), m.Main}, extraArgs...)
-	cmd := exec.Command("java", args...)
+	args := append([]string{"--enable-preview", "--enable-native-access=ALL-UNNAMED", "-cp", strings.Join(cleanCp, string(os.PathListSeparator)), m.Main}, extraArgs...)
+	cmd := exec.Command(worker.FindJavaTool("java"), args...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

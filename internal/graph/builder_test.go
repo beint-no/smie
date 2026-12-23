@@ -3,6 +3,7 @@ package graph
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/beint-no/smie/internal/config"
@@ -16,7 +17,6 @@ func TestMultiModuleBuildAndABIAvoidance(t *testing.T) {
 	writeFile(t, filepath.Join(tmp, "smie.toml"), `[workspace]
 name = "test-ws"
 kotlin = "2.5.20-Beta1"
-jvm = "25"
 modules = ["core", "service", "app"]
 `)
 
@@ -193,6 +193,121 @@ object Lib {
 	res, err = Build(proj, BuildOptions{Jobs: 2})
 	if err != nil || !res.OK || res.Built != 2 {
 		t.Fatalf("inline fun body edit MUST invalidate caller: built=%d cached=%d", res.Built, res.Cached)
+	}
+}
+
+func TestPortableLockfileAndStrictConfig(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("SMIE_HOME", filepath.Join(tmp, "smie_home"))
+
+	// 1. Strict config rejects typos/unknown keys immediately
+	writeFile(t, filepath.Join(tmp, "smie.toml"), `[workspace]
+name = "strict-ws"
+kotlin = "2.5.20-Beta1"
+unknown_typo_key = "oops"
+`)
+	if _, err := config.Load(tmp); err == nil || !strings.Contains(err.Error(), "unknown_typo_key") {
+		t.Fatalf("expected unknown_typo_key error, got: %v", err)
+	}
+
+	// 2. Valid workspace produces portable v2 smie.lock with NO absolute machine paths
+	writeFile(t, filepath.Join(tmp, "smie.toml"), `[workspace]
+name = "lock-ws"
+kotlin = "2.5.20-Beta1"
+modules = ["a", "b"]
+`)
+	writeFile(t, filepath.Join(tmp, "a", "src", "main", "kotlin", "A.kt"), "package a\nfun a() = 1\n")
+	writeFile(t, filepath.Join(tmp, "b", "smie.toml"), "deps = [\":a\"]\n")
+	writeFile(t, filepath.Join(tmp, "b", "src", "main", "kotlin", "B.kt"), "package b\nfun b() = a.a() + 1\n")
+
+	proj, err := config.Load(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := Build(proj, BuildOptions{Jobs: 2})
+	if err != nil || !res.OK {
+		t.Fatalf("Build failed: %+v err=%v", res, err)
+	}
+
+	lockBytes, err := os.ReadFile(filepath.Join(tmp, "smie.lock"))
+	if err != nil {
+		t.Fatalf("missing smie.lock: %v", err)
+	}
+	lockText := string(lockBytes)
+	if !strings.Contains(lockText, "format_version = 2") {
+		t.Fatalf("expected format_version = 2 in smie.lock:\n%s", lockText)
+	}
+	if strings.Contains(lockText, "path = ") || strings.Contains(lockText, tmp) {
+		t.Fatalf("smie.lock must NOT contain machine-local absolute paths:\n%s", lockText)
+	}
+
+	// 3. Building a single target subset MUST keep smie.lock byte-identical (no lockfile churn!)
+	resSub, err := Build(proj, BuildOptions{Targets: []string{"a"}, Jobs: 2})
+	if err != nil || !resSub.OK || resSub.Cached != 1 {
+		t.Fatalf("Subset build failed: %+v err=%v", resSub, err)
+	}
+	lockBytes2, _ := os.ReadFile(filepath.Join(tmp, "smie.lock"))
+	if string(lockBytes2) != lockText {
+		t.Fatalf("subset build modified smie.lock!")
+	}
+}
+
+func TestLocalOverrideSubstitution(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("SMIE_HOME", filepath.Join(tmp, "smie_home"))
+
+	// External library checkout: extlib (publishes module "util" under group "no.test.ext")
+	extDir := filepath.Join(tmp, "extlib")
+	writeFile(t, filepath.Join(extDir, "smie.toml"), `[workspace]
+name = "extlib"
+group = "no.test.ext"
+version = "1.0.0"
+kotlin = "2.5.20-Beta1"
+modules = ["util"]
+`)
+	writeFile(t, filepath.Join(extDir, "util", "src", "main", "kotlin", "ExtUtil.kt"), `package ext
+object ExtUtil {
+    fun localOnlyHelper(): String = "from-local-override"
+}
+`)
+
+	// Consumer depends on a real Maven artifact (e.g. slf4j-api) AND overrides it via smie.local.toml
+	consDir := filepath.Join(tmp, "consumer")
+	writeFile(t, filepath.Join(consDir, "smie.toml"), `[workspace]
+name = "consumer"
+kotlin = "2.5.20-Beta1"
+modules = ["app"]
+`)
+	// Override org.slf4j:slf4j-api -> extlib's "util" module? Match by artifact name: let's name extlib module "slf4j-api"!
+	writeFile(t, filepath.Join(extDir, "smie.toml"), `[workspace]
+name = "extlib"
+group = "org.slf4j"
+version = "2.0.17"
+kotlin = "2.5.20-Beta1"
+modules = ["slf4j-api"]
+`)
+	writeFile(t, filepath.Join(extDir, "slf4j-api", "src", "main", "kotlin", "ExtUtil.kt"), `package ext
+object ExtUtil {
+    fun localOnlyHelper(): String = "from-local-override"
+}
+`)
+	writeFile(t, filepath.Join(consDir, "smie.local.toml"), `[overrides]
+"org.slf4j:slf4j-api" = "../extlib"
+`)
+	writeFile(t, filepath.Join(consDir, "app", "smie.toml"), `deps = ["org.slf4j:slf4j-api:2.0.17"]
+`)
+	writeFile(t, filepath.Join(consDir, "app", "src", "main", "kotlin", "UseExt.kt"), `package app
+import ext.ExtUtil
+fun greet(): String = ExtUtil.localOnlyHelper()
+`)
+
+	proj, err := config.Load(consDir)
+	if err != nil {
+		t.Fatalf("Load consumer: %v", err)
+	}
+	res, err := Build(proj, BuildOptions{Jobs: 2})
+	if err != nil || !res.OK {
+		t.Fatalf("Build with local override failed: %+v err=%v", res, err)
 	}
 }
 

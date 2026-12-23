@@ -1,6 +1,9 @@
 package graph
 
 import (
+	"container/heap"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -19,13 +22,14 @@ import (
 )
 
 type BuildOptions struct {
-	Targets     []string
-	Jobs        int
-	RefreshLock bool
-	NoCache     bool
-	IncludeTest bool
-	PackageBoot bool
-	PackageDist bool
+	Targets        []string
+	Jobs           int
+	RefreshLock    bool
+	NoCache        bool
+	IncludeTest    bool
+	PackageBoot    bool
+	PackageDist    bool
+	WriteDevLaunch bool
 }
 
 type ModuleResult struct {
@@ -38,6 +42,7 @@ type ModuleResult struct {
 	CachedJarPath   string              `json:"-"` // immutable content-addressed path for SmieWorker classpath!
 	BootJarPath     string              `json:"boot_jar_path,omitempty"`
 	DistDir         string              `json:"dist_dir,omitempty"`
+	DevLaunchDir    string              `json:"dev_launch_dir,omitempty"`
 	VevManifestPath string              `json:"vev_manifest_path,omitempty"`
 	Diagnostics     []worker.Diagnostic `json:"diagnostics,omitempty"`
 	Error           string              `json:"error,omitempty"`
@@ -56,20 +61,24 @@ type BuildResult struct {
 	Closures    map[string][]string                `json:"-"`
 }
 
-// Build compiles the requested target modules (and their transitive dependencies) in parallel.
-func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
-	start := time.Now()
-	if opts.Jobs <= 0 {
-		opts.Jobs = 8
-	}
+// LastBuildTrace is stored in .smie/last-build.json to power `smie explain <module>`.
+type LastBuildTrace struct {
+	Timestamp time.Time                     `json:"timestamp"`
+	Modules   map[string]LastBuildModRecord `json:"modules"`
+}
 
-	targetOrder, err := resolveSubgraph(proj, opts.Targets, opts.IncludeTest)
-	if err != nil {
-		return nil, err
-	}
+type LastBuildModRecord struct {
+	Status       string `json:"status"`
+	CacheKey     string `json:"cache_key"`
+	PrevCacheKey string `json:"prev_cache_key,omitempty"`
+	ABISHA256    string `json:"abi_sha256"`
+	DurationMs   int64  `json:"duration_ms"`
+}
 
-	// Collect ALL Maven roots across the subgraph + tools (Vev, KSP2, Thim, Riss, Kotlin plugins, Spring Boot loader)
-	resStart := time.Now()
+// CollectWorkspaceMavenRoots collects the complete workspace-wide set of Maven roots
+// (main + test + tools + plugins + Pgway) so smie.lock stays 100% invariant regardless
+// of whether the user builds a single module, runs tests, or builds the entire workspace.
+func CollectWorkspaceMavenRoots(proj *config.Project) ([]string, map[string]string) {
 	rootSet := make(map[string]bool)
 	stdlibCoord := "org.jetbrains.kotlin:kotlin-stdlib:" + proj.Kotlin
 	rootSet[stdlibCoord] = true
@@ -78,8 +87,9 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 	needKSP := false
 	needVev := false
 	needBootLoader := false
+	needPgway := false
 
-	for _, id := range targetOrder {
+	for _, id := range proj.ModuleOrder {
 		m := proj.Modules[id]
 		for _, c := range m.MavenDeps {
 			rootSet[c] = true
@@ -96,21 +106,19 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 		for _, c := range m.AnnotationProcessors {
 			rootSet[c] = true
 		}
-		if opts.IncludeTest {
-			for _, c := range m.TestMavenDeps {
-				rootSet[c] = true
-			}
-			for _, c := range m.TestRuntimeOnlyMaven {
-				rootSet[c] = true
-			}
+		for _, c := range m.TestMavenDeps {
+			rootSet[c] = true
+		}
+		for _, c := range m.TestRuntimeOnlyMaven {
+			rootSet[c] = true
 		}
 		for _, p := range m.Plugins {
-			if coord, ok := pluginArtifactCoord(p, proj.Kotlin); ok {
+			if coord, ok := PluginArtifactCoord(p, proj.Kotlin); ok {
 				pluginCoords[p] = coord
 				rootSet[coord] = true
 			}
 		}
-		if m.Vev != nil && m.Vev.Enabled && proj.Vev != "" {
+		if m.Vev != nil && (m.Vev.Enabled || m.Vev.VerifyTableUsage) && proj.Vev != "" {
 			needVev = true
 		}
 		if m.Thim != nil && m.Thim.Enabled && proj.Thim != "" {
@@ -120,6 +128,9 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 		if m.Riss != nil && m.Riss.Enabled && proj.Riss != "" {
 			needKSP = true
 			rootSet["no.beint.riss:compiler:"+proj.Riss] = true
+		}
+		if m.Pgway != nil && m.Pgway.Enabled && proj.Pgway != "" {
+			needPgway = true
 		}
 		if m.KSP != nil && len(m.KSP.Processors) > 0 {
 			needKSP = true
@@ -157,16 +168,41 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 	if needBootLoader {
 		rootSet["org.springframework.boot:spring-boot-loader-tools:"+proj.SpringBoot] = true
 	}
+	if needPgway {
+		rootSet["no.beint.pgway:core:"+proj.Pgway] = true
+		rootSet["org.postgresql:postgresql:42.7.15"] = true
+	}
 
-	var roots []string
+	roots := make([]string, 0, len(rootSet))
 	for r := range rootSet {
 		roots = append(roots, r)
 	}
 	sort.Strings(roots)
+	return roots, pluginCoords
+}
+
+// Build compiles the requested target modules (and their transitive dependencies) in parallel
+// using a critical-path max-heap priority queue scheduler.
+func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
+	start := time.Now()
+	if opts.Jobs <= 0 {
+		opts.Jobs = 8
+	}
+
+	targetOrder, err := resolveSubgraph(proj, opts.Targets, opts.IncludeTest)
+	if err != nil {
+		return nil, err
+	}
+
+	resStart := time.Now()
+	roots, pluginCoords := CollectWorkspaceMavenRoots(proj)
 
 	artifacts, closures, err := maven.ResolveWithLockfile(proj.RootDir, roots, proj.BOMs, proj.Repositories, opts.RefreshLock)
 	if err != nil {
 		return nil, fmt.Errorf("dependency resolution: %w", err)
+	}
+	if err := ApplyLocalOverrides(proj, artifacts, closures, opts); err != nil {
+		return nil, err
 	}
 	resolveMs := time.Since(resStart).Milliseconds()
 
@@ -177,7 +213,7 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 	pool := worker.NewPool(proj.Kotlin, proj.Repositories, opts.Jobs)
 	defer pool.Close()
 
-	// Build DAG dependencies within targetOrder (ProjectDeps + generator.DependsOnModules)
+	// Build DAG dependencies within targetOrder (ProjectDeps + RuntimeProjectDeps + generator.DependsOnModules)
 	inDegree := make(map[string]int, len(targetOrder))
 	dependents := make(map[string][]string, len(targetOrder))
 	inSubgraph := make(map[string]bool, len(targetOrder))
@@ -198,6 +234,9 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 		for _, dep := range m.ProjectDeps {
 			addEdge(dep)
 		}
+		for _, dep := range m.RuntimeProjectDeps {
+			addEdge(dep)
+		}
 		for _, g := range m.Generators {
 			for _, dep := range g.DependsOnModules {
 				addEdge(dep)
@@ -205,89 +244,110 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 		}
 	}
 
+	// Compute critical-path priority weights (bottleneck modules with heavy dependents or KSP/Vev start FIRST)
+	critWeight := computeCriticalPathWeights(proj, targetOrder, dependents)
+
 	results := make(map[string]*ModuleResult, len(targetOrder))
 	var mu sync.Mutex
 	var failedAny bool
 
-	readyCh := make(chan string, len(targetOrder))
-	doneCh := make(chan string, len(targetOrder))
-
+	pq := &priorityQueue{}
+	heap.Init(pq)
 	for _, id := range targetOrder {
 		if inDegree[id] == 0 {
-			readyCh <- id
+			heap.Push(pq, pqItem{id: id, priority: critWeight[id]})
 		}
 	}
+
+	cond := sync.NewCond(&mu)
+	remaining := len(targetOrder)
 
 	var wg sync.WaitGroup
 	for i := 0; i < opts.Jobs; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for id := range readyCh {
+			for {
 				mu.Lock()
+				for pq.Len() == 0 && remaining > 0 {
+					cond.Wait()
+				}
+				if pq.Len() == 0 && remaining == 0 {
+					mu.Unlock()
+					return
+				}
+				item := heap.Pop(pq).(pqItem)
 				abort := failedAny
 				mu.Unlock()
 
 				var res *ModuleResult
 				if abort {
-					res = &ModuleResult{ID: id, Status: "skipped"}
+					res = &ModuleResult{ID: item.id, Status: "skipped"}
 				} else {
-					res = buildSingleModule(proj, proj.Modules[id], results, &mu, artifacts, closures, pluginCoords, store, sc, pool, opts)
+					res = buildSingleModule(proj, proj.Modules[item.id], results, &mu, artifacts, closures, pluginCoords, store, sc, pool, opts)
 				}
 
 				mu.Lock()
-				results[id] = res
+				results[item.id] = res
 				if res.Status == "failed" {
 					failedAny = true
 				}
+				remaining--
+				for _, nextID := range dependents[item.id] {
+					inDegree[nextID]--
+					if inDegree[nextID] == 0 {
+						heap.Push(pq, pqItem{id: nextID, priority: critWeight[nextID]})
+					}
+				}
+				cond.Broadcast()
 				mu.Unlock()
-				doneCh <- id
 			}
 		}()
 	}
-
-	completed := 0
-	for completed < len(targetOrder) {
-		finishedID := <-doneCh
-		completed++
-		for _, nextID := range dependents[finishedID] {
-			inDegree[nextID]--
-			if inDegree[nextID] == 0 {
-				readyCh <- nextID
-			}
-		}
-	}
-	close(readyCh)
 	wg.Wait()
 
-	// Package Spring Boot BootJar(s) or layered dist if requested
-	if !failedAny && (opts.PackageBoot || opts.PackageDist) {
+	// Package Spring Boot BootJar(s), layered dist, or dev-launch if requested
+	if !failedAny && (opts.PackageBoot || opts.PackageDist || opts.WriteDevLaunch) {
 		for _, id := range targetOrder {
 			m := proj.Modules[id]
-			if m.Type == "spring-boot" || (opts.PackageDist && m.Type == "app") {
-				if opts.PackageBoot && m.Type == "spring-boot" {
-					bootJar, err := packageSpringBootApp(proj, m, results, &mu, artifacts, closures, pool)
-					if err != nil {
-						results[id].Status = "failed"
-						results[id].Error = err.Error()
-						failedAny = true
-					} else {
-						results[id].BootJarPath = bootJar
-					}
+			isApp := m.Type == "spring-boot" || m.Type == "app"
+			if !isApp {
+				continue
+			}
+			if opts.PackageBoot && m.Type == "spring-boot" {
+				bootJar, err := packageSpringBootApp(proj, m, results, &mu, artifacts, closures, store, pool, opts.NoCache)
+				if err != nil {
+					results[id].Status = "failed"
+					results[id].Error = err.Error()
+					failedAny = true
+				} else {
+					results[id].BootJarPath = bootJar
 				}
-				if opts.PackageDist {
-					distDir, err := packageLayeredDistApp(proj, m, results, &mu, artifacts, closures, pool)
-					if err != nil {
-						results[id].Status = "failed"
-						results[id].Error = err.Error()
-						failedAny = true
-					} else {
-						results[id].DistDir = distDir
-					}
+			}
+			if opts.PackageDist {
+				distDir, err := packageLayeredDistApp(proj, m, results, &mu, artifacts, closures, store, pool, opts.NoCache)
+				if err != nil {
+					results[id].Status = "failed"
+					results[id].Error = err.Error()
+					failedAny = true
+				} else {
+					results[id].DistDir = distDir
+				}
+			}
+			if opts.WriteDevLaunch && !opts.PackageBoot && !opts.PackageDist {
+				dlDir, err := prepareDevLaunch(proj, m, results, &mu, artifacts, closures, store, pool, opts.NoCache)
+				if err != nil {
+					results[id].Status = "failed"
+					results[id].Error = err.Error()
+					failedAny = true
+				} else {
+					results[id].DevLaunchDir = dlDir
 				}
 			}
 		}
 	}
+
+	saveLastBuildTrace(proj.RootDir, results)
 
 	out := &BuildResult{
 		OK:          !failedAny,
@@ -309,6 +369,103 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 		}
 	}
 	return out, nil
+}
+
+type pqItem struct {
+	id       string
+	priority int
+}
+
+type priorityQueue []pqItem
+
+func (p priorityQueue) Len() int           { return len(p) }
+func (p priorityQueue) Less(i, j int) bool { return p[i].priority > p[j].priority } // max-heap
+func (p priorityQueue) Swap(i, j int)      { p[i], p[j] = p[j], p[i] }
+func (p *priorityQueue) Push(x any)        { *p = append(*p, x.(pqItem)) }
+func (p *priorityQueue) Pop() any {
+	old := *p
+	n := len(old)
+	item := old[n-1]
+	*p = old[:n-1]
+	return item
+}
+
+func computeCriticalPathWeights(proj *config.Project, order []string, dependents map[string][]string) map[string]int {
+	memo := make(map[string]int, len(order))
+	var dfs func(id string) int
+	dfs = func(id string) int {
+		if v, ok := memo[id]; ok {
+			return v
+		}
+		m := proj.Modules[id]
+		cost := 10
+		if m != nil {
+			if (m.Thim != nil && m.Thim.Enabled) || (m.Riss != nil && m.Riss.Enabled) || (m.KSP != nil && len(m.KSP.Processors) > 0) {
+				cost += 120
+			}
+			if m.Vev != nil && m.Vev.Enabled {
+				cost += 30
+			}
+			if m.Type == "spring-boot" {
+				cost += 40
+			}
+		}
+		maxChild := 0
+		fanout := len(dependents[id])
+		for _, child := range dependents[id] {
+			if cw := dfs(child); cw > maxChild {
+				maxChild = cw
+			}
+		}
+		total := cost + maxChild + fanout*5
+		memo[id] = total
+		return total
+	}
+	for _, id := range order {
+		dfs(id)
+	}
+	return memo
+}
+
+func saveLastBuildTrace(rootDir string, results map[string]*ModuleResult) {
+	tracePath := filepath.Join(rootDir, ".smie", "last-build.json")
+	prev := LastBuildTrace{Modules: map[string]LastBuildModRecord{}}
+	if b, err := os.ReadFile(tracePath); err == nil {
+		_ = json.Unmarshal(b, &prev)
+		if prev.Modules == nil {
+			prev.Modules = map[string]LastBuildModRecord{}
+		}
+	}
+	next := LastBuildTrace{
+		Timestamp: time.Now().UTC(),
+		Modules:   make(map[string]LastBuildModRecord, len(prev.Modules)+len(results)),
+	}
+	for id, rec := range prev.Modules {
+		next.Modules[id] = rec
+	}
+	for id, mr := range results {
+		if mr == nil || mr.CacheKey == "" {
+			continue
+		}
+		prevKey := prev.Modules[id].CacheKey
+		if prevKey == mr.CacheKey {
+			prevKey = prev.Modules[id].PrevCacheKey
+		}
+		next.Modules[id] = LastBuildModRecord{
+			Status:       mr.Status,
+			CacheKey:     mr.CacheKey,
+			PrevCacheKey: prevKey,
+			ABISHA256:    mr.ABISHA256,
+			DurationMs:   mr.DurationMs,
+		}
+	}
+	_ = os.MkdirAll(filepath.Dir(tracePath), 0o755)
+	if data, err := json.MarshalIndent(next, "", "  "); err == nil {
+		tmp := fmt.Sprintf("%s.tmp.%d", tracePath, time.Now().UnixNano())
+		if os.WriteFile(tmp, data, 0o644) == nil {
+			_ = os.Rename(tmp, tracePath)
+		}
+	}
 }
 
 func buildSingleModule(
@@ -399,7 +556,6 @@ func buildSingleModule(
 		files, _ := cache.CollectFiles(d, []string{"."}, []string{".java"})
 		javaFiles = append(javaFiles, files...)
 	}
-	// Also scan SrcDirs for mixed .kt/.java files in case a .java sits in src/main/kotlin or vice versa
 	for _, sd := range m.SrcDirs {
 		abs := filepath.Join(m.Dir, sd)
 		if strings.Contains(sd, "kotlin") {
@@ -573,6 +729,41 @@ func buildSingleModule(
 	}
 }
 
+func ensureSpringIndex(
+	proj *config.Project,
+	m *config.Module,
+	appRes *ModuleResult,
+	projJars []string,
+	runtimeKeys string,
+	store *cache.Store,
+	pool *worker.Pool,
+	noCache bool,
+) (string, string, error) {
+	if m.Type != "spring-boot" || (m.SpringBoot != nil && !config.BoolVal(m.SpringBoot.SpringComponentsIndex, true)) {
+		return "", "", nil
+	}
+	springIdxPath := filepath.Join(proj.RootDir, ".smie", "spring-index", safeName(m.ID), "META-INF", "spring.components")
+	h := sha256.New()
+	h.Write([]byte("spring-index:v1\n"))
+	h.Write([]byte("app=" + appRes.CacheKey + "\n"))
+	h.Write([]byte("deps=" + runtimeKeys + "\n"))
+	idxKey := hex.EncodeToString(h.Sum(nil))
+
+	if !noCache && store.GetBlob(idxKey, "spring.components", springIdxPath) {
+		return springIdxPath, idxKey, nil
+	}
+	allProjectJars := append([]string{appRes.JarPath}, projJars...)
+	resp, err := pool.GenerateSpringIndex(allProjectJars, springIdxPath)
+	if err != nil {
+		return "", "", fmt.Errorf("generate spring.components: %w", err)
+	}
+	if !resp.OK {
+		return "", "", fmt.Errorf("generate spring.components: %s", formatRespError(resp))
+	}
+	_ = store.PutBlob(idxKey, "spring.components", springIdxPath)
+	return springIdxPath, idxKey, nil
+}
+
 func packageSpringBootApp(
 	proj *config.Project,
 	m *config.Module,
@@ -580,7 +771,9 @@ func packageSpringBootApp(
 	mu *sync.Mutex,
 	artifacts map[string]*maven.ResolvedArtifact,
 	closures map[string][]string,
+	store *cache.Store,
 	pool *worker.Pool,
+	noCache bool,
 ) (string, error) {
 	appRes := results[m.ID]
 	if appRes == nil || appRes.JarPath == "" {
@@ -590,7 +783,6 @@ func packageSpringBootApp(
 		return "", fmt.Errorf("spring-boot app %s has no main class configured", m.ID)
 	}
 
-	// Find spring-boot-loader-tools JAR
 	loaderToolsJar := ""
 	if art, ok := artifacts["org.springframework.boot:spring-boot-loader-tools"]; ok {
 		loaderToolsJar = art.Path
@@ -599,21 +791,11 @@ func packageSpringBootApp(
 		return "", fmt.Errorf("spring-boot-loader-tools:%s not resolved", proj.SpringBoot)
 	}
 
-	// Collect all project JARs + runtime classpath JARs (no test deps!)
-	runtimeJars, projJars, _, _ := ComputeClasspath(proj, m, results, mu, artifacts, closures, "runtime")
-	allProjectJars := append([]string{appRes.JarPath}, projJars...)
+	runtimeJars, projJars, runtimeKeys, _ := ComputeClasspath(proj, m, results, mu, artifacts, closures, "runtime")
 
-	// Generate META-INF/spring.components across all project JARs
-	springIdxPath := ""
-	if m.SpringBoot == nil || config.BoolVal(m.SpringBoot.SpringComponentsIndex, true) {
-		springIdxPath = filepath.Join(proj.RootDir, ".smie", "spring-index", safeName(m.ID), "META-INF", "spring.components")
-		resp, err := pool.GenerateSpringIndex(allProjectJars, springIdxPath)
-		if err != nil {
-			return "", fmt.Errorf("generate spring.components: %w", err)
-		}
-		if !resp.OK {
-			return "", fmt.Errorf("generate spring.components: %s", formatRespError(resp))
-		}
+	springIdxPath, _, err := ensureSpringIndex(proj, m, appRes, projJars, runtimeKeys, store, pool, noCache)
+	if err != nil {
+		return "", err
 	}
 
 	bootJarPath := filepath.Join(proj.RootDir, ".smie", "out", safeName(m.ID)+"-boot.jar")
@@ -631,7 +813,6 @@ func packageSpringBootApp(
 		return "", err
 	}
 
-	// Also write dev-launch files (compatible with reai/dev-tools/app.py)
 	writeDevLaunch(proj, m, appRes.JarPath, springIdxPath, runtimeJars)
 	return bootJarPath, nil
 }
@@ -643,7 +824,9 @@ func packageLayeredDistApp(
 	mu *sync.Mutex,
 	artifacts map[string]*maven.ResolvedArtifact,
 	closures map[string][]string,
+	store *cache.Store,
 	pool *worker.Pool,
+	noCache bool,
 ) (string, error) {
 	appRes := results[m.ID]
 	if appRes == nil || appRes.JarPath == "" {
@@ -653,7 +836,7 @@ func packageLayeredDistApp(
 		return "", fmt.Errorf("app %s has no main class configured", m.ID)
 	}
 
-	runtimeJars, projJars, _, _ := ComputeClasspath(proj, m, results, mu, artifacts, closures, "runtime")
+	runtimeJars, projJars, runtimeKeys, mavenHashes := ComputeClasspath(proj, m, results, mu, artifacts, closures, "runtime")
 	projSet := make(map[string]bool, len(projJars)+1)
 	projSet[appRes.JarPath] = true
 	for _, pj := range projJars {
@@ -666,22 +849,28 @@ func packageLayeredDistApp(
 		}
 	}
 
-	springIdxPath := ""
-	if m.Type == "spring-boot" && (m.SpringBoot == nil || config.BoolVal(m.SpringBoot.SpringComponentsIndex, true)) {
-		allProjectJars := append([]string{appRes.JarPath}, projJars...)
-		springIdxPath = filepath.Join(proj.RootDir, ".smie", "spring-index", safeName(m.ID), "META-INF", "spring.components")
-		resp, err := pool.GenerateSpringIndex(allProjectJars, springIdxPath)
-		if err != nil {
-			return "", fmt.Errorf("generate spring.components: %w", err)
-		}
-		if !resp.OK {
-			return "", fmt.Errorf("generate spring.components: %s", formatRespError(resp))
-		}
+	springIdxPath, springIdxKey, err := ensureSpringIndex(proj, m, appRes, projJars, runtimeKeys, store, pool, noCache)
+	if err != nil {
+		return "", err
+	}
+
+	distKey := ""
+	if !noCache {
+		dh := sha256.New()
+		dh.Write([]byte("dist:v1\n"))
+		dh.Write([]byte("app=" + appRes.CacheKey + "\n"))
+		dh.Write([]byte("main=" + m.Main + "\n"))
+		dh.Write([]byte("ver=" + proj.Version + "\n"))
+		dh.Write([]byte("sidx=" + springIdxKey + "\n"))
+		dh.Write([]byte("proj=" + runtimeKeys + "\n"))
+		dh.Write([]byte("mvn=" + mavenHashesString(mavenHashes) + "\n"))
+		distKey = hex.EncodeToString(dh.Sum(nil))
 	}
 
 	distDir := filepath.Join(proj.RootDir, ".smie", "dist", safeName(m.ID))
 	if err := worker.PackageLayeredDist(
 		distDir,
+		distKey,
 		m.ID,
 		proj.Version,
 		m.Main,
@@ -698,14 +887,39 @@ func packageLayeredDistApp(
 	return distDir, nil
 }
 
-func writeDevLaunch(proj *config.Project, m *config.Module, appJar, springIdxPath string, runtimeJars []string) {
+func prepareDevLaunch(
+	proj *config.Project,
+	m *config.Module,
+	results map[string]*ModuleResult,
+	mu *sync.Mutex,
+	artifacts map[string]*maven.ResolvedArtifact,
+	closures map[string][]string,
+	store *cache.Store,
+	pool *worker.Pool,
+	noCache bool,
+) (string, error) {
+	appRes := results[m.ID]
+	if appRes == nil || appRes.JarPath == "" {
+		return "", fmt.Errorf("app %s has no compiled JAR", m.ID)
+	}
+	if m.Main == "" {
+		return "", fmt.Errorf("app %s has no main class configured", m.ID)
+	}
+	runtimeJars, projJars, runtimeKeys, _ := ComputeClasspath(proj, m, results, mu, artifacts, closures, "runtime")
+	springIdxPath, _, err := ensureSpringIndex(proj, m, appRes, projJars, runtimeKeys, store, pool, noCache)
+	if err != nil {
+		return "", err
+	}
+	return writeDevLaunch(proj, m, appRes.JarPath, springIdxPath, runtimeJars), nil
+}
+
+func writeDevLaunch(proj *config.Project, m *config.Module, appJar, springIdxPath string, runtimeJars []string) string {
 	dir := filepath.Join(proj.RootDir, ".smie", "dev-launch", safeName(m.ID))
 	_ = os.MkdirAll(dir, 0o755)
 	var cp []string
 	if springIdxPath != "" {
 		cp = append(cp, filepath.Dir(filepath.Dir(springIdxPath)))
 	}
-	// Put module's source resources first for live dev reload
 	for _, rd := range m.ResourceDirs {
 		abs := filepath.Join(m.Dir, rd)
 		if info, err := os.Stat(abs); err == nil && info.IsDir() {
@@ -739,15 +953,18 @@ func writeDevLaunch(proj *config.Project, m *config.Module, appJar, springIdxPat
 	launchMeta := map[string]any{
 		"java":        worker.FindJavaTool("java"),
 		"environment": env,
-		"directory":   m.Dir,
+		"directory":   proj.RootDir,
 	}
 	if b, err := json.MarshalIndent(launchMeta, "", "  "); err == nil {
 		_ = os.WriteFile(filepath.Join(dir, "launch.json"), b, 0o644)
 	}
+	return dir
 }
 
-// ComputeClasspath gathers all JARs, project dependency JARs, ABI inputs, and Maven hashes.
+// ComputeClasspath gathers all JARs, project dependency JARs, upstream fingerprint string, and Maven hashes.
 // mode must be "compile", "runtime", or "test".
+//   - "compile": returns ABI hashes for upstream project deps (impl-only edits do not invalidate downstream compilation).
+//   - "runtime" / "test": returns FULL cache keys for all transitive runtime project deps (impl-only edits soundly invalidate tests & dist!).
 func ComputeClasspath(
 	proj *config.Project,
 	m *config.Module,
@@ -756,10 +973,10 @@ func ComputeClasspath(
 	artifacts map[string]*maven.ResolvedArtifact,
 	closures map[string][]string,
 	mode string,
-) (jars []string, projectDepJars []string, abiInputs string, mavenHashes map[string]string) {
+) (jars []string, projectDepJars []string, depKeys string, mavenHashes map[string]string) {
 	seenJars := make(map[string]bool)
 	mavenHashes = make(map[string]string)
-	var abiParts []string
+	var keyParts []string
 	isRuntime := mode == "runtime" || mode == "test"
 	isTest := mode == "test"
 
@@ -816,6 +1033,9 @@ func ComputeClasspath(
 	}
 
 	projQueue := append([]string{}, m.ProjectDeps...)
+	if isRuntime {
+		projQueue = append(projQueue, m.RuntimeProjectDeps...)
+	}
 	if isTest {
 		projQueue = append([]string{m.ID}, projQueue...)
 		projQueue = append(projQueue, m.TestProjectDeps...)
@@ -833,8 +1053,6 @@ func ComputeClasspath(
 		res := results[pid]
 		mu.Unlock()
 		if res != nil && res.JarPath != "" {
-			// For compile/KSP classpaths, pass the immutable content-addressed CAS JAR path so
-			// K2JVMCompiler's FastJarFileSystem can never see stale overwritten JARs and shares mmap caches across worktrees!
 			cpPath := res.JarPath
 			if mode != "runtime" && res.CachedJarPath != "" {
 				cpPath = res.CachedJarPath
@@ -846,12 +1064,21 @@ func ComputeClasspath(
 					projectDepJars = append(projectDepJars, cpPath)
 				}
 			}
-			abiParts = append(abiParts, pid+"="+res.ABISHA256)
+			if isRuntime {
+				ck := res.CacheKey
+				if ck == "" {
+					ck = res.ABISHA256
+				}
+				keyParts = append(keyParts, pid+"="+ck)
+			} else {
+				keyParts = append(keyParts, pid+"="+res.ABISHA256)
+			}
 		}
 
 		if pm, ok := proj.Modules[pid]; ok {
 			if isRuntime {
 				projQueue = append(projQueue, pm.ProjectDeps...)
+				projQueue = append(projQueue, pm.RuntimeProjectDeps...)
 				for _, c := range pm.MavenDeps {
 					addMavenRoot(c)
 				}
@@ -867,9 +1094,9 @@ func ComputeClasspath(
 		}
 	}
 
-	sort.Strings(abiParts)
+	sort.Strings(keyParts)
 	sort.Strings(projectDepJars)
-	return jars, projectDepJars, strings.Join(abiParts, ";"), mavenHashes
+	return jars, projectDepJars, strings.Join(keyParts, ";"), mavenHashes
 }
 
 func mavenHashesString(m map[string]string) string {
@@ -888,7 +1115,7 @@ func mavenHashesString(m map[string]string) string {
 	return sb.String()
 }
 
-func pluginArtifactCoord(name, kotlinVer string) (string, bool) {
+func PluginArtifactCoord(name, kotlinVer string) (string, bool) {
 	switch strings.ToLower(name) {
 	case "spring", "allopen", "kotlin-spring", "kotlin-allopen":
 		return "org.jetbrains.kotlin:kotlin-allopen-compiler-plugin-embeddable:" + kotlinVer, true
@@ -942,6 +1169,11 @@ func resolveSubgraph(proj *config.Project, targets []string, includeTest bool) (
 		}
 		stack[id] = true
 		for _, dep := range m.ProjectDeps {
+			if err := visit(dep, stack); err != nil {
+				return err
+			}
+		}
+		for _, dep := range m.RuntimeProjectDeps {
 			if err := visit(dep, stack); err != nil {
 				return err
 			}
@@ -1004,6 +1236,9 @@ func AffectedModules(proj *config.Project, changedFiles []string) []string {
 	revDeps := make(map[string][]string)
 	for _, id := range proj.ModuleOrder {
 		for _, dep := range proj.Modules[id].ProjectDeps {
+			revDeps[dep] = append(revDeps[dep], id)
+		}
+		for _, dep := range proj.Modules[id].RuntimeProjectDeps {
 			revDeps[dep] = append(revDeps[dep], id)
 		}
 	}

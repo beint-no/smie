@@ -198,6 +198,60 @@ func (s *Store) GetTestPass(key string) ([]byte, bool) {
 	return b, true
 }
 
+// GetMeta reads the stored EntryMeta for a cached build key (used by `smie explain`).
+func (s *Store) GetMeta(key string) (*EntryMeta, bool) {
+	if len(key) < 2 {
+		return nil, false
+	}
+	b, err := os.ReadFile(s.MetaPath(key))
+	if err != nil {
+		return nil, false
+	}
+	var m EntryMeta
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, false
+	}
+	return &m, true
+}
+
+// BlobPath returns the CAS path for an arbitrary named blob (e.g. spring.components, check results).
+func (s *Store) BlobPath(key, name string) string {
+	return filepath.Join(s.Dir, key[:2], key, name)
+}
+
+func (s *Store) GetBlob(key, name, destPath string) bool {
+	if len(key) < 2 {
+		return false
+	}
+	src := s.BlobPath(key, name)
+	if _, err := os.Stat(src); err != nil {
+		return false
+	}
+	stamp := destPath + ".key"
+	if cur, err := os.ReadFile(stamp); err == nil && string(cur) == key {
+		if _, err := os.Stat(destPath); err == nil {
+			return true
+		}
+	}
+	if err := copyFile(src, destPath); err != nil {
+		return false
+	}
+	_ = os.WriteFile(stamp, []byte(key), 0o644)
+	return true
+}
+
+func (s *Store) PutBlob(key, name, srcPath string) error {
+	if len(key) < 2 {
+		return fmt.Errorf("invalid cache key")
+	}
+	dst := s.BlobPath(key, name)
+	if err := copyFile(srcPath, dst); err != nil {
+		return err
+	}
+	_ = os.WriteFile(srcPath+".key", []byte(key), 0o644)
+	return nil
+}
+
 // DirPath returns the CAS directory path for cached generated trees (Vev, KSP2, generators).
 func (s *Store) DirPath(key string) string {
 	return filepath.Join(s.Dir, key[:2], key, "tree")

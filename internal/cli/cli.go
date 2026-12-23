@@ -8,8 +8,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
+	"time"
 
+	"github.com/beint-no/smie/internal/cache"
 	"github.com/beint-no/smie/internal/checks"
 	"github.com/beint-no/smie/internal/config"
 	"github.com/beint-no/smie/internal/graph"
@@ -20,7 +23,15 @@ import (
 	"github.com/beint-no/smie/internal/worker"
 )
 
-var Version = "1.0.0"
+var Version = "1.1.0"
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
 
 func Run(args []string) int {
 	if len(args) == 0 {
@@ -33,17 +44,29 @@ func Run(args []string) int {
 
 	switch sub {
 	case "build", "b":
-		return cmdBuild(rest, false, false)
+		return cmdBuild(rest, false, false, false)
 	case "dist":
-		return cmdBuild(rest, false, true)
+		return cmdBuild(rest, false, true, false)
 	case "boot-jar", "package":
-		return cmdBuild(rest, true, false)
+		return cmdBuild(rest, true, false, false)
+	case "dev-launch":
+		return cmdBuild(rest, false, false, true)
 	case "check", "c":
 		return cmdCheck(rest)
 	case "test", "t":
 		return cmdTest(rest)
 	case "run", "r":
 		return cmdRun(rest)
+	case "explain":
+		return cmdExplain(rest)
+	case "doctor":
+		return cmdDoctor(rest)
+	case "cache":
+		return cmdCache(rest)
+	case "publish":
+		return cmdPublish(rest)
+	case "bundle":
+		return cmdBundle(rest)
 	case "graph":
 		return cmdGraph(rest)
 	case "affected":
@@ -79,28 +102,36 @@ Usage:
 
 Commands:
   build, b        Compile modules and package JARs (use --dist or --boot)
-  dist            Build and assemble fast layered distribution (Docker/jlink-ready, ~30ms)
+  dist            Build and assemble fast layered distribution (Docker/jlink-ready)
+  dev-launch      Build and write dev-launch args/metadata (.smie/dev-launch/<mod>/)
   boot-jar        Build modules and package executable Spring Boot BootJar(s)
-  check, c        Build and run verification checks (Vev, Pgway, conventions, image resources)
-  test, t         Compile and run JUnit 5 tests (cached per module)
+  check, c        Build and run all verification gates (Vev, Pgway, conventions, module-deps, AgentsAPI)
+  test, t         Compile and run JUnit 5 tests (soundly cached per module)
   run, r          Build and run a module's main class
+  explain         Explain why a module rebuilt or hit cache in the last build
+  doctor          Check JDK 27, PostgreSQL 19, worker, cache, smie.toml, and smie.lock health
+  cache           Inspect or prune the global CAS cache (smie cache stats | gc)
+  publish         Publish library modules to ~/.m2/repository and ~/.smie/repo (--local)
+  bundle          Create a Maven Central Portal upload ZIP bundle (--out, --sign)
   graph           Print the module dependency graph
   affected        List modules affected by git changes
   init            Create a new smie.toml in the current directory
-  import-gradle   Convert Gradle build files (reai, eteo, libraries) to smie.toml
+  import-gradle   Convert Gradle build files (reai, utin, eteo, libraries) to smie.toml
   clean           Remove build outputs (.smie/)
-  worker stop     Stop the shared stateless compiler worker
+  worker          Inspect or stop the shared stateless compiler worker (status | stop)
   pg stop         Stop the shared PostgreSQL 19 build cluster
   version         Print smie version
 
 Common flags (may appear before or after targets):
-  --json          Emit structured JSON output (agent-friendly)
-  -j, --jobs N    Parallelism (default: CPU count, max 12)
-  --boot          Package Spring Boot executable JAR(s)
-  --no-cache      Bypass local APFS/CAS build cache
-  --no-daemon     Use ephemeral compiler JVM instead of shared stateless worker
-  --refresh       Refresh Maven dependencies and smie.lock
-  --affected      Only build/test modules affected by git changes
+  --json               Emit structured JSON output (agent-friendly)
+  -j, --jobs N         Parallelism (default: CPU count)
+  --override G=PATH    Substitute local checkout for Maven group/artifact (repeatable)
+  --boot               Package Spring Boot executable JAR(s)
+  --dist               Assemble layered distribution (Docker/jlink-ready)
+  --no-cache           Bypass local APFS/CAS build cache
+  --no-daemon          Use ephemeral compiler JVM instead of shared stateless worker
+  --refresh            Refresh Maven dependencies and portable smie.lock
+  --affected           Only build/test modules affected by git changes
 `)
 }
 
@@ -112,7 +143,6 @@ func defaultJobs() int {
 	return n
 }
 
-// reorderFlags moves flags before positional args so `smie build web-app --json` works seamlessly.
 func reorderFlags(args []string, valueFlags map[string]bool) []string {
 	var flags, pos []string
 	for i := 0; i < len(args); i++ {
@@ -135,8 +165,25 @@ func reorderFlags(args []string, valueFlags map[string]bool) []string {
 	return append(flags, pos...)
 }
 
-func cmdBuild(args []string, forceBoot, forceDist bool) int {
-	args = reorderFlags(args, map[string]bool{"j": true, "jobs": true, "base": true})
+func applyOverrideFlags(proj *config.Project, rawOverrides []string) error {
+	if len(rawOverrides) == 0 {
+		return nil
+	}
+	if proj.Overrides == nil {
+		proj.Overrides = make(map[string]string)
+	}
+	for _, spec := range rawOverrides {
+		k, v, ok := strings.Cut(spec, "=")
+		if !ok || strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
+			return fmt.Errorf("invalid --override %q (expected group=../path)", spec)
+		}
+		proj.Overrides[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	return nil
+}
+
+func cmdBuild(args []string, forceBoot, forceDist, forceDevLaunch bool) int {
+	args = reorderFlags(args, map[string]bool{"j": true, "jobs": true, "base": true, "override": true})
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
 	jsonOut := fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "JSON output")
 	jobs := fs.Int("j", defaultJobs(), "parallel jobs")
@@ -146,8 +193,11 @@ func cmdBuild(args []string, forceBoot, forceDist bool) int {
 	refresh := fs.Bool("refresh", false, "refresh smie.lock")
 	boot := fs.Bool("boot", forceBoot, "package Spring Boot BootJar")
 	dist := fs.Bool("dist", forceDist, "assemble layered distribution (Docker/jlink-ready)")
+	devLaunch := fs.Bool("dev-launch", forceDevLaunch, "write dev-launch metadata")
 	affected := fs.Bool("affected", false, "only build git-affected modules")
 	baseRef := fs.String("base", "HEAD", "git base ref for --affected")
+	var overrides stringSliceFlag
+	fs.Var(&overrides, "override", "local override group=../path")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -157,6 +207,9 @@ func cmdBuild(args []string, forceBoot, forceDist bool) int {
 
 	proj, err := loadProject()
 	if err != nil {
+		return fail(*jsonOut, err)
+	}
+	if err := applyOverrideFlags(proj, overrides); err != nil {
 		return fail(*jsonOut, err)
 	}
 
@@ -178,12 +231,13 @@ func cmdBuild(args []string, forceBoot, forceDist bool) int {
 	}
 
 	res, err := graph.Build(proj, graph.BuildOptions{
-		Targets:     targets,
-		Jobs:        *jobs,
-		NoCache:     *noCache,
-		RefreshLock: *refresh,
-		PackageBoot: *boot || forceBoot,
-		PackageDist: *dist || forceDist,
+		Targets:        targets,
+		Jobs:           *jobs,
+		NoCache:        *noCache,
+		RefreshLock:    *refresh,
+		PackageBoot:    *boot || forceBoot,
+		PackageDist:    *dist || forceDist,
+		WriteDevLaunch: *devLaunch || forceDevLaunch,
 	})
 	if err != nil {
 		return fail(*jsonOut, err)
@@ -209,6 +263,9 @@ func cmdBuild(args []string, forceBoot, forceDist bool) int {
 				if mr.DistDir != "" {
 					fmt.Printf("DIST %s -> %s\n", id, mr.DistDir)
 				}
+				if mr.DevLaunchDir != "" {
+					fmt.Printf("DEV  %s -> %s\n", id, mr.DevLaunchDir)
+				}
 			}
 		}
 		status := "OK"
@@ -226,12 +283,15 @@ func cmdBuild(args []string, forceBoot, forceDist bool) int {
 }
 
 func cmdCheck(args []string) int {
-	args = reorderFlags(args, map[string]bool{"j": true, "jobs": true})
+	args = reorderFlags(args, map[string]bool{"j": true, "jobs": true, "override": true})
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	jsonOut := fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "JSON output")
 	jobs := fs.Int("j", defaultJobs(), "parallel jobs")
 	fs.IntVar(jobs, "jobs", defaultJobs(), "parallel jobs")
-	noCache := fs.Bool("no-cache", false, "bypass build cache")
+	noCache := fs.Bool("no-cache", false, "bypass build and check caches")
+	refresh := fs.Bool("refresh", false, "refresh smie.lock")
+	var overrides stringSliceFlag
+	fs.Var(&overrides, "override", "local override group=../path")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -240,11 +300,15 @@ func cmdCheck(args []string) int {
 	if err != nil {
 		return fail(*jsonOut, err)
 	}
+	if err := applyOverrideFlags(proj, overrides); err != nil {
+		return fail(*jsonOut, err)
+	}
 
 	buildRes, err := graph.Build(proj, graph.BuildOptions{
-		Targets: fs.Args(),
-		Jobs:    *jobs,
-		NoCache: *noCache,
+		Targets:     fs.Args(),
+		Jobs:        *jobs,
+		NoCache:     *noCache,
+		RefreshLock: *refresh,
 	})
 	if err != nil {
 		return fail(*jsonOut, err)
@@ -253,12 +317,18 @@ func cmdCheck(args []string) int {
 		if *jsonOut {
 			printJSON(buildRes)
 		} else {
+			for _, id := range buildRes.ModuleOrder {
+				mr := buildRes.Modules[id]
+				if mr.Status == "failed" {
+					fmt.Fprintf(os.Stderr, "FAIL %s: %s\n", id, mr.Error)
+				}
+			}
 			fmt.Fprintf(os.Stderr, "build failed; skipping checks\n")
 		}
 		return 1
 	}
 
-	chkRes, err := checks.RunAll(proj, buildRes, *jobs)
+	chkRes, err := checks.RunAll(proj, buildRes, *jobs, *noCache)
 	if err != nil {
 		return fail(*jsonOut, err)
 	}
@@ -285,7 +355,7 @@ func cmdCheck(args []string) int {
 }
 
 func cmdTest(args []string) int {
-	args = reorderFlags(args, map[string]bool{"j": true, "jobs": true, "filter": true, "base": true})
+	args = reorderFlags(args, map[string]bool{"j": true, "jobs": true, "filter": true, "base": true, "override": true})
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	jsonOut := fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "JSON output")
 	jobs := fs.Int("j", defaultJobs(), "parallel jobs")
@@ -296,6 +366,8 @@ func cmdTest(args []string) int {
 	filter := fs.String("filter", "", "test classname regex filter")
 	affected := fs.Bool("affected", false, "only test git-affected modules")
 	baseRef := fs.String("base", "HEAD", "git base ref for --affected")
+	var overrides stringSliceFlag
+	fs.Var(&overrides, "override", "local override group=../path")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -305,6 +377,9 @@ func cmdTest(args []string) int {
 
 	proj, err := loadProject()
 	if err != nil {
+		return fail(*jsonOut, err)
+	}
+	if err := applyOverrideFlags(proj, overrides); err != nil {
 		return fail(*jsonOut, err)
 	}
 
@@ -364,6 +439,378 @@ func cmdTest(args []string) int {
 	return 0
 }
 
+func cmdExplain(args []string) int {
+	args = reorderFlags(args, map[string]bool{})
+	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
+	jsonOut := fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "JSON output")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	proj, err := loadProject()
+	if err != nil {
+		return fail(*jsonOut, err)
+	}
+	tracePath := filepath.Join(proj.RootDir, ".smie", "last-build.json")
+	raw, err := os.ReadFile(tracePath)
+	if err != nil {
+		return fail(*jsonOut, fmt.Errorf("no build trace found (%s); run `smie build` first", tracePath))
+	}
+	var trace graph.LastBuildTrace
+	if err := json.Unmarshal(raw, &trace); err != nil {
+		return fail(*jsonOut, err)
+	}
+
+	modID := ""
+	if fs.NArg() > 0 {
+		modID = strings.TrimPrefix(fs.Arg(0), ":")
+	} else {
+		// Pick first module that was built (not cached) in the last build
+		var ids []string
+		for id := range trace.Modules {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			if trace.Modules[id].Status == "built" {
+				modID = id
+				break
+			}
+		}
+		if modID == "" && len(ids) > 0 {
+			modID = ids[0]
+		}
+	}
+	rec, ok := trace.Modules[modID]
+	if !ok {
+		return fail(*jsonOut, fmt.Errorf("module %q not found in last build trace", modID))
+	}
+
+	store := cache.NewStore()
+	curMeta, _ := store.GetMeta(rec.CacheKey)
+	var prevMeta *cache.EntryMeta
+	if rec.PrevCacheKey != "" {
+		prevMeta, _ = store.GetMeta(rec.PrevCacheKey)
+	}
+
+	type compDiff struct {
+		Component string `json:"component"`
+		Previous  string `json:"previous"`
+		Current   string `json:"current"`
+	}
+	var diffs []compDiff
+	if curMeta != nil && prevMeta != nil {
+		keys := make(map[string]bool)
+		for k := range curMeta.Components {
+			keys[k] = true
+		}
+		for k := range prevMeta.Components {
+			keys[k] = true
+		}
+		var sorted []string
+		for k := range keys {
+			sorted = append(sorted, k)
+		}
+		sort.Strings(sorted)
+		for _, k := range sorted {
+			if prevMeta.Components[k] != curMeta.Components[k] {
+				diffs = append(diffs, compDiff{Component: k, Previous: prevMeta.Components[k], Current: curMeta.Components[k]})
+			}
+		}
+	}
+
+	reason := "cache hit (identical inputs)"
+	if rec.Status == "built" {
+		if prevMeta == nil {
+			reason = "first build (no previous cache entry recorded)"
+		} else if len(diffs) > 0 {
+			var names []string
+			for _, d := range diffs {
+				names = append(names, d.Component)
+			}
+			reason = "input component(s) changed: " + strings.Join(names, ", ")
+		} else {
+			reason = "module source/resource file content changed (non-component inputs differed)"
+		}
+	}
+
+	if *jsonOut {
+		printJSON(map[string]any{
+			"module":         modID,
+			"status":         rec.Status,
+			"duration_ms":    rec.DurationMs,
+			"cache_key":      rec.CacheKey,
+			"prev_cache_key": rec.PrevCacheKey,
+			"abi_sha256":     rec.ABISHA256,
+			"reason":         reason,
+			"changed":        diffs,
+		})
+		return 0
+	}
+
+	fmt.Printf("Module:    %s\n", modID)
+	fmt.Printf("Status:    %s (%dms)\n", rec.Status, rec.DurationMs)
+	fmt.Printf("CacheKey:  %s\n", rec.CacheKey)
+	if rec.PrevCacheKey != "" {
+		fmt.Printf("PrevKey:   %s\n", rec.PrevCacheKey)
+	}
+	fmt.Printf("ABI Hash:  %s\n", rec.ABISHA256)
+	fmt.Printf("Reason:    %s\n", reason)
+	for _, d := range diffs {
+		fmt.Printf("  - %s:\n      prev: %s\n      curr: %s\n", d.Component, truncate(d.Previous, 120), truncate(d.Current, 120))
+	}
+	return 0
+}
+
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
+}
+
+func cmdDoctor(args []string) int {
+	args = reorderFlags(args, map[string]bool{})
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	jsonOut := fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "JSON output")
+	verifyChecksums := fs.Bool("verify-checksums", false, "verify SHA-256 of every JAR in smie.lock")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	type checkItem struct {
+		Name   string `json:"name"`
+		OK     bool   `json:"ok"`
+		Detail string `json:"detail"`
+	}
+	var items []checkItem
+	allOK := true
+	add := func(name string, ok bool, detail string) {
+		if !ok {
+			allOK = false
+		}
+		items = append(items, checkItem{Name: name, OK: ok, Detail: detail})
+	}
+
+	// 1. JDK 27
+	javaBin := worker.FindJavaTool("java")
+	out, err := exec.Command(javaBin, "-version").CombinedOutput()
+	if err != nil {
+		add("jdk27", false, fmt.Sprintf("java not found (%v)", err))
+	} else {
+		firstLine := strings.Split(strings.TrimSpace(string(out)), "\n")[0]
+		ok := strings.Contains(string(out), `"27`)
+		add("jdk27", ok, firstLine)
+	}
+
+	// 2. PostgreSQL 19
+	pgBin, pgVer, pgErr := pgcluster.FindPostgres19Bin()
+	if pgErr != nil {
+		add("postgres19", false, pgErr.Error())
+	} else {
+		add("postgres19", true, fmt.Sprintf("%s (%s)", pgVer, pgBin))
+	}
+
+	// 3. Global CAS cache
+	store := cache.NewStore()
+	if st, err := store.Stats(); err == nil {
+		add("cas_cache", true, fmt.Sprintf("%d entries, %.1f MB (%s)", st.Entries, float64(st.TotalBytes)/(1024*1024), st.Dir))
+	} else {
+		add("cas_cache", false, err.Error())
+	}
+
+	// 4. Current workspace (if inside one)
+	kotlinVer := config.DefaultKotlinVersion
+	if proj, err := loadProject(); err == nil {
+		kotlinVer = proj.Kotlin
+		add("workspace", true, fmt.Sprintf("%s (%d modules, kotlin=%s, overrides=%d)", proj.Name, len(proj.ModuleOrder), proj.Kotlin, len(proj.Overrides)))
+		if lf, lerr := maven.LoadLockfile(proj.RootDir); lerr == nil {
+			roots, _ := graph.CollectWorkspaceMavenRoots(proj)
+			wantHash := maven.ComputeInputHash(roots, proj.BOMs, proj.Repositories)
+			fresh := lf.InputHash == wantHash
+			detail := fmt.Sprintf("format v%d, %d artifacts, fresh=%v", lf.FormatVersion, len(lf.Artifacts), fresh)
+			if *verifyChecksums {
+				checked, mismatches, verr := maven.VerifyLockfileChecksums(proj.RootDir, proj.Repositories)
+				if verr != nil {
+					add("lockfile", false, verr.Error())
+				} else if len(mismatches) > 0 {
+					add("lockfile", false, fmt.Sprintf("%d checksum mismatch(es): %s", len(mismatches), strings.Join(mismatches, "; ")))
+				} else {
+					add("lockfile", fresh, fmt.Sprintf("%s, verified %d SHA-256 checksums", detail, checked))
+				}
+			} else {
+				add("lockfile", fresh, detail)
+			}
+		} else {
+			add("lockfile", true, "no smie.lock yet (will be created on first build)")
+		}
+	}
+
+	// 5. Shared worker status
+	if st, sock, running := worker.QuerySocketStatus(kotlinVer); running {
+		add("worker", true, fmt.Sprintf("running (pid=%.0f, heap=%.0f/%.0fMB, reqs=%.0f, sock=%s)",
+			st["pid"], st["heap_used_mb"], st["heap_max_mb"], st["requests"], sock))
+	} else {
+		add("worker", true, "idle (starts automatically on demand)")
+	}
+
+	if *jsonOut {
+		printJSON(map[string]any{"ok": allOK, "version": Version, "checks": items})
+	} else {
+		fmt.Printf("smie doctor (v%s)\n", Version)
+		for _, it := range items {
+			mark := "OK  "
+			if !it.OK {
+				mark = "FAIL"
+			}
+			fmt.Printf("  [%s] %-12s %s\n", mark, it.Name, it.Detail)
+		}
+	}
+	if !allOK {
+		return 1
+	}
+	return 0
+}
+
+func cmdCache(args []string) int {
+	if len(args) == 0 || args[0] == "stats" {
+		rest := args
+		if len(rest) > 0 && rest[0] == "stats" {
+			rest = rest[1:]
+		}
+		fs := flag.NewFlagSet("cache stats", flag.ContinueOnError)
+		jsonOut := fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "JSON output")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		st, err := cache.NewStore().Stats()
+		if err != nil {
+			return fail(*jsonOut, err)
+		}
+		if *jsonOut {
+			printJSON(st)
+		} else {
+			fmt.Printf("CAS dir:  %s\n", st.Dir)
+			fmt.Printf("Entries:  %d\n", st.Entries)
+			fmt.Printf("Size:     %.1f MB\n", float64(st.TotalBytes)/(1024*1024))
+			if !st.OldestAt.IsZero() {
+				fmt.Printf("Oldest:   %s\n", st.OldestAt.Format(time.RFC3339))
+				fmt.Printf("Newest:   %s\n", st.NewestAt.Format(time.RFC3339))
+			}
+		}
+		return 0
+	}
+	if args[0] == "gc" {
+		fs := flag.NewFlagSet("cache gc", flag.ContinueOnError)
+		jsonOut := fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "JSON output")
+		maxGB := fs.Float64("max-gb", 10.0, "maximum cache size in GB")
+		maxAgeDays := fs.Int("max-age-days", 30, "evict entries older than N days (0 to disable)")
+		dryRun := fs.Bool("dry-run", false, "preview evictions without deleting")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2
+		}
+		maxBytes := int64(*maxGB * 1024 * 1024 * 1024)
+		var maxAge time.Duration
+		if *maxAgeDays > 0 {
+			maxAge = time.Duration(*maxAgeDays) * 24 * time.Hour
+		}
+		res, err := cache.NewStore().GC(maxBytes, maxAge, *dryRun)
+		if err != nil {
+			return fail(*jsonOut, err)
+		}
+		if *jsonOut {
+			printJSON(res)
+		} else {
+			action := "Evicted"
+			if res.DryRun {
+				action = "Would evict"
+			}
+			fmt.Printf("%s %d entries (freed %.1f MB, remaining %.1f MB)\n",
+				action, res.RemovedEntries, float64(res.FreedBytes)/(1024*1024), float64(res.RemainingBytes)/(1024*1024))
+		}
+		return 0
+	}
+	fmt.Println("Usage: smie cache [stats | gc --max-gb 10 --max-age-days 30 --dry-run]")
+	return 2
+}
+
+func cmdPublish(args []string) int {
+	args = reorderFlags(args, map[string]bool{"j": true, "jobs": true})
+	fs := flag.NewFlagSet("publish", flag.ContinueOnError)
+	local := fs.Bool("local", true, "publish to ~/.m2/repository and ~/.smie/repo")
+	jobs := fs.Int("j", defaultJobs(), "parallel jobs")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if !*local {
+		fmt.Fprintln(os.Stderr, "use `smie bundle --sign` for Maven Central upload bundles")
+		return 2
+	}
+	proj, err := loadProject()
+	if err != nil {
+		return fail(false, err)
+	}
+	res, err := graph.Build(proj, graph.BuildOptions{Targets: fs.Args(), Jobs: *jobs})
+	if err != nil {
+		return fail(false, err)
+	}
+	if !res.OK {
+		return fail(false, fmt.Errorf("build failed; aborting publish"))
+	}
+	var items []maven.PublishArtifact
+	for _, id := range res.ModuleOrder {
+		mr := res.Modules[id]
+		if mr != nil && mr.JarPath != "" {
+			items = append(items, maven.PublishArtifact{Module: proj.Modules[id], JarPath: mr.JarPath})
+		}
+	}
+	published, err := maven.PublishLocal(proj, items, res.Artifacts)
+	if err != nil {
+		return fail(false, err)
+	}
+	for _, coord := range published {
+		fmt.Printf("PUBLISHED %s\n", coord)
+	}
+	return 0
+}
+
+func cmdBundle(args []string) int {
+	args = reorderFlags(args, map[string]bool{"j": true, "jobs": true, "out": true})
+	fs := flag.NewFlagSet("bundle", flag.ContinueOnError)
+	outZip := fs.String("out", "", "output ZIP bundle path (default .smie/bundle-<name>-<version>.zip)")
+	sign := fs.Bool("sign", false, "sign artifacts with gpg --detach-sign")
+	jobs := fs.Int("j", defaultJobs(), "parallel jobs")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	proj, err := loadProject()
+	if err != nil {
+		return fail(false, err)
+	}
+	res, err := graph.Build(proj, graph.BuildOptions{Targets: fs.Args(), Jobs: *jobs})
+	if err != nil {
+		return fail(false, err)
+	}
+	if !res.OK {
+		return fail(false, fmt.Errorf("build failed; aborting bundle"))
+	}
+	var items []maven.PublishArtifact
+	for _, id := range res.ModuleOrder {
+		mr := res.Modules[id]
+		if mr != nil && mr.JarPath != "" {
+			items = append(items, maven.PublishArtifact{Module: proj.Modules[id], JarPath: mr.JarPath})
+		}
+	}
+	dest := *outZip
+	if dest == "" {
+		dest = filepath.Join(proj.RootDir, ".smie", fmt.Sprintf("bundle-%s-%s.zip", proj.Name, proj.Version))
+	}
+	if err := maven.CreateCentralBundle(proj, items, res.Artifacts, dest, *sign); err != nil {
+		return fail(false, err)
+	}
+	fmt.Printf("BUNDLE %s (%d module(s))\n", dest, len(items))
+	return 0
+}
+
 func cmdRun(args []string) int {
 	var modID string
 	var extraArgs []string
@@ -406,12 +853,13 @@ func cmdGraph(args []string) int {
 		for _, id := range proj.ModuleOrder {
 			m := proj.Modules[id]
 			nodes[id] = map[string]any{
-				"type":         m.Type,
-				"project_deps": m.ProjectDeps,
-				"maven_deps":   m.MavenDeps,
-				"vev":          m.Vev != nil && m.Vev.Enabled,
-				"thim":         m.Thim != nil && m.Thim.Enabled,
-				"riss":         m.Riss != nil && m.Riss.Enabled,
+				"type":                 m.Type,
+				"project_deps":         m.ProjectDeps,
+				"runtime_project_deps": m.RuntimeProjectDeps,
+				"maven_deps":           m.MavenDeps,
+				"vev":                  m.Vev != nil && m.Vev.Enabled,
+				"thim":                 m.Thim != nil && m.Thim.Enabled,
+				"riss":                 m.Riss != nil && m.Riss.Enabled,
 			}
 		}
 		printJSON(map[string]any{
@@ -533,6 +981,20 @@ func cmdClean(args []string) int {
 }
 
 func cmdWorker(args []string) int {
+	if len(args) > 0 && args[0] == "status" {
+		kotlinVer := config.DefaultKotlinVersion
+		if proj, err := loadProject(); err == nil {
+			kotlinVer = proj.Kotlin
+		}
+		if st, sock, running := worker.QuerySocketStatus(kotlinVer); running {
+			st["socket"] = sock
+			st["kotlin"] = kotlinVer
+			printJSON(st)
+		} else {
+			fmt.Printf("No running Smie worker for kotlin=%s (%s)\n", kotlinVer, sock)
+		}
+		return 0
+	}
 	if len(args) > 0 && args[0] == "stop" {
 		if proj, err := loadProject(); err == nil {
 			worker.StopSocketWorker(proj.Kotlin)
@@ -544,7 +1006,7 @@ func cmdWorker(args []string) int {
 		fmt.Println("Stopped shared Smie worker(s).")
 		return 0
 	}
-	fmt.Println("Usage: smie worker stop")
+	fmt.Println("Usage: smie worker [status | stop]")
 	return 0
 }
 

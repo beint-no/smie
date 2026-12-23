@@ -30,6 +30,9 @@ var smieWorkerJava string
 //go:embed SmieBytecodeTools.java
 var smieBytecodeToolsJava string
 
+//go:embed SmieCallGraphVerifier.java
+var smieCallGraphVerifierJava string
+
 type Diagnostic struct {
 	Severity string `json:"severity"`
 	File     string `json:"file"`
@@ -277,30 +280,79 @@ func (p *Pool) readLoop(r io.Reader) {
 	p.mu.Unlock()
 }
 
-func (p *Pool) call(payload map[string]any) (Response, error) {
-	if err := p.ensureStarted(); err != nil {
-		return Response{}, err
-	}
-	id := strconv.FormatInt(p.seq.Add(1), 10)
-	payload["id"] = id
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return Response{}, err
-	}
-	ch := make(chan Response, 1)
-
+func (p *Pool) resetConnection() {
 	p.mu.Lock()
-	p.pending[id] = ch
-	_, writeErr := p.stdin.Write(append(data, '\n'))
-	if writeErr != nil {
-		delete(p.pending, id)
-		p.mu.Unlock()
-		return Response{}, writeErr
+	if p.conn != nil {
+		_ = p.conn.Close()
+		p.conn = nil
 	}
+	p.stdin = nil
+	p.started = false
+	p.err = nil
 	p.mu.Unlock()
+}
 
-	resp := <-ch
-	return resp, nil
+func (p *Pool) call(payload map[string]any) (Response, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := p.ensureStarted(); err != nil {
+			return Response{}, err
+		}
+		id := strconv.FormatInt(p.seq.Add(1), 10)
+		payload["id"] = id
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return Response{}, err
+		}
+		ch := make(chan Response, 1)
+
+		p.mu.Lock()
+		isSocket := p.conn != nil
+		p.pending[id] = ch
+		_, writeErr := p.stdin.Write(append(data, '\n'))
+		if writeErr != nil {
+			delete(p.pending, id)
+			p.mu.Unlock()
+			if attempt == 0 && isSocket {
+				p.resetConnection()
+				continue
+			}
+			return Response{}, writeErr
+		}
+		p.mu.Unlock()
+
+		resp := <-ch
+		if !resp.OK && resp.Error == "SmieWorker exited unexpectedly" && attempt == 0 && isSocket {
+			p.resetConnection()
+			continue
+		}
+		return resp, nil
+	}
+	return Response{}, fmt.Errorf("SmieWorker connection failed after retry")
+}
+
+// QuerySocketStatus queries the live status JSON of a running shared SmieWorker (without starting one).
+func QuerySocketStatus(kotlinVer string) (map[string]any, string, bool) {
+	sock := SocketPath(kotlinVer)
+	conn, err := net.DialTimeout("unix", sock, 200*time.Millisecond)
+	if err != nil {
+		return nil, sock, false
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = conn.Write([]byte("{\"id\":\"st\",\"op\":\"status\"}\n"))
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		return nil, sock, false
+	}
+	var resp Response
+	if err := json.Unmarshal(line, &resp); err != nil || !resp.OK {
+		return nil, sock, false
+	}
+	var info map[string]any
+	if err := json.Unmarshal([]byte(resp.Error), &info); err != nil {
+		return nil, sock, false
+	}
+	return info, sock, true
 }
 
 func (p *Pool) Compile(req CompileRequest) (Response, error) {
@@ -387,6 +439,24 @@ func (p *Pool) VerifyBytecodeConventions(inputs []string, requireAuth bool) (Res
 	})
 }
 
+func (p *Pool) VerifyModuleDeps(specs []string) (Response, error) {
+	return p.call(map[string]any{
+		"op":    "verify_module_deps",
+		"specs": nonNil(specs),
+	})
+}
+
+func (p *Pool) VerifyCallGraph(inputs, prefixes, tenantBinders []string, forbidTx, forbidIO bool) (Response, error) {
+	return p.call(map[string]any{
+		"op":                   "verify_call_graph",
+		"inputs":               nonNil(inputs),
+		"prefixes":             nonNil(prefixes),
+		"tenant_binders":       nonNil(tenantBinders),
+		"forbid_transactional": fmt.Sprint(forbidTx),
+		"forbid_external_io":   fmt.Sprint(forbidIO),
+	})
+}
+
 func (p *Pool) JavaExec(classpath []string, mainClass string, args []string) (Response, error) {
 	return p.call(map[string]any{
 		"op":         "java_exec",
@@ -431,6 +501,8 @@ func workerCodeHash() string {
 	h.Write([]byte(smieWorkerJava))
 	h.Write([]byte{0})
 	h.Write([]byte(smieBytecodeToolsJava))
+	h.Write([]byte{0})
+	h.Write([]byte(smieCallGraphVerifierJava))
 	return hex.EncodeToString(h.Sum(nil)[:8])
 }
 
@@ -439,9 +511,12 @@ func ensureWorkerCompiled() (string, error) {
 	dir := filepath.Join(maven.SmieHome(), "worker", ver)
 	classFile := filepath.Join(dir, "SmieWorker.class")
 	toolsFile := filepath.Join(dir, "SmieBytecodeTools.class")
+	cgFile := filepath.Join(dir, "SmieCallGraphVerifier.class")
 	if _, err := os.Stat(classFile); err == nil {
 		if _, err2 := os.Stat(toolsFile); err2 == nil {
-			return dir, nil
+			if _, err3 := os.Stat(cgFile); err3 == nil {
+				return dir, nil
+			}
 		}
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -449,14 +524,18 @@ func ensureWorkerCompiled() (string, error) {
 	}
 	src1 := filepath.Join(dir, "SmieWorker.java")
 	src2 := filepath.Join(dir, "SmieBytecodeTools.java")
+	src3 := filepath.Join(dir, "SmieCallGraphVerifier.java")
 	if err := os.WriteFile(src1, []byte(smieWorkerJava), 0o644); err != nil {
 		return "", err
 	}
 	if err := os.WriteFile(src2, []byte(smieBytecodeToolsJava), 0o644); err != nil {
 		return "", err
 	}
+	if err := os.WriteFile(src3, []byte(smieCallGraphVerifierJava), 0o644); err != nil {
+		return "", err
+	}
 	javac := FindJavaTool("javac")
-	cmd := exec.Command(javac, "--release", "27", "-d", dir, src1, src2)
+	cmd := exec.Command(javac, "--release", "27", "-d", dir, src1, src2, src3)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("compile SmieWorker (JDK 27 required): %w\n%s", err, string(out))
 	}

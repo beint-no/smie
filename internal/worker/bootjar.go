@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -199,8 +200,10 @@ func PackageBootJar(
 // PackageLayeredDist creates a fast, zero-extraction layered JVM distribution
 // (dependencies/lib/, modules/lib/, application/application.jar with MANIFEST Class-Path)
 // ready for Docker COPY layers, jdeps, jlink, and direct `java -jar application.jar`.
+// Uses parallel APFS CoW clones and skips work completely when distKey already matches.
 func PackageLayeredDist(
 	distDir string,
+	distKey string,
 	appTitle string,
 	appVersion string,
 	mainClass string,
@@ -210,6 +213,16 @@ func PackageLayeredDist(
 	externalLibJars []string,
 	copyFn func(src, dst string) error,
 ) error {
+	appJarOut := filepath.Join(distDir, "application", "application.jar")
+	keyStamp := filepath.Join(distDir, ".dist.key")
+	if distKey != "" {
+		if prev, err := os.ReadFile(keyStamp); err == nil && string(prev) == distKey {
+			if _, err := os.Stat(appJarOut); err == nil {
+				return nil
+			}
+		}
+	}
+
 	depsLibDir := filepath.Join(distDir, "dependencies", "lib")
 	modsLibDir := filepath.Join(distDir, "modules", "lib")
 	appDir := filepath.Join(distDir, "application")
@@ -221,12 +234,17 @@ func PackageLayeredDist(
 		}
 	}
 
+	type copyTask struct {
+		src string
+		dst string
+	}
 	usedNames := make(map[string]int)
 	var cpEntries []string
+	var tasks []copyTask
 
-	placeLib := func(srcPath, targetDir string) error {
+	planLib := func(srcPath, targetDir string) {
 		if srcPath == "" || srcPath == appJar {
-			return nil
+			return
 		}
 		base := filepath.Base(srcPath)
 		if count := usedNames[base]; count > 0 {
@@ -234,31 +252,53 @@ func PackageLayeredDist(
 			base = fmt.Sprintf("%s-%d%s", strings.TrimSuffix(base, ext), count, ext)
 		}
 		usedNames[filepath.Base(srcPath)]++
-		if err := copyFn(srcPath, filepath.Join(targetDir, base)); err != nil {
-			return err
-		}
+		tasks = append(tasks, copyTask{src: srcPath, dst: filepath.Join(targetDir, base)})
 		cpEntries = append(cpEntries, "lib/"+base)
-		return nil
 	}
 
 	sortedProj := append([]string{}, projectLibJars...)
 	sort.Strings(sortedProj)
 	for _, j := range sortedProj {
-		if err := placeLib(j, modsLibDir); err != nil {
-			return err
-		}
+		planLib(j, modsLibDir)
 	}
 
 	sortedExt := append([]string{}, externalLibJars...)
 	sort.Strings(sortedExt)
 	for _, j := range sortedExt {
-		if err := placeLib(j, depsLibDir); err != nil {
-			return err
+		planLib(j, depsLibDir)
+	}
+
+	// Copy/clone all JARs in parallel (APFS clonefile on macOS / hardlinks on Linux)
+	if len(tasks) > 0 {
+		var (
+			wg       sync.WaitGroup
+			mu       sync.Mutex
+			firstErr error
+		)
+		sem := make(chan struct{}, 8)
+		for _, t := range tasks {
+			wg.Add(1)
+			go func(ct copyTask) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				if err := copyFn(ct.src, ct.dst); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+				}
+			}(t)
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return firstErr
 		}
 	}
 
 	// Build thin application/application.jar with standard JVM MANIFEST Class-Path
-	outJar := filepath.Join(appDir, "application.jar")
+	outJar := appJarOut
 	f, err := os.Create(outJar)
 	if err != nil {
 		return err
@@ -350,7 +390,13 @@ func PackageLayeredDist(
 		f.Close()
 		return err
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if distKey != "" {
+		_ = os.WriteFile(keyStamp, []byte(distKey), 0o644)
+	}
+	return nil
 }
 
 func writeWrappedManifestHeader(sb *strings.Builder, name, value string) {

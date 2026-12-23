@@ -2,6 +2,7 @@ package generators
 
 import (
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,12 @@ import (
 	"github.com/beint-no/smie/internal/worker"
 	"gopkg.in/yaml.v3"
 )
+
+//go:embed graphql/GraphqlCodegen.java
+var embeddedGraphqlCodegenJava string
+
+//go:embed graphql/GraphqlDocument.java
+var embeddedGraphqlDocumentJava string
 
 // RunAll executes all declared [[generators]] for a module (with CAS caching)
 // and returns extra Kotlin dirs, Java dirs, and Resource dirs produced.
@@ -69,7 +76,7 @@ func RunAll(
 					return nil, nil, nil, fmt.Errorf("generator %s (%s): %w", genName, m.ID, err)
 				}
 			case "graphql":
-				if err := runGraphQL(proj, m, gen, outDir); err != nil {
+				if err := runGraphQL(proj, m, gen, outDir, pool); err != nil {
 					return nil, nil, nil, fmt.Errorf("generator %s (%s): %w", genName, m.ID, err)
 				}
 			case "java-exec":
@@ -317,39 +324,55 @@ func validateQuizQuestion(q map[string]any, loc string) error {
 	return nil
 }
 
-// runGraphQL compiles and invokes reai's GraphqlCodegen.java + GraphqlDocument.java using a tiny JsonSlurper shim.
-func runGraphQL(proj *config.Project, m *config.Module, gen config.GeneratorConfig, outDir string) error {
-	gqlLogicDir := filepath.Join(proj.RootDir, "build-logic", "src", "main", "java", "no", "reai", "gradle", "graphql")
-	codegenSrc := filepath.Join(gqlLogicDir, "GraphqlCodegen.java")
-	docSrc := filepath.Join(gqlLogicDir, "GraphqlDocument.java")
-	if _, err := os.Stat(codegenSrc); err != nil {
-		return fmt.Errorf("GraphqlCodegen.java not found at %s", codegenSrc)
-	}
+// runGraphQL runs Smie's self-contained embedded GraphQL Kotlin codegen in-process inside SmieWorker
+// (zero dependency on build-logic/ or Groovy).
+func runGraphQL(proj *config.Project, m *config.Module, gen config.GeneratorConfig, outDir string, pool *worker.Pool) error {
+	h := sha256.New()
+	h.Write([]byte(embeddedGraphqlCodegenJava))
+	h.Write([]byte(embeddedGraphqlDocumentJava))
+	h.Write([]byte(smieJsonJava))
+	h.Write([]byte(graphqlMainJava))
+	ver := hex.EncodeToString(h.Sum(nil)[:8])
 
-	// Compile helper + JsonSlurper shim once into ~/.smie/tools/graphql-runner
-	runnerDir := filepath.Join(maven.SmieHome(), "tools", "graphql-runner")
-	if err := os.MkdirAll(runnerDir, 0o755); err != nil {
-		return err
-	}
-	shimFile := filepath.Join(runnerDir, "JsonSlurper.java")
-	mainFile := filepath.Join(runnerDir, "SmieGraphqlMain.java")
+	runnerDir := filepath.Join(maven.SmieHome(), "tools", "graphql-runner-"+ver)
+	if _, err := os.Stat(filepath.Join(runnerDir, "smie", "graphql", "SmieGraphqlMain.class")); err != nil {
+		if err := os.MkdirAll(runnerDir, 0o755); err != nil {
+			return err
+		}
+		srcDir := filepath.Join(runnerDir, "src", "smie", "graphql")
+		if err := os.MkdirAll(srcDir, 0o755); err != nil {
+			return err
+		}
+		f1 := filepath.Join(srcDir, "SmieJson.java")
+		f2 := filepath.Join(srcDir, "GraphqlDocument.java")
+		f3 := filepath.Join(srcDir, "GraphqlCodegen.java")
+		f4 := filepath.Join(srcDir, "SmieGraphqlMain.java")
+		_ = os.WriteFile(f1, []byte(smieJsonJava), 0o644)
+		_ = os.WriteFile(f2, []byte(embeddedGraphqlDocumentJava), 0o644)
+		_ = os.WriteFile(f3, []byte(embeddedGraphqlCodegenJava), 0o644)
+		_ = os.WriteFile(f4, []byte(graphqlMainJava), 0o644)
 
-	if _, err := os.Stat(filepath.Join(runnerDir, "SmieGraphqlMain.class")); err != nil {
-		_ = os.WriteFile(shimFile, []byte(jsonSlurperShimJava), 0o644)
-		_ = os.WriteFile(mainFile, []byte(graphqlMainJava), 0o644)
 		javac := worker.FindJavaTool("javac")
-		cmd := exec.Command(javac, "--release", "27", "-d", runnerDir, shimFile, mainFile, codegenSrc, docSrc)
+		cmd := exec.Command(javac, "--release", "27", "-d", runnerDir, f1, f2, f3, f4)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("compile GraphQL runner: %w\n%s", err, string(out))
+			return fmt.Errorf("compile embedded GraphQL codegen: %w\n%s", err, string(out))
 		}
 	}
 
 	schemaPath := resolvePath(proj, m, gen.Schema)
 	docsDir := resolvePath(proj, m, gen.Inputs[0])
-	java := worker.FindJavaTool("java")
-	cmd := exec.Command(java, "-cp", runnerDir, "SmieGraphqlMain", schemaPath, docsDir, gen.Package, outDir)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("GraphQL codegen failed: %w\n%s", err, string(out))
+	resp, err := pool.JavaExec([]string{runnerDir}, "smie.graphql.SmieGraphqlMain", []string{schemaPath, docsDir, gen.Package, outDir})
+	if err != nil {
+		return err
+	}
+	if !resp.OK {
+		if resp.Error != "" {
+			return fmt.Errorf("GraphQL codegen failed: %s", resp.Error)
+		}
+		if len(resp.Diagnostics) > 0 {
+			return fmt.Errorf("GraphQL codegen failed: %s", resp.Diagnostics[0].Message)
+		}
+		return fmt.Errorf("GraphQL codegen failed")
 	}
 	return nil
 }
@@ -413,12 +436,12 @@ func runShellExec(proj *config.Project, m *config.Module, gen config.GeneratorCo
 	return nil
 }
 
-const jsonSlurperShimJava = `package groovy.json;
+const smieJsonJava = `package smie.graphql;
 
 import java.util.*;
 
-public class JsonSlurper {
-    public Object parseText(String s) {
+final class SmieJson {
+    static Object parse(String s) {
         int[] p = {0};
         return readVal(s, p);
     }
@@ -515,7 +538,8 @@ public class JsonSlurper {
 }
 `
 
-const graphqlMainJava = `import no.reai.gradle.graphql.GraphqlCodegen;
+const graphqlMainJava = `package smie.graphql;
+
 import java.nio.file.*;
 import java.util.*;
 

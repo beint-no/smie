@@ -491,9 +491,41 @@ func interpolate(s string, props map[string]string) string {
 	return s
 }
 
+// LocateLocalArtifact checks if a Maven artifact already exists in ~/.smie/repo,
+// ~/.m2/repository, or ~/.gradle without hashing its contents (O(1) stat for fast lockfile hits).
+func (r *Resolver) LocateLocalArtifact(c Coord, ext string) (string, bool) {
+	rel := c.RepoPath(ext)
+	smiePath := filepath.Join(r.SmieRepo, filepath.FromSlash(rel))
+	if _, err := os.Stat(smiePath); err == nil {
+		return smiePath, true
+	}
+	m2Path := filepath.Join(r.M2Repo, filepath.FromSlash(rel))
+	if _, err := os.Stat(m2Path); err == nil {
+		return m2Path, true
+	}
+	gradlePattern := filepath.Join(r.GradleRepo, c.Group, c.Artifact, c.Version, "*", fmt.Sprintf("%s-%s.%s", c.Artifact, c.Version, ext))
+	if matches, err := filepath.Glob(gradlePattern); err == nil && len(matches) > 0 {
+		return matches[0], true
+	}
+	return "", false
+}
+
 // EnsureArtifact returns the local path and sha256 of a Maven artifact, downloading if needed.
 func (r *Resolver) EnsureArtifact(c Coord, ext string) (string, string, error) {
 	return r.ensureArtifact(c, ext)
+}
+
+// EnsureArtifactVerified ensures the artifact exists locally and matches expectedSHA256
+// (if non-empty) when freshly downloaded, preventing corrupted or tampered artifacts.
+func (r *Resolver) EnsureArtifactVerified(c Coord, ext, expectedSHA256 string) (string, string, error) {
+	p, actual, err := r.ensureArtifact(c, ext)
+	if err != nil {
+		return "", "", err
+	}
+	if expectedSHA256 != "" && actual != expectedSHA256 {
+		return "", "", fmt.Errorf("SHA-256 mismatch for %s (%s): got %s, lockfile expects %s", c, p, actual, expectedSHA256)
+	}
+	return p, actual, nil
 }
 
 func (r *Resolver) ensureArtifact(c Coord, ext string) (string, string, error) {

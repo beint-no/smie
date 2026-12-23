@@ -1,6 +1,7 @@
 .PHONY: build test install clean
 
-VERSION ?= 1.0.0
+VERSION ?= 1.1.0
+PREFIX ?= $(HOME)/.local/bin
 LDFLAGS := -s -w -X github.com/beint-no/smie/internal/cli.Version=$(VERSION)
 
 build:
@@ -10,7 +11,8 @@ test:
 	go test -race ./...
 
 install: build
-	cp smie /usr/local/bin/smie
+	mkdir -p $(PREFIX)
+	cp smie $(PREFIX)/smie
 
 clean:
 	rm -f smie

@@ -14,6 +14,7 @@ import (
 
 var (
 	reInclude       = regexp.MustCompile(`include\(([^)]+)\)`)
+	reRootProjName  = regexp.MustCompile(`(?m)^\s*rootProject\.name\s*=\s*"([^"]+)"`)
 	reProjectDir    = regexp.MustCompile(`project\(\s*"([^"]+)"\s*\)\.projectDir\s*=\s*file\(\s*"([^"]+)"\s*\)`)
 	reQuoted        = regexp.MustCompile(`"([^"]+)"`)
 	reGroup         = regexp.MustCompile(`(?m)^\s*group\s*=\s*"([^"]+)"`)
@@ -80,6 +81,11 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 	bomsMap := make(map[string]string)
 
 	libsPath := filepath.Join(absDir, "gradle", "libs.versions.toml")
+	if !fileExists(libsPath) {
+		if parentLibs := filepath.Join(filepath.Dir(absDir), "gradle", "libs.versions.toml"); fileExists(parentLibs) {
+			libsPath = parentLibs
+		}
+	}
 	if fileExists(libsPath) {
 		var cat libsCatalog
 		if _, err := toml.DecodeFile(libsPath, &cat); err == nil {
@@ -136,10 +142,18 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 
 	// Detect workspace group & version
 	wsName := filepath.Base(absDir)
+	if m := reRootProjName.FindStringSubmatch(settingsText); len(m) == 2 {
+		wsName = m[1]
+	}
+	isUtin := wsName == "utin"
 	wsGroup := wsName
 	wsVersion := "0.0.1-SNAPSHOT"
 	if isReaiConventions {
-		wsGroup = "no.reai"
+		if isUtin {
+			wsGroup = "no.utin"
+		} else {
+			wsGroup = "no.reai"
+		}
 	}
 	if m := reGroup.FindStringSubmatch(rootBuildText); len(m) == 2 {
 		wsGroup = m[1]
@@ -279,8 +293,12 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 		sb.WriteString("]\n")
 		sb.WriteString("javac_args = [\"--enable-preview\", \"-parameters\", \"-Xlint:all\", \"-Werror\"]\n")
 		sb.WriteString("vev_migrations = \"db/src/main/resources/db/migration\"\n")
-		sb.WriteString("vev_call_graph_packages = [\"no.reai\"]\n")
-		sb.WriteString("vev_tenant_binders = [\"no.reai.ctx.TenantIdOverride.withTenant\", \"no.reai.db.CurrentTenantResolver.withTenant\"]\n")
+		if isUtin {
+			sb.WriteString("vev_call_graph_packages = [\"no.utin\"]\n")
+		} else {
+			sb.WriteString("vev_call_graph_packages = [\"no.reai\"]\n")
+			sb.WriteString("vev_tenant_binders = [\"no.reai.ctx.TenantIdOverride.withTenant\", \"no.reai.db.CurrentTenantResolver.withTenant\"]\n")
+		}
 	} else if isEteoConventions {
 		sb.WriteString("\n[defaults]\n")
 		sb.WriteString("kotlin_args = [\n")
@@ -337,7 +355,21 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 		sb.WriteString("name = \"build-conventions\"\n")
 		sb.WriteString("kind = \"conventions\"\n")
 		sb.WriteString("[checks.config]\n")
-		sb.WriteString("require_controller_authorization = \"true\"\n")
+		if isUtin {
+			sb.WriteString("require_controller_authorization = \"false\"\n")
+		} else {
+			sb.WriteString("require_controller_authorization = \"true\"\n")
+		}
+		sb.WriteString("\n[[checks]]\n")
+		sb.WriteString("name = \"module-dependencies\"\n")
+		sb.WriteString("kind = \"module-deps\"\n")
+		if webGradle, err := os.ReadFile(filepath.Join(absDir, "web-app", "build.gradle.kts")); err == nil {
+			if strings.Contains(string(webGradle), "VerifyAgentsApiLinks") {
+				sb.WriteString("\n[[checks]]\n")
+				sb.WriteString("name = \"agents-api-links\"\n")
+				sb.WriteString("kind = \"agents-api-links\"\n")
+			}
+		}
 	}
 
 	if err := os.WriteFile(rootSmie, []byte(sb.String()), 0o644); err != nil {
@@ -437,12 +469,7 @@ func writeModuleToml(rootDir, modID, modDir string, isReai, isEteo bool, rootPro
 
 	for _, m := range reProjDep.FindAllStringSubmatch(cleanText, -1) {
 		target := ":" + strings.TrimPrefix(m[2], ":")
-		// Gradle runtimeOnly(project(":ui-library")) needs project in deps so it's built in the DAG
-		if m[1] == "runtimeOnly" {
-			addDep("implementation", target)
-		} else {
-			addDep(m[1], target)
-		}
+		addDep(m[1], target)
 	}
 	for _, m := range reLibDep.FindAllStringSubmatch(cleanText, -1) {
 		alias := strings.ReplaceAll(m[2], ".", "-")
@@ -512,9 +539,14 @@ func writeModuleToml(rootDir, modID, modDir string, isReai, isEteo bool, rootPro
 	}
 
 	// [vev]
-	if hasVev {
+	hasVevChecks := strings.Contains(cleanText, "verifyVevTableUsage") || strings.Contains(cleanText, "verifyVevCallGraph")
+	if hasVev || hasVevChecks {
 		msb.WriteString("\n[vev]\n")
-		msb.WriteString("enabled = true\n")
+		if hasVev {
+			msb.WriteString("enabled = true\n")
+		} else {
+			msb.WriteString("enabled = false\n")
+		}
 		vevBlock := extractBlock(cleanText, "generateVev")
 		if vevBlock == "" {
 			vevBlock = extractNamedTaskBlock(cleanText, "generateVev")
@@ -532,6 +564,14 @@ func writeModuleToml(rootDir, modID, modDir string, isReai, isEteo bool, rootPro
 		}
 		if strings.Contains(cleanText, "verifyVevTableUsage") {
 			msb.WriteString("verify_table_usage = true\n")
+			if tb := extractNamedTaskBlock(cleanText, "verifyVevTableUsage"); tb != "" {
+				if ignored := extractStringListSet(tb, "ignoredTables"); len(ignored) > 0 {
+					writeTomlList(&msb, "ignored_tables", ignored)
+				}
+				if schemas := extractStringListSet(tb, "schemas"); len(schemas) > 0 {
+					writeTomlList(&msb, "schemas", schemas)
+				}
+			}
 		}
 		if strings.Contains(cleanText, "verifyVevCallGraph") {
 			msb.WriteString("verify_call_graph = true\n")
@@ -563,6 +603,12 @@ func writeModuleToml(rootDir, modID, modDir string, isReai, isEteo bool, rootPro
 			}
 			if v := extractQuotedSet(tb, "messagesName"); v != "" {
 				msb.WriteString(fmt.Sprintf("messages_name = %q\n", v))
+			}
+			if v := extractQuotedSet(tb, "routesName"); v != "" {
+				msb.WriteString(fmt.Sprintf("routes_name = %q\n", v))
+			}
+			if b, ok := extractBoolSet(tb, "generateRoutes"); ok {
+				msb.WriteString(fmt.Sprintf("generate_routes = %v\n", b))
 			}
 			if list := extractStringListSet(tb, "modelPackages"); len(list) > 0 {
 				writeTomlList(&msb, "model_packages", list)
@@ -683,6 +729,15 @@ func writeModuleToml(rootDir, modID, modDir string, isReai, isEteo bool, rootPro
 			if list := extractStringListSet(pb, "allowedCrossTenantForeignKeys"); len(list) > 0 {
 				writeTomlList(&msb, "allowed_cross_tenant_fks", list)
 			}
+			if b, ok := extractBoolSet(pb, "lintRedundantIndexes"); ok {
+				msb.WriteString(fmt.Sprintf("lint_redundant_indexes = %v\n", b))
+			}
+			if b, ok := extractBoolSet(pb, "lintUnreferencedCompositeUnique"); ok {
+				msb.WriteString(fmt.Sprintf("lint_unreferenced_composite_unique = %v\n", b))
+			}
+			if b, ok := extractBoolSet(pb, "forbidExplicitNames"); ok {
+				msb.WriteString(fmt.Sprintf("forbid_explicit_names = %v\n", b))
+			}
 		}
 	}
 
@@ -712,15 +767,30 @@ func writeModuleToml(rootDir, modID, modDir string, isReai, isEteo bool, rootPro
 		msb.WriteString(fmt.Sprintf("package = %q\n", pkg))
 	}
 	if hasMcpCatalog {
+		specMod := "public-api"
+		specRel := "no/reai/public_api/riss/generated/RissSpec.agents.json"
+		outName := "reai-mcp.json"
+		if reSpec := regexp.MustCompile(`"([^"]+)/build/riss/spec/([^"]+\.agents\.json)"`); true {
+			if m := reSpec.FindStringSubmatch(cleanText); len(m) == 3 {
+				specMod = strings.TrimPrefix(m[1], ":")
+				specRel = m[2]
+			}
+		}
+		if reOut := regexp.MustCompile(`generated/mcp/([^"]+\.json)`); true {
+			if m := reOut.FindStringSubmatch(cleanText); len(m) == 2 {
+				outName = m[1]
+			}
+		}
+		specPath := fmt.Sprintf("$ROOT/.smie/riss-spec/%s/%s", specMod, specRel)
 		msb.WriteString("\n[[generators]]\n")
 		msb.WriteString("name = \"mcp-catalog\"\n")
 		msb.WriteString("kind = \"java-exec\"\n")
 		msb.WriteString("output_kind = \"resources\"\n")
 		msb.WriteString("main_class = \"no.beint.riss.mcp.Main\"\n")
 		msb.WriteString("classpath_deps = [\"riss-mcp\"]\n")
-		msb.WriteString("depends_on_modules = [\"public-api\"]\n")
-		msb.WriteString("inputs = [\"$ROOT/.smie/riss-spec/public-api/no/reai/public_api/riss/generated/RissSpec.agents.json\"]\n")
-		msb.WriteString("args = [\"compile\", \"--spec\", \"$ROOT/.smie/riss-spec/public-api/no/reai/public_api/riss/generated/RissSpec.agents.json\", \"--out\", \"$OUT/mcp/reai-mcp.json\"]\n")
+		msb.WriteString(fmt.Sprintf("depends_on_modules = [%q]\n", specMod))
+		msb.WriteString(fmt.Sprintf("inputs = [%q]\n", specPath))
+		msb.WriteString(fmt.Sprintf("args = [\"compile\", \"--spec\", %q, \"--out\", %q]\n", specPath, "$OUT/mcp/"+outName))
 	}
 
 	if msb.Len() > 0 {
@@ -873,16 +943,45 @@ func extractBoolSet(block, field string) (bool, bool) {
 }
 
 func extractStringListSet(block, field string) []string {
-	re := regexp.MustCompile(`(?s)\b` + regexp.QuoteMeta(field) + `\.(?:set|addAll)\(\s*(?:listOf|setOf)\((.*?)\)\s*\)`)
-	m := re.FindStringSubmatch(block)
-	if len(m) < 2 {
+	re := regexp.MustCompile(`(?s)\b` + regexp.QuoteMeta(field) + `\.(?:set|addAll)\(\s*(?:listOf|setOf)\s*\(`)
+	loc := re.FindStringIndex(block)
+	if loc == nil {
+		return nil
+	}
+	openIdx := loc[1] - 1
+	endIdx := findMatchingParen(block, openIdx)
+	if endIdx < 0 {
 		return nil
 	}
 	var out []string
-	for _, q := range reQuoted.FindAllStringSubmatch(m[1], -1) {
+	for _, q := range reQuoted.FindAllStringSubmatch(block[openIdx+1:endIdx], -1) {
 		out = append(out, q[1])
 	}
 	return out
+}
+
+func findMatchingParen(s string, openIdx int) int {
+	depth := 0
+	inStr := false
+	for i := openIdx; i < len(s); i++ {
+		c := s[i]
+		if c == '"' && (i == 0 || s[i-1] != '\\') {
+			inStr = !inStr
+			continue
+		}
+		if inStr {
+			continue
+		}
+		if c == '(' {
+			depth++
+		} else if c == ')' {
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func extractMapOf(block, field string) map[string]string {

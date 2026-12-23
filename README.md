@@ -2,73 +2,92 @@
 
 **`smie`** (Norwegian: *smithy / forge*) is an extremely fast, strictly isolated, opinionated, agent-friendly build tool for **Kotlin and JDK 27** projects.
 
-Built from first principles in Go with a shared, lock-free, stateless JDK 27 compiler/KSP2/Vev worker, `smie` replaces Gradle end-to-end across multi-module Spring Boot monorepos (`reai`, `eteo`) and JPMS/JVM libraries (`skald-pdf`, `glimt`, `pgway`, `riss`, `thim`, `vev`).
+Built from first principles in Go with a shared, lock-free, stateless JDK 27 compiler/KSP2/Vev/Pgway worker, `smie` replaces Gradle (and `build-logic/`) end-to-end across multi-module Spring Boot monorepos (`reai`, `utin`, `eteo`) and JPMS/JVM libraries (`skald-pdf`, `glimt`, `pgway`, `riss`, `thim`, `vev`).
 
-## Production Benchmarks (macOS arm64, JDK 27, Kotlin 2.5.20-Beta1)
+## Production Benchmarks (`v1.1.0`, macOS arm64, JDK 27, Kotlin 2.5.20-Beta1, `build-logic/` deleted)
 
-### `reai` (216 modules, 5,001 `.kt` files, 106 Vev SQL, 20 Riss KSP2, 5 Thim KSP2, Shopify GraphQL, MCP Catalog, Pgway, Build Conventions)
+### `reai` (216 modules, 5,001 `.kt` files, 106 Vev SQL, 20 Riss KSP2, 5 Thim KSP2, embedded GraphQL, MCP Catalog, Pgway + SchemaLinter, 98 verification gates)
 
-| Scenario | Gradle 9.9.4 (warm daemon) | Smie `v1.0.0` | Speedup |
+| Scenario | Gradle 9.9.4 (warm daemon) | Smie `v1.1.0` | Speedup |
 | :--- | :--- | :--- | :--- |
-| **Cold full rebuild + package (zero cache)** | 95,809 ms (`bootJar`) | **57,695 ms** (warm worker) / **71,549 ms** (cold worker `dist`) | **1.66× faster** |
-| **No-op up-to-date build (216 modules)** | 5,747 ms | **91 ms** | **63× faster** |
-| **1-module impl edit (`:no-orgnr`, ABI avoidance)** | 4,838 ms | **299 ms** (`built: 1, cached: 215`) | **16.2× faster** |
-| **Layered `smie dist` (Docker/`jlink`-ready, zero `BootJar`)** | ~5,747 ms + Docker `extract` | **306 ms** (3.4× faster than `BootJar`) | **18×+ faster** |
-| **Fresh 2nd agent worktree (all 216 modules)** | ~15–95 s + new 4 GB daemon | **811 ms** (`build`) / **306 ms** (`dist`), 0 extra RAM/disk | **20×–60× faster** |
-| **Full `smie check` (95 gates: 93 Vev + tables + Pgway + conventions)** | seconds | **402 ms** (cached Pgway) / **1,384 ms** (cold Pgway) | — |
+| **Cold full rebuild (zero cache)** | 95,809 ms | **57,695 ms – 61,843 ms** (critical-path scheduler) | **1.55×–1.66× faster** |
+| **No-op up-to-date `build` (216 modules)** | 5,747 ms | **91–133 ms** | **43×–63× faster** |
+| **1-module impl edit (`:no-orgnr`, ABI avoidance)** | 4,838 ms | **272 ms** (`built: 1, cached: 215`) | **17.8× faster** |
+| **Layered `smie dist` (Docker/`jlink`-ready, zero `BootJar`)** | ~5,747 ms + Docker `extract` | **186 ms** (cached `spring.components` + parallel CoW) | **30×+ faster** |
+| **`smie dev-launch web-app` (for `dev-tools/app.py`)** | ~5–10 s | **119 ms** | **>40× faster** |
+| **Full `smie check` (all 98 gates incl. Vev call-graph, Pgway SchemaLinter, module-deps, conventions, AgentsAPI)** | tens of seconds | **1,466 ms** (cold Pgway) / **84 ms** (warm cached) | **>100× cached** |
 
-### `eteo` (19 modules, 13 Vev SQL, 3 Thim KSP2, 4 Riss KSP2, Quiz YAML→JSON, Pgway)
+### `utin` (`social-media-and-ads-platform`, 30 modules, 20 verification gates)
 
-| Scenario | Gradle 9.9.4 (warm daemon) | Smie `v1.0.0` | Speedup |
+| Scenario | Smie `v1.1.0` |
+| :--- | :--- |
+| **Warm no-op `smie dist`** | **55 ms** |
+| **Full `smie check` (20 gates: Vev query/table/call-graph, Pgway + SchemaLinter, conventions, module-deps, AgentsAPI)** | **419 ms** (cold) / **13 ms** (warm cached) |
+| **Live layered `java -jar application.jar`** | Verified Spring Boot 4.2.1 startup on JDK 27 |
+
+### `eteo` (19 modules, 13 Vev SQL, 3 Thim KSP2, 4 Riss KSP2, Quiz YAML→JSON, Pgway + SchemaLinter)
+
+| Scenario | Gradle 9.9.4 (warm daemon) | Smie `v1.1.0` | Speedup |
 | :--- | :--- | :--- | :--- |
 | **Cold full rebuild + package (zero cache)** | 37,035 ms | **5,107 ms** | **7.25× faster** |
-| **No-op up-to-date build (19 modules)** | 1,604 ms | **35 ms** | **45× faster** |
-| **1-module impl edit (`:hashing`)** | 653 ms | **93 ms** (`build`) | **7.0× faster** |
-| **Full `smie check` (16 gates: Vev + tables + Pgway + image resources)** | seconds | **332 ms** (cached Pgway) / **564 ms** (cold Pgway) | — |
+| **Warm no-op `smie dist`** | 1,604 ms | **53 ms** | **30× faster** |
+| **Full `smie check` (17 gates)** | tens of seconds | **342 ms** cold / **330 ms** warm | — |
+| **Live composite `--override no.beint.vev=../vev`** | requires Maven publish | **3,827 ms** (in-place local checkout substitution) | — |
 
-### Verified Library Builds
-- `skald-pdf` (18 JPMS modules + 77/77 `skald-core` JUnit tests passing)
+### Verified Library Builds & Publishing
+- `skald-pdf` (18 JPMS modules + 77/77 `skald-core` JUnit tests)
 - `glimt` (12 JPMS modules, `66 ms`)
 - `pgway` (`core`, `spring`, `test-support`)
 - `riss` (`model`, `runtime`, `compiler`, `spring`, `mcp`)
 - `thim` (`runtime`, `compiler`, `spring`)
-- `vev` (`cluster`, `runtime`, `compiler` + 31/31 `runtime` JUnit tests passing)
+- `vev` (`cluster`, `runtime`, `compiler` + 31/31 `runtime` JUnit tests + `smie bundle` Maven Central ZIP)
 
 ## First-Principles Architecture
 
 - **JDK 27 Only, Zero Legacy**: Directly uses JDK 27 `java.lang.classfile.ClassFile`, virtual threads, and `UnixDomainSocketAddress`.
-- **Immutable Content-Addressed Classpath**: Passes immutable `~/.smie/cache/<key>/output.jar` paths on `-classpath` to `K2JVMCompiler`, `javac`, and `KSP2`, eliminating stale-JAR bugs in `FastJarFileSystem` and sharing mmap caches across all parallel agent worktrees.
-- **Sound Pure-Go JVM + Kotlin ABI Compile Avoidance**: Parses `.class` constant pool, non-private members, `Signature`, `ConstantValue` (`const val`), `kotlin.Metadata`, and detects Kotlin `inline` functions (`$i$f$` in `LocalVariableTable`) so normal edits skip downstream modules while `const val` and `inline fun` edits soundly invalidate callers.
-- **One Shared Stateless Worker + 4-Slot Parallel KSP2 Pool**: One workspace-agnostic C2-JIT-warmed JVM over `/tmp/smie-<uid>-<hash>.sock` serves all parallel worktrees (max 4 GB total vs 40 GB for 10 Gradle daemons), running Kotlin/Java compilation across all CPU cores and up to 4 isolated KSP2 `URLClassLoader` slots in parallel.
-- **APFS CoW `clonefile` CAS + Flat Binary `StatCache`**: Zero-copy APFS `clonefile` restores cached JARs/trees with 0 extra disk bytes across worktrees; flat binary `.smie/statcache.bin` loads 6,000+ file hashes in `< 0.5 ms`.
-- **Persistent Content-Addressed PostgreSQL 19 Cluster (`~/.smie/pg19/`)**: One shared Postgres 19 server across builds and worktrees with databases keyed by `vev_<sha256(pgVer + migrations)>`, plus CAS caching of Vev and Pgway outputs.
-- **Zero-Extraction Layered `smie dist` (and optional `smie boot-jar`)**: Emits `dependencies/lib/`, `modules/lib/`, and a thin `application/application.jar` with standard `MANIFEST.MF` `Class-Path` + `META-INF/spring.components`—eliminating `BootJar` pack-then-unpack in Dockerfiles, launching directly via `java -jar application.jar` with zero `JarLauncher` overhead, and staying 100% compatible with `jdeps`, `jlink`, and `-Xshare:dump` / AOT cache.
-- **Built-In Fast Verification (`smie check`)**: Parallel Vev query/table usage, Pgway offline + live Postgres 19 idempotency verification, JDK 27 Class-File + Go build conventions (SecurityFilterChain `@Order`, controller authorization, `@Value`, SLF4J/Optional/BOM/`@Transactional` hygiene), and image resource checks.
+- **Portable, Cryptographically Verified `smie.lock` (v2)**: Workspace-wide invariant lockfile with zero machine-local paths (portable across macOS, AX42 Linux, and CI) and SHA-256 verification on download and via `smie doctor --verify-checksums`.
+- **Strict `smie.toml` Validation**: Rejects typos and unknown keys immediately via `MetaData.Undecoded()`.
+- **Sound Compile ABI vs Sound Test Caching**: Pure-Go `.class` ABI hashing skips downstream recompiles on impl-only edits while catching `const val` and Kotlin `inline fun` (`$i$f$`) changes; `smie test` soundly hashes full transitive runtime dependency cache keys so upstream impl edits always re-run downstream tests.
+- **One Shared Stateless Worker + Critical-Path Scheduler + 4-Slot Parallel KSP2 Pool**: One C2-JIT-warmed JVM over `/tmp/smie-<uid>-<hash>.sock` serves all parallel worktrees with auto-reconnect, priority-queue critical-path scheduling, immutable CAS classpath JARs, and 4 parallel isolated KSP2 slots.
+- **APFS CoW `clonefile` CAS + Flat Binary `StatCache` + `smie cache gc`**: Zero-copy APFS `clonefile` restores JARs/trees with 0 extra disk bytes across worktrees; flat binary `.smie/statcache.bin` loads 6,000+ file hashes in `< 0.5 ms`; bounded cache eviction via `smie cache gc`.
+- **Zero-Extraction Layered `smie dist` & `smie dev-launch`**: Parallel CoW layers (`dependencies/lib`, `modules/lib`, `application/application.jar`) + cached `META-INF/spring.components` ready for Docker `COPY`, `jdeps`, `jlink`, and direct `java -jar application.jar`.
+- **100% Built-In Verification & Codegen (Zero `build-logic/`)**: Embedded pure-JDK-27 GraphQL codegen, Vev query/table/8-rule call-graph verification, in-process Pgway replay + full 4-rule `SchemaLinter`, all 12 build conventions, unused module dependency gate (`module-deps`), AgentsAPI link verifier (`agents-api-links`), and image resource checks—all CAS-cached.
+- **Composite Local Source Overrides (`smie.local.toml` / `--override`) & Publishing**: Test local edits to `vev`/`thim`/`riss`/`pgway` inside `reai`/`eteo`/`utin` instantly without Maven Central publishing, or ship Maven Central Portal bundles with `smie publish --local` / `smie bundle --sign`.
 
 ## Quick Start
 
 ```sh
-# Import any existing Gradle Kotlin DSL project (reai, eteo, or libraries)
+# Import an existing Gradle project (reai, utin, eteo, or libraries)
 smie import-gradle .
 
 # Build all modules (structured JSON for agents)
 smie build --json
 
-# Build + assemble fast Docker/jlink-ready layered distribution (~300ms)
+# Build + assemble fast Docker/jlink-ready layered distribution
 smie dist
 
-# Or package a single-file Spring Boot executable BootJar
-smie boot-jar
+# Prepare instant dev launch files (for dev-tools/app.py)
+smie dev-launch web-app
 
-# Run all build-time verification gates (Vev, Pgway, conventions, image resources)
+# Run all verification gates (Vev, Pgway + SchemaLinter, conventions, module-deps, AgentsAPI)
 smie check
 
-# Run JUnit 5 tests (cached per module)
+# Run JUnit 5 tests (soundly cached per module)
 smie test
 
-# Build/test only modules affected by git diff
-smie build --affected
-smie test --affected
+# Substitute a local library checkout without publishing to Maven Central
+smie build --override no.beint.vev=../vev
+
+# Diagnostics & cache management
+smie explain no-orgnr
+smie doctor --verify-checksums
+smie worker status
+smie cache stats
+smie cache gc --max-gb 10
+
+# Publish library modules locally or bundle for Maven Central Portal
+smie publish --local
+smie bundle --sign
 ```
 
 ## Installation

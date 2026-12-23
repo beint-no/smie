@@ -23,7 +23,7 @@ import (
 type CheckItemResult struct {
 	Name       string `json:"name"`
 	Module     string `json:"module,omitempty"`
-	Status     string `json:"status"` // "passed", "failed"
+	Status     string `json:"status"` // "passed", "cached", "failed"
 	DurationMs int64  `json:"duration_ms"`
 	Error      string `json:"error,omitempty"`
 }
@@ -36,8 +36,9 @@ type CheckSummary struct {
 	Results    []CheckItemResult `json:"results"`
 }
 
-// RunAll executes workspace and module verification checks after a successful build.
-func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int) (*CheckSummary, error) {
+// RunAll executes all workspace and module verification checks after a successful build
+// with full CAS caching so warm no-op checks complete in milliseconds.
+func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache bool) (*CheckSummary, error) {
 	start := time.Now()
 	if jobs <= 0 {
 		jobs = 8
@@ -61,7 +62,7 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int) (*Check
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, jobs)
 
-	// 1. Per-module Vev query usage checks
+	// 1. Per-module Vev query usage checks (CAS-cached per module JAR key + queriesDir hash)
 	var allVevManifests []string
 	for _, id := range buildRes.ModuleOrder {
 		mr := buildRes.Modules[id]
@@ -72,13 +73,27 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int) (*Check
 		if m.Vev != nil && m.Vev.Enabled && config.BoolVal(m.Vev.VerifyQueryUsage, true) && mr != nil && mr.JarPath != "" {
 			qDir := filepath.Join(m.Dir, m.Vev.Queries)
 			if info, err := os.Stat(qDir); err == nil && info.IsDir() {
+				jarPath := mr.JarPath
+				if mr.CachedJarPath != "" {
+					jarPath = mr.CachedJarPath
+				}
+				jarKey := mr.CacheKey
 				wg.Add(1)
-				go func(mod *config.Module, jarPath, queriesDir string) {
+				go func(mod *config.Module, jp, jk, queriesDir string) {
 					defer wg.Done()
 					sem <- struct{}{}
 					defer func() { <-sem }()
 					t0 := time.Now()
-					resp, err := pool.VerifyVevUsage([]string{jarPath}, queriesDir, mod.Vev.Package, mod.Vev.ClassName, mod.Dir)
+
+					qh, _ := sc.HashDir(queriesDir)
+					kh := sha256.Sum256([]byte("vev-usage:v1|" + jk + "|" + qh + "|" + mod.Vev.Package + "|" + mod.Vev.ClassName))
+					ck := hex.EncodeToString(kh[:])
+					if !noCache && store.HasTestPass(ck) {
+						addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "cached", DurationMs: time.Since(t0).Milliseconds()})
+						return
+					}
+
+					resp, err := pool.VerifyVevUsage([]string{jp}, queriesDir, mod.Vev.Package, mod.Vev.ClassName, mod.Dir)
 					if err != nil {
 						addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "failed", Error: err.Error(), DurationMs: time.Since(t0).Milliseconds()})
 						return
@@ -87,24 +102,26 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int) (*Check
 						addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "failed", Error: resp.Error, DurationMs: time.Since(t0).Milliseconds()})
 						return
 					}
+					_ = store.PutTestPass(ck, []byte("ok"))
 					addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "passed", DurationMs: time.Since(t0).Milliseconds()})
-				}(m, mr.JarPath, qDir)
+				}(m, jarPath, jarKey, qDir)
 			}
 		}
 	}
 
-	// 2. Workspace-wide Vev table usage checks (on any module with verify_table_usage = true)
+	// 2. Workspace-wide Vev table usage & call-graph checks (on modules with verify_table_usage / verify_call_graph)
 	sort.Strings(allVevManifests)
+	ranWorkspaceCallGraph := false
 	for _, id := range buildRes.ModuleOrder {
 		m := proj.Modules[id]
-		if m.Vev != nil && m.Vev.Enabled && m.Vev.VerifyTableUsage && proj.Vev != "" && len(allVevManifests) > 0 {
+		if m.Vev != nil && m.Vev.VerifyTableUsage && proj.Vev != "" && len(allVevManifests) > 0 {
 			wg.Add(1)
 			go func(mod *config.Module) {
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
 				t0 := time.Now()
-				err := runVevTableUsage(proj, mod, buildRes, allVevManifests, sc, pool)
+				err := runVevTableUsage(proj, mod, buildRes, allVevManifests, store, sc, pool, noCache)
 				if err != nil {
 					addResult(CheckItemResult{Name: "vev-table-usage", Module: mod.ID, Status: "failed", Error: err.Error(), DurationMs: time.Since(t0).Milliseconds()})
 				} else {
@@ -112,9 +129,25 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int) (*Check
 				}
 			}(m)
 		}
+		if m.Vev != nil && m.Vev.VerifyCallGraph && !ranWorkspaceCallGraph {
+			ranWorkspaceCallGraph = true
+			wg.Add(1)
+			go func(mod *config.Module) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				t0 := time.Now()
+				err := runVevCallGraph(buildRes, mod.Vev.CallGraphPackages, mod.Vev.TenantBinders, store, pool, noCache)
+				if err != nil {
+					addResult(CheckItemResult{Name: "vev-call-graph", Module: mod.ID, Status: "failed", Error: err.Error(), DurationMs: time.Since(t0).Milliseconds()})
+				} else {
+					addResult(CheckItemResult{Name: "vev-call-graph", Module: mod.ID, Status: "passed", DurationMs: time.Since(t0).Milliseconds()})
+				}
+			}(m)
+		}
 	}
 
-	// 2b. Pgway migration verification (CAS-cached per pgVer + migrationsHash)
+	// 2b. Pgway migration verification + SchemaLinter (in-process in SmieWorker, CAS-cached)
 	for _, id := range buildRes.ModuleOrder {
 		m := proj.Modules[id]
 		if m.Pgway != nil && m.Pgway.Enabled && proj.Pgway != "" {
@@ -124,7 +157,7 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int) (*Check
 				sem <- struct{}{}
 				defer func() { <-sem }()
 				t0 := time.Now()
-				if err := runPgwayVerify(proj, mod, store, sc); err != nil {
+				if err := runPgwayVerify(proj, mod, buildRes, store, sc, pool, noCache); err != nil {
 					addResult(CheckItemResult{Name: "pgway-migrations", Module: mod.ID, Status: "failed", Error: err.Error(), DurationMs: time.Since(t0).Milliseconds()})
 				} else {
 					addResult(CheckItemResult{Name: "pgway-migrations", Module: mod.ID, Status: "passed", DurationMs: time.Since(t0).Milliseconds()})
@@ -146,7 +179,20 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int) (*Check
 			case "image-resources":
 				err = checkImageResources(proj, c)
 			case "conventions":
-				err = runConventionsCheck(proj, buildRes, c, pool)
+				err = runConventionsCheck(proj, buildRes, c, store, sc, pool, noCache)
+			case "module-deps":
+				err = runModuleDepsCheck(proj, buildRes, store, sc, pool, noCache)
+			case "agents-api-links":
+				err = runAgentsAPILinksCheck(proj, c, store, sc, noCache)
+			case "vev-call-graph":
+				var prefixes, binders []string
+				if p := c.Config["packages"]; p != "" {
+					prefixes = splitCSV(p)
+				}
+				if b := c.Config["tenant_binders"]; b != "" {
+					binders = splitCSV(b)
+				}
+				err = runVevCallGraph(buildRes, prefixes, binders, store, pool, noCache)
 			case "exec":
 				err = runExecCheck(proj.RootDir, c)
 			default:
@@ -185,13 +231,61 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int) (*Check
 	return sum, nil
 }
 
+func runVevCallGraph(
+	buildRes *graph.BuildResult,
+	prefixes []string,
+	tenantBinders []string,
+	store *cache.Store,
+	pool *worker.Pool,
+	noCache bool,
+) error {
+	h := sha256.New()
+	h.Write([]byte("vev-call-graph:v1\n"))
+	h.Write([]byte("prefixes=" + strings.Join(prefixes, ",") + "\n"))
+	h.Write([]byte("binders=" + strings.Join(tenantBinders, ",") + "\n"))
+
+	var jars []string
+	for _, id := range buildRes.ModuleOrder {
+		if mr := buildRes.Modules[id]; mr != nil && mr.JarPath != "" {
+			jp := mr.JarPath
+			if mr.CachedJarPath != "" {
+				jp = mr.CachedJarPath
+			}
+			jars = append(jars, jp)
+			h.Write([]byte(id + "=" + mr.CacheKey + "\n"))
+		}
+	}
+	if len(jars) == 0 {
+		return nil
+	}
+	cacheKey := hex.EncodeToString(h.Sum(nil))
+	if !noCache && store.HasTestPass(cacheKey) {
+		return nil
+	}
+
+	resp, err := pool.VerifyCallGraph(jars, prefixes, tenantBinders, true, true)
+	if err != nil {
+		return err
+	}
+	if !resp.OK {
+		if resp.Error != "" {
+			return fmt.Errorf("%s", resp.Error)
+		}
+		return fmt.Errorf("vev call-graph check failed")
+	}
+	_ = store.PutTestPass(cacheKey, []byte("ok"))
+	return nil
+}
+
 func runVevTableUsage(
 	proj *config.Project,
 	m *config.Module,
 	buildRes *graph.BuildResult,
 	manifests []string,
+	store *cache.Store,
 	sc *cache.StatCache,
 	pool *worker.Pool,
+	noCache bool,
 ) error {
 	_, pgVer, err := pgcluster.FindPostgres19Bin()
 	if err != nil {
@@ -210,6 +304,29 @@ func runVevTableUsage(
 	if err != nil {
 		return err
 	}
+
+	schemas := m.Vev.Schemas
+	if len(schemas) == 0 {
+		schemas = []string{"public"}
+	}
+
+	// CAS cache key for vev-table-usage
+	kh := sha256.New()
+	kh.Write([]byte("vev-table-usage:v1\n"))
+	kh.Write([]byte("pg=" + pgVer + "\n"))
+	kh.Write([]byte("vev=" + proj.Vev + "\n"))
+	kh.Write([]byte("mig=" + migHash + "\n"))
+	kh.Write([]byte("schemas=" + strings.Join(schemas, ",") + "\n"))
+	kh.Write([]byte("ignore=" + strings.Join(m.Vev.IgnoredTables, ",") + "\n"))
+	for _, mf := range manifests {
+		mh, _ := sc.HashFile(mf)
+		kh.Write([]byte(filepath.Base(filepath.Dir(mf)) + "=" + mh + "\n"))
+	}
+	cacheKey := hex.EncodeToString(kh.Sum(nil))
+	if !noCache && store.HasTestPass(cacheKey) {
+		return nil
+	}
+
 	sh := sha256.New()
 	sh.Write([]byte(pgVer + "\n" + migHash + "\nnone"))
 	dbName := "vev_" + hex.EncodeToString(sh.Sum(nil))[:24]
@@ -251,10 +368,6 @@ func runVevTableUsage(
 	reportFile := filepath.Join(proj.RootDir, ".smie", "reports", "vev-table-usage.txt")
 	_ = os.MkdirAll(filepath.Dir(reportFile), 0o755)
 
-	schemas := m.Vev.Schemas
-	if len(schemas) == 0 {
-		schemas = []string{"public"}
-	}
 	args := []string{
 		"--mode", "verify-tables",
 		"--manifests-file", manifestListFile,
@@ -281,7 +394,19 @@ func runVevTableUsage(
 		}
 		return fmt.Errorf("vev verify-tables failed")
 	}
+	_ = store.PutTestPass(cacheKey, []byte("ok"))
 	return nil
+}
+
+func splitCSV(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 var (

@@ -25,6 +25,8 @@ type WorkspaceConfig struct {
 	Defaults     ModuleDefaults    `toml:"defaults"`
 	Dependencies map[string]string `toml:"dependencies"`
 	BOMs         map[string]string `toml:"boms"`
+	Overrides    map[string]string `toml:"overrides"`
+	Publish      *PublishConfig    `toml:"publish"`
 	Checks       []CheckConfig     `toml:"checks"`
 
 	// Single-module fields if root smie.toml is also a module.
@@ -172,14 +174,26 @@ type RissConfig struct {
 	LintBaseline               string            `toml:"lint_baseline"`
 }
 
+type PublishConfig struct {
+	Name           string `toml:"name"`
+	Description    string `toml:"description"`
+	URL            string `toml:"url"`
+	License        string `toml:"license"`
+	LicenseURL     string `toml:"license_url"`
+	SCMURL         string `toml:"scm_url"`
+	DeveloperName  string `toml:"developer_name"`
+	DeveloperEmail string `toml:"developer_email"`
+}
+
 type PgwayConfig struct {
-	Enabled                bool     `toml:"enabled"`
-	Migrations             string   `toml:"migrations"`
-	Schema                 string   `toml:"schema"`
-	TenantColumn           string   `toml:"tenant_column"`
-	AllowedCrossTenantFKs  []string `toml:"allowed_cross_tenant_fks"`
-	LintRedundantIndexes   *bool    `toml:"lint_redundant_indexes"`
-	ForbidExplicitNames    bool     `toml:"forbid_explicit_names"`
+	Enabled                         bool     `toml:"enabled"`
+	Migrations                      string   `toml:"migrations"`
+	Schema                          string   `toml:"schema"`
+	TenantColumn                    string   `toml:"tenant_column"`
+	AllowedCrossTenantFKs           []string `toml:"allowed_cross_tenant_fks"`
+	LintRedundantIndexes            *bool    `toml:"lint_redundant_indexes"`
+	LintUnreferencedCompositeUnique *bool    `toml:"lint_unreferenced_composite_unique"`
+	ForbidExplicitNames             bool     `toml:"forbid_explicit_names"`
 }
 
 type KSPConfig struct {
@@ -249,6 +263,7 @@ type ModuleConfig struct {
 	Pgway                *PgwayConfig      `toml:"pgway"`
 	KSP                  *KSPConfig        `toml:"ksp"`
 	SpringBoot           *SpringBootConfig `toml:"spring_boot"`
+	Publish              *PublishConfig    `toml:"publish"`
 	Generators           []GeneratorConfig `toml:"generators"`
 	Checks               []CheckConfig     `toml:"checks"`
 }
@@ -263,6 +278,7 @@ type Module struct {
 	KotlinOnly           bool
 	ProjectDeps          []string
 	ProjectAPIDeps       []string
+	RuntimeProjectDeps   []string
 	MavenDeps            []string
 	MavenAPIDeps         []string
 	CompileOnlyMaven     []string
@@ -289,6 +305,7 @@ type Module struct {
 	Pgway                *PgwayConfig
 	KSP                  *KSPConfig
 	SpringBoot           *SpringBootConfig
+	Publish              *PublishConfig
 	Generators           []GeneratorConfig
 	Checks               []CheckConfig
 }
@@ -311,6 +328,8 @@ type Project struct {
 	Repositories []string
 	BOMs         []string
 	Dependencies map[string]string
+	Overrides    map[string]string
+	Publish      *PublishConfig
 	Modules      map[string]*Module
 	ModuleOrder  []string
 	Checks       []CheckConfig
@@ -363,8 +382,34 @@ func Load(rootDir string) (*Project, error) {
 	}
 	rootFile := filepath.Join(absRoot, "smie.toml")
 	var ws WorkspaceConfig
-	if _, err := toml.DecodeFile(rootFile, &ws); err != nil {
+	md, err := toml.DecodeFile(rootFile, &ws)
+	if err != nil {
 		return nil, fmt.Errorf("parse %s: %w", rootFile, err)
+	}
+	if err := checkUndecoded(rootFile, md); err != nil {
+		return nil, err
+	}
+
+	// Merge optional gitignored smie.local.toml [overrides]
+	overrides := make(map[string]string, len(ws.Overrides))
+	for k, v := range ws.Overrides {
+		overrides[k] = v
+	}
+	localFile := filepath.Join(absRoot, "smie.local.toml")
+	if _, err := os.Stat(localFile); err == nil {
+		var localCfg struct {
+			Overrides map[string]string `toml:"overrides"`
+		}
+		lmd, lerr := toml.DecodeFile(localFile, &localCfg)
+		if lerr != nil {
+			return nil, fmt.Errorf("parse %s: %w", localFile, lerr)
+		}
+		if err := checkUndecoded(localFile, lmd); err != nil {
+			return nil, err
+		}
+		for k, v := range localCfg.Overrides {
+			overrides[k] = v
+		}
 	}
 
 	kotlinVer := ws.Workspace.Kotlin
@@ -429,6 +474,8 @@ func Load(rootDir string) (*Project, error) {
 		Repositories: repos,
 		BOMs:         boms,
 		Dependencies: ws.Dependencies,
+		Overrides:    overrides,
+		Publish:      ws.Publish,
 		Modules:      make(map[string]*Module),
 		Checks:       ws.Checks,
 	}
@@ -464,6 +511,7 @@ func Load(rootDir string) (*Project, error) {
 			Pgway:                ws.Pgway,
 			KSP:                  ws.KSP,
 			SpringBoot:           ws.SpringBoot,
+			Publish:              ws.Publish,
 			Generators:           ws.Generators,
 			Checks:               ws.Checks,
 		}
@@ -493,7 +541,10 @@ func Load(rootDir string) (*Project, error) {
 				continue
 			}
 			seen[cleanID] = true
-			mc := loadModuleConfig(modDir)
+			mc, err := loadModuleConfig(modDir)
+			if err != nil {
+				return nil, err
+			}
 			mod, err := buildModule(cleanID, modDir, customRel, mc, &ws, proj)
 			if err != nil {
 				return nil, err
@@ -530,8 +581,12 @@ func Load(rootDir string) (*Project, error) {
 			var mc ModuleConfig
 			modFile := filepath.Join(modDir, "smie.toml")
 			if _, err := os.Stat(modFile); err == nil {
-				if _, err := toml.DecodeFile(modFile, &mc); err != nil {
+				mmd, err := toml.DecodeFile(modFile, &mc)
+				if err != nil {
 					return nil, fmt.Errorf("parse %s: %w", modFile, err)
+				}
+				if err := checkUndecoded(modFile, mmd); err != nil {
+					return nil, err
 				}
 			}
 			mod, err := buildModule(modID, modDir, relDir, mc, &ws, proj)
@@ -557,6 +612,11 @@ func Load(rootDir string) (*Project, error) {
 				return nil, fmt.Errorf("module %q api_deps references unknown module %q", id, dep)
 			}
 		}
+		for _, dep := range m.RuntimeProjectDeps {
+			if _, ok := proj.Modules[dep]; !ok {
+				return nil, fmt.Errorf("module %q runtime_only references unknown module %q", id, dep)
+			}
+		}
 		for _, dep := range m.TestProjectDeps {
 			if _, ok := proj.Modules[dep]; !ok {
 				return nil, fmt.Errorf("module %q test_deps references unknown module %q", id, dep)
@@ -567,13 +627,32 @@ func Load(rootDir string) (*Project, error) {
 	return proj, nil
 }
 
-func loadModuleConfig(modDir string) ModuleConfig {
+func checkUndecoded(path string, md toml.MetaData) error {
+	undecoded := md.Undecoded()
+	if len(undecoded) == 0 {
+		return nil
+	}
+	names := make([]string, len(undecoded))
+	for i, k := range undecoded {
+		names[i] = k.String()
+	}
+	sort.Strings(names)
+	return fmt.Errorf("parse %s: unknown configuration key(s): %s", path, strings.Join(names, ", "))
+}
+
+func loadModuleConfig(modDir string) (ModuleConfig, error) {
 	var mc ModuleConfig
 	modFile := filepath.Join(modDir, "smie.toml")
 	if _, err := os.Stat(modFile); err == nil {
-		_, _ = toml.DecodeFile(modFile, &mc)
+		md, err := toml.DecodeFile(modFile, &mc)
+		if err != nil {
+			return mc, fmt.Errorf("parse %s: %w", modFile, err)
+		}
+		if err := checkUndecoded(modFile, md); err != nil {
+			return mc, err
+		}
 	}
-	return mc
+	return mc, nil
 }
 
 func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig, proj *Project) (*Module, error) {
@@ -644,6 +723,7 @@ func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig, p
 		Pgway:            mc.Pgway,
 		KSP:              mc.KSP,
 		SpringBoot:       mc.SpringBoot,
+		Publish:          mc.Publish,
 		Generators:       mc.Generators,
 		Checks:           mc.Checks,
 	}
@@ -700,7 +780,7 @@ func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig, p
 			}
 		}
 		for _, d := range ws.Defaults.RuntimeOnlyDeps {
-			if err := classifyDep(d, nil, &m.RuntimeOnlyMaven); err != nil {
+			if err := classifyDep(d, &m.RuntimeProjectDeps, &m.RuntimeOnlyMaven); err != nil {
 				return nil, err
 			}
 		}
@@ -730,7 +810,7 @@ func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig, p
 		}
 	}
 	for _, d := range mc.RuntimeOnlyDeps {
-		if err := classifyDep(d, nil, &m.RuntimeOnlyMaven); err != nil {
+		if err := classifyDep(d, &m.RuntimeProjectDeps, &m.RuntimeOnlyMaven); err != nil {
 			return nil, err
 		}
 	}
@@ -751,13 +831,7 @@ func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig, p
 	}
 
 	// Normalize Vev defaults + automatic runtime dependency
-	if m.Vev != nil && m.Vev.Enabled {
-		if m.Vev.ClassName == "" {
-			m.Vev.ClassName = "Queries"
-		}
-		if m.Vev.Queries == "" {
-			m.Vev.Queries = "src/main/sql"
-		}
+	if m.Vev != nil && (m.Vev.Enabled || m.Vev.VerifyTableUsage || m.Vev.VerifyCallGraph) {
 		if m.Vev.Migrations == "" {
 			if ws.Defaults.VevMigrations != "" {
 				m.Vev.Migrations = ws.Defaults.VevMigrations
@@ -765,14 +839,22 @@ func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig, p
 				m.Vev.Migrations = "src/main/resources/db/migration"
 			}
 		}
-		if m.Vev.Package == "" && ws.Defaults.VevPackagePrefix != "" {
-			m.Vev.Package = ws.Defaults.VevPackagePrefix + strings.ReplaceAll(strings.ReplaceAll(id, "-", ""), ":", ".")
-		}
 		if len(m.Vev.CallGraphPackages) == 0 {
 			m.Vev.CallGraphPackages = ws.Defaults.VevCallGraphPackages
 		}
 		if len(m.Vev.TenantBinders) == 0 {
 			m.Vev.TenantBinders = ws.Defaults.VevTenantBinders
+		}
+	}
+	if m.Vev != nil && m.Vev.Enabled {
+		if m.Vev.ClassName == "" {
+			m.Vev.ClassName = "Queries"
+		}
+		if m.Vev.Queries == "" {
+			m.Vev.Queries = "src/main/sql"
+		}
+		if m.Vev.Package == "" && ws.Defaults.VevPackagePrefix != "" {
+			m.Vev.Package = ws.Defaults.VevPackagePrefix + strings.ReplaceAll(strings.ReplaceAll(id, "-", ""), ":", ".")
 		}
 		if proj.Vev != "" {
 			m.MavenDeps = appendUnique(m.MavenDeps, "no.beint.vev:runtime:"+proj.Vev)
