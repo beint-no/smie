@@ -13,21 +13,33 @@ import (
 )
 
 var (
-	reInclude     = regexp.MustCompile(`include\(([^)]+)\)`)
-	reQuoted      = regexp.MustCompile(`"([^"]+)"`)
-	reJavaLang    = regexp.MustCompile(`JavaLanguageVersion\.of\(\s*(\d+)\s*\)`)
-	reProjDep     = regexp.MustCompile(`(implementation|api|testImplementation|testApi)\(\s*project\(\s*"([^"]+)"\s*\)\s*\)`)
-	reLibDep      = regexp.MustCompile(`(implementation|api|testImplementation|testApi|compileOnly|runtimeOnly)\(\s*libs\.([a-zA-Z0-9_.]+)\s*\)`)
-	reStrDep      = regexp.MustCompile(`(implementation|api|testImplementation|testApi|compileOnly|runtimeOnly)\(\s*"([^"]+)"\s*\)`)
+	reInclude       = regexp.MustCompile(`include\(([^)]+)\)`)
+	reProjectDir    = regexp.MustCompile(`project\(\s*"([^"]+)"\s*\)\.projectDir\s*=\s*file\(\s*"([^"]+)"\s*\)`)
+	reQuoted        = regexp.MustCompile(`"([^"]+)"`)
+	reGroup         = regexp.MustCompile(`(?m)^\s*group\s*=\s*"([^"]+)"`)
+	reVersion       = regexp.MustCompile(`(?m)^\s*version\s*=\s*"([^"]+)"`)
+	reKotlinPlugVer = regexp.MustCompile(`kotlin\("jvm"\)\s+version\s+"([^"]+)"`)
+	reProjDep       = regexp.MustCompile(`(implementation|api|compileOnly|runtimeOnly|testImplementation|testApi|testRuntimeOnly)\(\s*project\(\s*"([^"]+)"\s*\)\s*\)`)
+	reLibDep        = regexp.MustCompile(`(implementation|api|compileOnly|runtimeOnly|testImplementation|testApi|testRuntimeOnly|annotationProcessor)\(\s*libs\.([a-zA-Z0-9_.]+)\s*\)`)
+	reStrDep        = regexp.MustCompile(`(implementation|api|compileOnly|compileOnlyApi|runtimeOnly|testImplementation|testApi|testRuntimeOnly|annotationProcessor)\(\s*"([^"]+)"\s*\)`)
+	reAddDep        = regexp.MustCompile(`add\(\s*"(implementation|api|compileOnly|compileOnlyApi|runtimeOnly|testImplementation|testApi|testRuntimeOnly|annotationProcessor)"\s*,\s*"([^"]+)"\s*\)`)
+	rePlatformDep   = regexp.MustCompile(`platform\(\s*"([^"]+)"\s*\)`)
+	reGradPropExpr  = regexp.MustCompile(`\$\{providers\.gradleProperty\("([^"]+)"\)\.get\(\)\}`)
+	reLocalValStr   = regexp.MustCompile(`(?m)^\s*val\s+([a-zA-Z0-9_]+)\s*=\s*"([^"]+)"`)
+	reModuleDecl    = regexp.MustCompile(`(?m)^\s*(?:open\s+)?module\s+([a-zA-Z0-9_.]+)\s*\{`)
+	reModuleReq     = regexp.MustCompile(`(?m)^\s*requires\s+(?:(transitive|static)\s+)*([a-zA-Z0-9_.]+)\s*;`)
+	reExcludeGM     = regexp.MustCompile(`exclude\(\s*group\s*=\s*"([^"]+)"\s*,\s*module\s*=\s*"([^"]+)"\s*\)`)
+	reExcludeG      = regexp.MustCompile(`exclude\(\s*group\s*=\s*"([^"]+)"\s*\)`)
+	reLineComment   = regexp.MustCompile(`(?m)//.*$`)
 )
 
 type libsCatalog struct {
-	Versions  map[string]string            `toml:"versions"`
-	Libraries map[string]map[string]any    `toml:"libraries"`
-	Plugins   map[string]map[string]any    `toml:"plugins"`
+	Versions  map[string]string         `toml:"versions"`
+	Libraries map[string]map[string]any `toml:"libraries"`
+	Plugins   map[string]map[string]any `toml:"plugins"`
 }
 
-// ImportGradle converts a Gradle Kotlin DSL project into smie.toml files.
+// ImportGradle converts a Gradle Kotlin DSL project (reai, eteo, or libraries) into smie.toml files.
 func ImportGradle(dir string, overwrite bool) (int, error) {
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
@@ -41,21 +53,53 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 		}
 	}
 
-	// Parse gradle/libs.versions.toml if present
+	settingsBytes, _ := os.ReadFile(filepath.Join(absDir, "settings.gradle.kts"))
+	settingsText := string(settingsBytes)
+	rootBuildBytes, _ := os.ReadFile(filepath.Join(absDir, "build.gradle.kts"))
+	rootBuildText := string(rootBuildBytes)
+	rootProps := readProps(filepath.Join(absDir, "gradle.properties"))
+
+	isReaiConventions := strings.Contains(settingsText, `id("no.reai.settings")`)
+	isEteoConventions := fileExists(filepath.Join(absDir, "build-logic", "src", "main", "kotlin", "eteo.jvm-conventions.gradle.kts"))
+
+	// Parse gradle/libs.versions.toml
 	kotlinVer := config.DefaultKotlinVersion
-	jvmVer := config.DefaultJVMTarget
+	kspVer := config.DefaultKSPVersion
+	if v := rootProps["kotlinVersion"]; v != "" {
+		kotlinVer = v
+	}
+	if v := rootProps["kspVersion"]; v != "" {
+		kspVer = v
+	}
+	springBootVer := ""
+	vevVer := ""
+	thimVer := ""
+	rissVer := ""
+	pgwayVer := ""
 	depsMap := make(map[string]string)
 	bomsMap := make(map[string]string)
 
 	libsPath := filepath.Join(absDir, "gradle", "libs.versions.toml")
-	if _, err := os.Stat(libsPath); err == nil {
+	if fileExists(libsPath) {
 		var cat libsCatalog
 		if _, err := toml.DecodeFile(libsPath, &cat); err == nil {
-			if kv, ok := cat.Versions["kotlin"]; ok && kv != "" {
-				kotlinVer = kv
+			if v := cat.Versions["kotlin"]; v != "" {
+				kotlinVer = v
 			}
-			if sbv, ok := cat.Versions["spring-boot"]; ok && sbv != "" {
-				bomsMap["spring-boot"] = "org.springframework.boot:spring-boot-dependencies:" + sbv
+			if v := cat.Versions["spring-boot"]; v != "" {
+				springBootVer = v
+			}
+			if v := cat.Versions["vev"]; v != "" {
+				vevVer = v
+			}
+			if v := cat.Versions["thim"]; v != "" {
+				thimVer = v
+			}
+			if v := cat.Versions["riss"]; v != "" {
+				rissVer = v
+			}
+			if v := cat.Versions["pgway"]; v != "" {
+				pgwayVer = v
 			}
 			for alias, entry := range cat.Libraries {
 				mod, _ := entry["module"].(string)
@@ -86,33 +130,123 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 		}
 	}
 
-	// Detect JVM version from root build.gradle.kts if present
-	if rootGradle, err := os.ReadFile(filepath.Join(absDir, "build.gradle.kts")); err == nil {
-		if m := reJavaLang.FindSubmatch(rootGradle); len(m) == 2 {
-			jvmVer = string(m[1])
-		}
+	if m := reKotlinPlugVer.FindStringSubmatch(rootBuildText); len(m) == 2 {
+		kotlinVer = m[1]
 	}
 
-	// Parse settings.gradle.kts
-	settingsPath := filepath.Join(absDir, "settings.gradle.kts")
+	// Detect workspace group & version
+	wsName := filepath.Base(absDir)
+	wsGroup := wsName
+	wsVersion := "0.0.1-SNAPSHOT"
+	if isReaiConventions {
+		wsGroup = "no.reai"
+	}
+	if m := reGroup.FindStringSubmatch(rootBuildText); len(m) == 2 {
+		wsGroup = m[1]
+	}
+	if m := reVersion.FindStringSubmatch(rootBuildText); len(m) == 2 {
+		wsVersion = m[1]
+	}
+
+	// Parse modules and custom projectDir mappings from settings.gradle.kts
 	var modules []string
-	if data, err := os.ReadFile(settingsPath); err == nil {
-		text := string(data)
-		for _, m := range reInclude.FindAllStringSubmatch(text, -1) {
-			for _, q := range reQuoted.FindAllStringSubmatch(m[1], -1) {
-				modID := strings.TrimPrefix(q[1], ":")
+	seenMod := make(map[string]bool)
+	moduleDirs := make(map[string]string)
+	cleanSettings := reLineComment.ReplaceAllString(settingsText, "")
+	for _, m := range reProjectDir.FindAllStringSubmatch(cleanSettings, -1) {
+		modID := strings.TrimPrefix(m[1], ":")
+		moduleDirs[modID] = m[2]
+	}
+	for _, m := range reInclude.FindAllStringSubmatch(cleanSettings, -1) {
+		for _, q := range reQuoted.FindAllStringSubmatch(m[1], -1) {
+			modID := strings.TrimPrefix(q[1], ":")
+			if strings.Contains(modID, "$") {
+				continue
+			}
+			if !seenMod[modID] {
+				seenMod[modID] = true
 				modules = append(modules, modID)
 			}
 		}
 	}
 	sort.Strings(modules)
 
-	wsName := filepath.Base(absDir)
+	// Scan root build.gradle.kts and module build files for BOMs and subprojects defaults
+	var subCompileOnly, subTestDeps, subTestRuntimeOnly []string
+	for _, pm := range rePlatformDep.FindAllStringSubmatch(rootBuildText, -1) {
+		coord := pm[1]
+		if strings.Contains(coord, "$") {
+			continue
+		}
+		parts := strings.Split(coord, ":")
+		if len(parts) == 3 {
+			bomsMap[parts[1]] = coord
+		}
+	}
+	if subBlock := extractBlock(reLineComment.ReplaceAllString(rootBuildText, ""), "subprojects"); subBlock != "" {
+		for _, m := range reAddDep.FindAllStringSubmatch(subBlock, -1) {
+			switch m[1] {
+			case "compileOnly", "compileOnlyApi":
+				subCompileOnly = appendUnique(subCompileOnly, m[2])
+			case "testImplementation", "testApi":
+				subTestDeps = appendUnique(subTestDeps, m[2])
+			case "testRuntimeOnly":
+				subTestRuntimeOnly = appendUnique(subTestRuntimeOnly, m[2])
+			}
+		}
+	}
+
+	// Map JPMS module names (from module-info.java) to Smie module IDs
+	jpmsModToID := make(map[string]string)
+	for _, modID := range modules {
+		relDir := strings.ReplaceAll(modID, ":", string(filepath.Separator))
+		if custom, ok := moduleDirs[modID]; ok {
+			relDir = filepath.FromSlash(custom)
+		}
+		if mi, err := os.ReadFile(filepath.Join(absDir, relDir, "src", "main", "java", "module-info.java")); err == nil {
+			if m := reModuleDecl.FindSubmatch(mi); len(m) == 2 {
+				jpmsModToID[string(m[1])] = modID
+			}
+		}
+		if b, err := os.ReadFile(filepath.Join(absDir, relDir, "build.gradle.kts")); err == nil {
+			for _, pm := range rePlatformDep.FindAllStringSubmatch(string(b), -1) {
+				coord := pm[1]
+				if strings.Contains(coord, "$") {
+					continue
+				}
+				parts := strings.Split(coord, ":")
+				if len(parts) == 3 {
+					bomsMap[parts[1]] = coord
+				}
+			}
+		}
+	}
+
+	// Write root smie.toml
 	var sb strings.Builder
 	sb.WriteString("[workspace]\n")
 	sb.WriteString(fmt.Sprintf("name = %q\n", wsName))
+	sb.WriteString(fmt.Sprintf("group = %q\n", wsGroup))
+	sb.WriteString(fmt.Sprintf("version = %q\n", wsVersion))
 	sb.WriteString(fmt.Sprintf("kotlin = %q\n", kotlinVer))
-	sb.WriteString(fmt.Sprintf("jvm = %q\n", jvmVer))
+	if kspVer != "" && (thimVer != "" || rissVer != "") {
+		sb.WriteString(fmt.Sprintf("ksp = %q\n", kspVer))
+	}
+	if springBootVer != "" {
+		sb.WriteString(fmt.Sprintf("spring_boot = %q\n", springBootVer))
+	}
+	if vevVer != "" {
+		sb.WriteString(fmt.Sprintf("vev = %q\n", vevVer))
+	}
+	if thimVer != "" {
+		sb.WriteString(fmt.Sprintf("thim = %q\n", thimVer))
+	}
+	if rissVer != "" {
+		sb.WriteString(fmt.Sprintf("riss = %q\n", rissVer))
+	}
+	if pgwayVer != "" {
+		sb.WriteString(fmt.Sprintf("pgway = %q\n", pgwayVer))
+	}
 	if len(modules) > 0 {
 		sb.WriteString("modules = [\n")
 		for _, m := range modules {
@@ -120,21 +254,83 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 		}
 		sb.WriteString("]\n")
 	}
+	if len(moduleDirs) > 0 {
+		sb.WriteString("\n[workspace.module_dirs]\n")
+		for _, k := range sortedKeys(moduleDirs) {
+			sb.WriteString(fmt.Sprintf("%q = %q\n", k, moduleDirs[k]))
+		}
+	}
+
+	// Defaults section for reai / eteo conventions
+	if isReaiConventions {
+		sb.WriteString("\n[defaults]\n")
+		sb.WriteString("plugins = [\"spring\"]\n")
+		sb.WriteString("deps = [\"kotlin-reflect\", \"jackson-module-kotlin\", \"riss-runtime\", \"spring-boot-starter-jdbc\"]\n")
+		sb.WriteString("kotlin_args = [\n")
+		sb.WriteString("  \"-Werror\",\n")
+		sb.WriteString("  \"-java-parameters\",\n")
+		sb.WriteString("  \"-Xemit-jvm-type-annotations\",\n")
+		sb.WriteString("  \"-Xno-source-debug-extension\",\n")
+		sb.WriteString("  \"-Wextra\",\n")
+		sb.WriteString("  \"-Xwarning-level=REDUNDANT_VISIBILITY_MODIFIER:disabled\",\n")
+		sb.WriteString("  \"-Xjspecify-annotations=strict\",\n")
+		sb.WriteString("  \"-Xconsistent-data-class-copy-visibility\",\n")
+		sb.WriteString("  \"-Xreturn-value-checker=full\",\n")
+		sb.WriteString("]\n")
+		sb.WriteString("javac_args = [\"--enable-preview\", \"-parameters\", \"-Xlint:all\", \"-Werror\"]\n")
+		sb.WriteString("vev_migrations = \"db/src/main/resources/db/migration\"\n")
+		sb.WriteString("vev_call_graph_packages = [\"no.reai\"]\n")
+		sb.WriteString("vev_tenant_binders = [\"no.reai.ctx.TenantIdOverride.withTenant\", \"no.reai.db.CurrentTenantResolver.withTenant\"]\n")
+	} else if isEteoConventions {
+		sb.WriteString("\n[defaults]\n")
+		sb.WriteString("kotlin_args = [\n")
+		sb.WriteString("  \"-Werror\",\n")
+		sb.WriteString("  \"-Wextra\",\n")
+		sb.WriteString("  \"-Xreturn-value-checker=full\",\n")
+		sb.WriteString("  \"-Xjspecify-annotations=strict\",\n")
+		sb.WriteString("  \"-Xconsistent-data-class-copy-visibility\",\n")
+		sb.WriteString("]\n")
+		sb.WriteString("javac_args = [\"-Xlint:all\", \"-Werror\"]\n")
+		sb.WriteString("vev_migrations = \"web-app/src/main/resources/db/migration\"\n")
+		sb.WriteString("vev_package_prefix = \"no.eteo.sql.\"\n")
+	} else if len(subCompileOnly) > 0 || len(subTestDeps) > 0 || len(subTestRuntimeOnly) > 0 || strings.Contains(rootBuildText, "workingDir = rootProject.projectDir") {
+		sb.WriteString("\n[defaults]\n")
+		if len(subCompileOnly) > 0 {
+			writeTomlList(&sb, "compile_only", subCompileOnly)
+		}
+		if len(subTestDeps) > 0 {
+			writeTomlList(&sb, "test_deps", subTestDeps)
+		}
+		if len(subTestRuntimeOnly) > 0 {
+			writeTomlList(&sb, "test_runtime_only", subTestRuntimeOnly)
+		}
+		if strings.Contains(rootBuildText, "workingDir = rootProject.projectDir") {
+			sb.WriteString("test_working_dir = \"root\"\n")
+		}
+	}
 
 	if len(bomsMap) > 0 {
 		sb.WriteString("\n[boms]\n")
-		keys := sortedKeys(bomsMap)
-		for _, k := range keys {
+		for _, k := range sortedKeys(bomsMap) {
 			sb.WriteString(fmt.Sprintf("%q = %q\n", k, bomsMap[k]))
 		}
 	}
 
 	if len(depsMap) > 0 {
 		sb.WriteString("\n[dependencies]\n")
-		keys := sortedKeys(depsMap)
-		for _, k := range keys {
+		for _, k := range sortedKeys(depsMap) {
 			sb.WriteString(fmt.Sprintf("%q = %q\n", k, depsMap[k]))
 		}
+	}
+
+	// Workspace-level checks (e.g. eteo image-resource-check)
+	if strings.Contains(rootBuildText, `id("image-resource-check")`) {
+		sb.WriteString("\n[[checks]]\n")
+		sb.WriteString("name = \"image-resources\"\n")
+		sb.WriteString("kind = \"image-resources\"\n")
+		sb.WriteString("[checks.config]\n")
+		sb.WriteString("static_root = \"web-app/src/main/resources/static\"\n")
+		sb.WriteString("quiz_data_root = \"quiz/src/main/resources/quiz_data\"\n")
 	}
 
 	if err := os.WriteFile(rootSmie, []byte(sb.String()), 0o644); err != nil {
@@ -145,88 +341,560 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 	count := 1
 	for _, modID := range modules {
 		relDir := strings.ReplaceAll(modID, ":", string(filepath.Separator))
+		if custom, ok := moduleDirs[modID]; ok {
+			relDir = filepath.FromSlash(custom)
+		}
 		modDir := filepath.Join(absDir, relDir)
-		gradleFile := filepath.Join(modDir, "build.gradle.kts")
-		if _, err := os.Stat(gradleFile); err != nil {
-			continue
+		if err := writeModuleToml(absDir, modID, modDir, isReaiConventions, isEteoConventions, rootProps, jpmsModToID); err != nil {
+			return count, err
 		}
-		gBytes, err := os.ReadFile(gradleFile)
-		if err != nil {
-			continue
-		}
-		gText := string(gBytes)
-
-		var deps, apiDeps, compileOnlyDeps, runtimeOnlyDeps, testDeps []string
-		for _, m := range reProjDep.FindAllStringSubmatch(gText, -1) {
-			kind := m[1]
-			target := ":" + strings.TrimPrefix(m[2], ":")
-			switch kind {
-			case "api":
-				apiDeps = append(apiDeps, target)
-			case "testImplementation", "testApi":
-				testDeps = append(testDeps, target)
-			default:
-				deps = append(deps, target)
-			}
-		}
-		for _, m := range reLibDep.FindAllStringSubmatch(gText, -1) {
-			kind := m[1]
-			alias := strings.ReplaceAll(m[2], ".", "-")
-			switch kind {
-			case "api":
-				apiDeps = append(apiDeps, alias)
-			case "compileOnly":
-				compileOnlyDeps = append(compileOnlyDeps, alias)
-			case "runtimeOnly":
-				runtimeOnlyDeps = append(runtimeOnlyDeps, alias)
-			case "testImplementation", "testApi":
-				testDeps = append(testDeps, alias)
-			default:
-				deps = append(deps, alias)
-			}
-		}
-		for _, m := range reStrDep.FindAllStringSubmatch(gText, -1) {
-			kind := m[1]
-			coord := m[2]
-			switch kind {
-			case "api":
-				apiDeps = append(apiDeps, coord)
-			case "compileOnly":
-				compileOnlyDeps = append(compileOnlyDeps, coord)
-			case "runtimeOnly":
-				runtimeOnlyDeps = append(runtimeOnlyDeps, coord)
-			case "testImplementation", "testApi":
-				testDeps = append(testDeps, coord)
-			default:
-				deps = append(deps, coord)
-			}
-		}
-
-		var msb strings.Builder
-		if len(deps) > 0 {
-			writeTomlList(&msb, "deps", deps)
-		}
-		if len(apiDeps) > 0 {
-			writeTomlList(&msb, "api_deps", apiDeps)
-		}
-		if len(compileOnlyDeps) > 0 {
-			writeTomlList(&msb, "compile_only", compileOnlyDeps)
-		}
-		if len(runtimeOnlyDeps) > 0 {
-			writeTomlList(&msb, "runtime_only", runtimeOnlyDeps)
-		}
-		if len(testDeps) > 0 {
-			writeTomlList(&msb, "test_deps", testDeps)
-		}
-		if msb.Len() > 0 {
-			if err := os.WriteFile(filepath.Join(modDir, "smie.toml"), []byte(msb.String()), 0o644); err != nil {
-				return count, err
-			}
+		if fileExists(filepath.Join(modDir, "smie.toml")) {
 			count++
 		}
 	}
 
 	return count, nil
+}
+
+func writeModuleToml(rootDir, modID, modDir string, isReai, isEteo bool, rootProps map[string]string, jpmsModToID map[string]string) error {
+	gradleFile := filepath.Join(modDir, "build.gradle.kts")
+	gBytes, _ := os.ReadFile(gradleFile)
+	mergedProps := make(map[string]string, len(rootProps))
+	for k, v := range rootProps {
+		mergedProps[k] = v
+	}
+	for _, vm := range reLocalValStr.FindAllStringSubmatch(string(gBytes), -1) {
+		mergedProps[vm[1]] = vm[2]
+	}
+	rawText := expandGradleProps(string(gBytes), mergedProps)
+	cleanText := stripConstraintsBlock(reLineComment.ReplaceAllString(rawText, ""))
+
+	// Check module gradle.properties for reai.kotlinOnly=true
+	kotlinOnly := false
+	if propBytes, err := os.ReadFile(filepath.Join(modDir, "gradle.properties")); err == nil {
+		if strings.Contains(string(propBytes), "reai.kotlinOnly=true") {
+			kotlinOnly = true
+		}
+	}
+
+	hasSpringBoot := strings.Contains(cleanText, `id("org.springframework.boot")`) || strings.Contains(cleanText, `libs.plugins.spring.boot`)
+	hasSpringPlugin := strings.Contains(cleanText, `libs.plugins.kotlin.plugin.spring`) || strings.Contains(cleanText, `org.jetbrains.kotlin.plugin.spring`)
+	hasVev := strings.Contains(cleanText, `libs.plugins.vev`) || strings.Contains(cleanText, `id("no.beint.vev")`) || strings.Contains(cleanText, `id("eteo.vev-conventions")`)
+	hasEteoVev := strings.Contains(cleanText, `id("eteo.vev-conventions")`)
+	hasThim := strings.Contains(cleanText, `id("no.beint.thim")`) || strings.Contains(cleanText, `libs.plugins.thim`)
+	hasRiss := strings.Contains(cleanText, `alias(libs.plugins.riss)`) || strings.Contains(cleanText, `id("no.beint.riss")`)
+	hasRissVal := strings.Contains(cleanText, `libs.plugins.riss.validation`) || strings.Contains(cleanText, `id("no.beint.riss.validation")`)
+	hasPgway := strings.Contains(cleanText, `libs.plugins.pgway`) || strings.Contains(cleanText, `id("no.beint.pgway")`)
+	hasQuizData := strings.Contains(cleanText, `id("quiz-data-compilation")`)
+	hasGraphql := strings.Contains(cleanText, `GenerateGraphqlTask`)
+	hasMcpCatalog := strings.Contains(cleanText, `compileMcpCatalog`)
+
+	// Parse dependencies
+	var deps, apiDeps, compileOnlyDeps, runtimeOnlyDeps, testDeps, testRuntimeOnlyDeps, apDeps []string
+	if hasEteoVev && modID != "db" {
+		deps = appendUnique(deps, ":db")
+	}
+
+	addDep := func(kind, val string) {
+		switch kind {
+		case "api":
+			apiDeps = appendUnique(apiDeps, val)
+		case "compileOnly", "compileOnlyApi":
+			compileOnlyDeps = appendUnique(compileOnlyDeps, val)
+		case "runtimeOnly":
+			runtimeOnlyDeps = appendUnique(runtimeOnlyDeps, val)
+		case "testImplementation", "testApi":
+			testDeps = appendUnique(testDeps, val)
+		case "testRuntimeOnly":
+			testRuntimeOnlyDeps = appendUnique(testRuntimeOnlyDeps, val)
+		case "annotationProcessor":
+			apDeps = appendUnique(apDeps, val)
+		default:
+			deps = appendUnique(deps, val)
+		}
+	}
+
+	// Auto-wire JPMS module-info.java internal workspace requires
+	if mi, err := os.ReadFile(filepath.Join(modDir, "src", "main", "java", "module-info.java")); err == nil {
+		for _, m := range reModuleReq.FindAllStringSubmatch(string(mi), -1) {
+			reqMod := m[2]
+			if targetID, ok := jpmsModToID[reqMod]; ok && targetID != modID {
+				if strings.Contains(m[0], "transitive") {
+					addDep("api", ":"+targetID)
+				} else {
+					addDep("implementation", ":"+targetID)
+				}
+			}
+		}
+	}
+
+	for _, m := range reProjDep.FindAllStringSubmatch(cleanText, -1) {
+		target := ":" + strings.TrimPrefix(m[2], ":")
+		// Gradle runtimeOnly(project(":ui-library")) needs project in deps so it's built in the DAG
+		if m[1] == "runtimeOnly" {
+			addDep("implementation", target)
+		} else {
+			addDep(m[1], target)
+		}
+	}
+	for _, m := range reLibDep.FindAllStringSubmatch(cleanText, -1) {
+		alias := strings.ReplaceAll(m[2], ".", "-")
+		addDep(m[1], alias)
+	}
+	for _, m := range reStrDep.FindAllStringSubmatch(cleanText, -1) {
+		if strings.Contains(m[2], "$") {
+			continue
+		}
+		addDep(m[1], m[2])
+	}
+
+	// Runtime excludes
+	var runtimeExcludes []string
+	for _, m := range reExcludeGM.FindAllStringSubmatch(cleanText, -1) {
+		runtimeExcludes = appendUnique(runtimeExcludes, m[1]+":"+m[2])
+	}
+	for _, m := range reExcludeG.FindAllStringSubmatch(cleanText, -1) {
+		runtimeExcludes = appendUnique(runtimeExcludes, m[1])
+	}
+
+	var msb strings.Builder
+	if kotlinOnly {
+		msb.WriteString("kotlin_only = true\n")
+	}
+	if hasSpringBoot {
+		msb.WriteString("type = \"spring-boot\"\n")
+		if mainCls := detectSpringBootMain(modDir); mainCls != "" {
+			msb.WriteString(fmt.Sprintf("main = %q\n", mainCls))
+		}
+	}
+	if hasSpringPlugin && !isReai {
+		msb.WriteString("plugins = [\"spring\"]\n")
+	}
+	if len(deps) > 0 {
+		writeTomlList(&msb, "deps", deps)
+	}
+	if len(apiDeps) > 0 {
+		writeTomlList(&msb, "api_deps", apiDeps)
+	}
+	if len(compileOnlyDeps) > 0 {
+		writeTomlList(&msb, "compile_only", compileOnlyDeps)
+	}
+	if len(runtimeOnlyDeps) > 0 {
+		writeTomlList(&msb, "runtime_only", runtimeOnlyDeps)
+	}
+	if len(testDeps) > 0 {
+		writeTomlList(&msb, "test_deps", testDeps)
+	}
+	if len(testRuntimeOnlyDeps) > 0 {
+		writeTomlList(&msb, "test_runtime_only", testRuntimeOnlyDeps)
+	}
+	if len(apDeps) > 0 {
+		writeTomlList(&msb, "annotation_processors", apDeps)
+	}
+	if hasQuizData {
+		writeTomlList(&msb, "resource_excludes", []string{"quiz_data/*.yaml"})
+	}
+
+	// [spring_boot]
+	if hasSpringBoot {
+		msb.WriteString("\n[spring_boot]\n")
+		msb.WriteString("enabled = true\n")
+		if len(runtimeExcludes) > 0 {
+			writeTomlList(&msb, "runtime_excludes", runtimeExcludes)
+		}
+	}
+
+	// [vev]
+	if hasVev {
+		msb.WriteString("\n[vev]\n")
+		msb.WriteString("enabled = true\n")
+		vevBlock := extractBlock(cleanText, "generateVev")
+		if vevBlock == "" {
+			vevBlock = extractNamedTaskBlock(cleanText, "generateVev")
+		}
+		if vevBlock != "" {
+			if pkg := extractQuotedSet(vevBlock, "packageName"); pkg != "" {
+				msb.WriteString(fmt.Sprintf("package = %q\n", pkg))
+			}
+			if cls := extractQuotedSet(vevBlock, "className"); cls != "" {
+				msb.WriteString(fmt.Sprintf("class_name = %q\n", cls))
+			}
+			if mig := extractDirSet(vevBlock, "migrations"); mig != "" {
+				msb.WriteString(fmt.Sprintf("migrations = %q\n", mig))
+			}
+		}
+		if strings.Contains(cleanText, "verifyVevTableUsage") {
+			msb.WriteString("verify_table_usage = true\n")
+		}
+		if strings.Contains(cleanText, "verifyVevCallGraph") {
+			msb.WriteString("verify_call_graph = true\n")
+		}
+	}
+
+	// [thim]
+	if hasThim {
+		msb.WriteString("\n[thim]\n")
+		msb.WriteString("enabled = true\n")
+		if tb := extractBlock(cleanText, "thim"); tb != "" {
+			if v := extractDirSet(tb, "templates"); v != "" {
+				msb.WriteString(fmt.Sprintf("templates = %q\n", v))
+			}
+			if v := extractDirSet(tb, "messages"); v != "" {
+				msb.WriteString(fmt.Sprintf("messages = %q\n", v))
+			}
+			if v := extractQuotedSet(tb, "defaultLocale"); v != "" {
+				msb.WriteString(fmt.Sprintf("default_locale = %q\n", v))
+			}
+			if list := extractStringListSet(tb, "supportedLocales"); len(list) > 0 {
+				writeTomlList(&msb, "supported_locales", list)
+			}
+			if v := extractQuotedSet(tb, "generatedPackage"); v != "" {
+				msb.WriteString(fmt.Sprintf("generated_package = %q\n", v))
+			}
+			if v := extractQuotedSet(tb, "registryName"); v != "" {
+				msb.WriteString(fmt.Sprintf("registry_name = %q\n", v))
+			}
+			if v := extractQuotedSet(tb, "messagesName"); v != "" {
+				msb.WriteString(fmt.Sprintf("messages_name = %q\n", v))
+			}
+			if list := extractStringListSet(tb, "modelPackages"); len(list) > 0 {
+				writeTomlList(&msb, "model_packages", list)
+			}
+			if list := extractStringListSet(tb, "trustedPaths"); len(list) > 0 {
+				writeTomlList(&msb, "trusted_paths", list)
+			}
+			if b, ok := extractBoolSet(tb, "validateRoutes"); ok {
+				msb.WriteString(fmt.Sprintf("validate_routes = %v\n", b))
+			}
+			if b, ok := extractBoolSet(tb, "generateMessages"); ok {
+				msb.WriteString(fmt.Sprintf("generate_messages = %v\n", b))
+			}
+			if b, ok := extractBoolSet(tb, "strictTemplates"); ok {
+				msb.WriteString(fmt.Sprintf("strict_templates = %v\n", b))
+			}
+			if b, ok := extractBoolSet(tb, "failOnUnusedMessages"); ok {
+				msb.WriteString(fmt.Sprintf("fail_on_unused_messages = %v\n", b))
+			}
+			if b, ok := extractBoolSet(tb, "failOnUnusedFragments"); ok {
+				msb.WriteString(fmt.Sprintf("fail_on_unused_fragments = %v\n", b))
+			}
+			if b, ok := extractBoolSet(tb, "strictModels"); ok {
+				msb.WriteString(fmt.Sprintf("strict_models = %v\n", b))
+			}
+		}
+	}
+
+	// [riss]
+	if hasRiss || hasRissVal {
+		msb.WriteString("\n[riss]\n")
+		msb.WriteString("enabled = true\n")
+		if hasRissVal && !hasRiss {
+			msb.WriteString("catalog = false\n")
+			if rb := extractBlock(cleanText, "rissValidation"); rb != "" {
+				if b, ok := extractBoolSet(rb, "requireValidRequestBody"); ok {
+					msb.WriteString(fmt.Sprintf("lint_require_valid_request_body = %v\n", b))
+				}
+			}
+		} else {
+			msb.WriteString("catalog = true\n")
+			if rb := extractBlock(cleanText, "riss"); rb != "" {
+				if v := extractQuotedSet(rb, "generatedPackage"); v != "" {
+					msb.WriteString(fmt.Sprintf("generated_package = %q\n", v))
+				}
+				if v := extractQuotedSet(rb, "registryName"); v != "" {
+					msb.WriteString(fmt.Sprintf("registry_name = %q\n", v))
+				}
+				if v := extractQuotedSet(rb, "specName"); v != "" {
+					msb.WriteString(fmt.Sprintf("spec_name = %q\n", v))
+				}
+				if v := extractQuotedSet(rb, "title"); v != "" {
+					msb.WriteString(fmt.Sprintf("title = %q\n", v))
+				}
+				if v := extractQuotedSet(rb, "version"); v != "" {
+					msb.WriteString(fmt.Sprintf("version = %q\n", v))
+				}
+				if v := extractQuotedSet(rb, "lintEnumPattern"); v != "" {
+					msb.WriteString(fmt.Sprintf("lint_enum_pattern = %q\n", v))
+				}
+				if v := extractQuotedSet(rb, "lintPageSchemaPrefix"); v != "" {
+					msb.WriteString(fmt.Sprintf("lint_page_schema_prefix = %q\n", v))
+				}
+				if list := extractStringListSet(rb, "scanPackages"); len(list) > 0 {
+					writeTomlList(&msb, "scan_packages", list)
+				}
+				if list := extractStringListSet(rb, "paths"); len(list) > 0 {
+					writeTomlList(&msb, "paths", list)
+				}
+				if list := extractStringListSet(rb, "excludePaths"); len(list) > 0 {
+					writeTomlList(&msb, "exclude_paths", list)
+				}
+				if list := extractStringListSet(rb, "lintBannedSchemaSuffixes"); len(list) > 0 {
+					writeTomlList(&msb, "lint_banned_schema_suffixes", list)
+				}
+				if list := extractStringListSet(rb, "lintPublicPaths"); len(list) > 0 {
+					writeTomlList(&msb, "lint_public_paths", list)
+				}
+				if b, ok := extractBoolSet(rb, "lintPositiveIds"); ok {
+					msb.WriteString(fmt.Sprintf("lint_positive_ids = %v\n", b))
+				}
+				if b, ok := extractBoolSet(rb, "lintKebabPaths"); ok {
+					msb.WriteString(fmt.Sprintf("lint_kebab_paths = %v\n", b))
+				}
+				if b, ok := extractBoolSet(rb, "lintRequireSummary"); ok {
+					msb.WriteString(fmt.Sprintf("lint_require_summary = %v\n", b))
+				}
+				if b, ok := extractBoolSet(rb, "lintRequireValidRequestBody"); ok {
+					msb.WriteString(fmt.Sprintf("lint_require_valid_request_body = %v\n", b))
+				}
+				if b, ok := extractBoolSet(rb, "lintRequireAuthorization"); ok {
+					msb.WriteString(fmt.Sprintf("lint_require_authorization = %v\n", b))
+				}
+				if b, ok := extractBoolSet(rb, "strict"); ok {
+					msb.WriteString(fmt.Sprintf("strict = %v\n", b))
+				}
+				if strings.Contains(rb, "api-retired-names.properties") {
+					msb.WriteString("lint_banned_names_file = \"src/main/resources/api-retired-names.properties\"\n")
+				}
+				if m := extractMapOf(rb, "lintBannedNamePatterns"); len(m) > 0 {
+					writeTomlMap(&msb, "lint_banned_name_patterns", m)
+				}
+				if m := extractMapOf(rb, "lintFormatBySuffix"); len(m) > 0 {
+					writeTomlMap(&msb, "lint_format_by_suffix", m)
+				}
+			}
+		}
+	}
+
+	// [pgway]
+	if hasPgway {
+		msb.WriteString("\n[pgway]\n")
+		msb.WriteString("enabled = true\n")
+		if pb := extractBlock(cleanText, "pgway"); pb != "" {
+			if v := extractQuotedSet(pb, "tenantColumn"); v != "" {
+				msb.WriteString(fmt.Sprintf("tenant_column = %q\n", v))
+			}
+			if list := extractStringListSet(pb, "allowedCrossTenantForeignKeys"); len(list) > 0 {
+				writeTomlList(&msb, "allowed_cross_tenant_fks", list)
+			}
+		}
+	}
+
+	// [[generators]]
+	if hasQuizData {
+		msb.WriteString("\n[[generators]]\n")
+		msb.WriteString("name = \"quiz-data\"\n")
+		msb.WriteString("kind = \"quiz-data\"\n")
+		msb.WriteString("inputs = [\"src/main/resources/quiz_data\"]\n")
+		msb.WriteString("output_kind = \"resources\"\n")
+		msb.WriteString("resources_prefix = \"quiz_data\"\n")
+	}
+	if hasGraphql {
+		pkg := ""
+		if gBlock := extractNamedTaskBlock(cleanText, "generateGraphql"); gBlock != "" {
+			pkg = extractQuotedSet(gBlock, "packageName")
+		}
+		if pkg == "" {
+			pkg = extractQuotedSet(cleanText, "packageName")
+		}
+		msb.WriteString("\n[[generators]]\n")
+		msb.WriteString("name = \"graphql\"\n")
+		msb.WriteString("kind = \"graphql\"\n")
+		msb.WriteString("schema = \"src/main/graphql/schema.json\"\n")
+		msb.WriteString("inputs = [\"src/main/graphql\"]\n")
+		msb.WriteString("output_kind = \"kotlin\"\n")
+		msb.WriteString(fmt.Sprintf("package = %q\n", pkg))
+	}
+	if hasMcpCatalog {
+		msb.WriteString("\n[[generators]]\n")
+		msb.WriteString("name = \"mcp-catalog\"\n")
+		msb.WriteString("kind = \"java-exec\"\n")
+		msb.WriteString("output_kind = \"resources\"\n")
+		msb.WriteString("main_class = \"no.beint.riss.mcp.Main\"\n")
+		msb.WriteString("classpath_deps = [\"riss-mcp\"]\n")
+		msb.WriteString("depends_on_modules = [\"public-api\"]\n")
+		msb.WriteString("inputs = [\"$ROOT/.smie/riss-spec/public-api/no/reai/public_api/riss/generated/RissSpec.agents.json\"]\n")
+		msb.WriteString("args = [\"compile\", \"--spec\", \"$ROOT/.smie/riss-spec/public-api/no/reai/public_api/riss/generated/RissSpec.agents.json\", \"--out\", \"$OUT/mcp/reai-mcp.json\"]\n")
+	}
+
+	if msb.Len() > 0 {
+		return os.WriteFile(filepath.Join(modDir, "smie.toml"), []byte(msb.String()), 0o644)
+	}
+	return nil
+}
+
+func detectSpringBootMain(modDir string) string {
+	var found string
+	_ = filepath.WalkDir(filepath.Join(modDir, "src", "main"), func(p string, de os.DirEntry, err error) error {
+		if err != nil || de.IsDir() || found != "" {
+			return err
+		}
+		if !strings.HasSuffix(p, ".kt") && !strings.HasSuffix(p, ".java") {
+			return nil
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return nil
+		}
+		text := string(b)
+		if !strings.Contains(text, "@SpringBootApplication") {
+			return nil
+		}
+		pkg := ""
+		rePkg := regexp.MustCompile(`(?m)^package\s+([a-zA-Z0-9_.]+)`)
+		if m := rePkg.FindStringSubmatch(text); len(m) == 2 {
+			pkg = m[1]
+		}
+		if strings.HasSuffix(p, ".kt") {
+			if strings.Contains(text, "fun main(") {
+				base := strings.TrimSuffix(filepath.Base(p), ".kt")
+				cls := base + "Kt"
+				if pkg != "" {
+					found = pkg + "." + cls
+				} else {
+					found = cls
+				}
+				return filepath.SkipAll
+			}
+		}
+		reCls := regexp.MustCompile(`class\s+([A-Za-z0-9_]+)`)
+		if m := reCls.FindStringSubmatch(text); len(m) == 2 {
+			if pkg != "" {
+				found = pkg + "." + m[1]
+			} else {
+				found = m[1]
+			}
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+func stripConstraintsBlock(s string) string {
+	for {
+		idx := strings.Index(s, "constraints")
+		if idx < 0 {
+			return s
+		}
+		brace := strings.IndexByte(s[idx:], '{')
+		if brace < 0 {
+			return s
+		}
+		start := idx + brace
+		end := findMatchingBrace(s, start)
+		if end < 0 {
+			return s
+		}
+		s = s[:idx] + s[end+1:]
+	}
+}
+
+func extractNamedTaskBlock(s, taskName string) string {
+	re := regexp.MustCompile(`(?:named|register)(?:<[^>]+>)?\(\s*"` + regexp.QuoteMeta(taskName) + `"\s*\)\s*\{`)
+	loc := re.FindStringIndex(s)
+	if loc == nil {
+		return ""
+	}
+	start := loc[1] - 1
+	end := findMatchingBrace(s, start)
+	if end < 0 {
+		return ""
+	}
+	return s[start+1 : end]
+}
+
+func extractBlock(s, name string) string {
+	re := regexp.MustCompile(`(?m)(?:^|\.)` + regexp.QuoteMeta(name) + `\s*\{`)
+	loc := re.FindStringIndex(s)
+	if loc == nil {
+		return ""
+	}
+	start := loc[1] - 1
+	end := findMatchingBrace(s, start)
+	if end < 0 {
+		return ""
+	}
+	return s[start+1 : end]
+}
+
+func findMatchingBrace(s string, openIdx int) int {
+	depth := 0
+	inStr := false
+	for i := openIdx; i < len(s); i++ {
+		c := s[i]
+		if c == '"' && (i == 0 || s[i-1] != '\\') {
+			inStr = !inStr
+			continue
+		}
+		if inStr {
+			continue
+		}
+		if c == '{' {
+			depth++
+		} else if c == '}' {
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func extractQuotedSet(block, field string) string {
+	re := regexp.MustCompile(`\b` + regexp.QuoteMeta(field) + `\.set\(\s*"([^"]+)"\s*\)`)
+	if m := re.FindStringSubmatch(block); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+func extractDirSet(block, field string) string {
+	re := regexp.MustCompile(`\b` + regexp.QuoteMeta(field) + `\.set\([^)]*\.(?:dir|file)\(\s*"([^"]+)"\s*\)`)
+	if m := re.FindStringSubmatch(block); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+func extractBoolSet(block, field string) (bool, bool) {
+	re := regexp.MustCompile(`\b` + regexp.QuoteMeta(field) + `\.set\(\s*(true|false)\s*\)`)
+	if m := re.FindStringSubmatch(block); len(m) == 2 {
+		return m[1] == "true", true
+	}
+	return false, false
+}
+
+func extractStringListSet(block, field string) []string {
+	re := regexp.MustCompile(`(?s)\b` + regexp.QuoteMeta(field) + `\.(?:set|addAll)\(\s*(?:listOf|setOf)\((.*?)\)\s*\)`)
+	m := re.FindStringSubmatch(block)
+	if len(m) < 2 {
+		return nil
+	}
+	var out []string
+	for _, q := range reQuoted.FindAllStringSubmatch(m[1], -1) {
+		out = append(out, q[1])
+	}
+	return out
+}
+
+func extractMapOf(block, field string) map[string]string {
+	re := regexp.MustCompile(`(?s)\b` + regexp.QuoteMeta(field) + `\.set\(\s*mapOf\((.*?)\)\s*\)`)
+	m := re.FindStringSubmatch(block)
+	if len(m) < 2 {
+		return nil
+	}
+	rePair := regexp.MustCompile(`"([^"]+)"\s+to\s+"([^"]+)"`)
+	out := make(map[string]string)
+	for _, pm := range rePair.FindAllStringSubmatch(m[1], -1) {
+		out[pm[1]] = pm[2]
+	}
+	return out
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
 }
 
 func sortedKeys(m map[string]string) []string {
@@ -238,10 +906,69 @@ func sortedKeys(m map[string]string) []string {
 	return keys
 }
 
+func appendUnique(slice []string, item string) []string {
+	for _, s := range slice {
+		if s == item {
+			return slice
+		}
+	}
+	return append(slice, item)
+}
+
 func writeTomlList(sb *strings.Builder, key string, items []string) {
 	sb.WriteString(key + " = [\n")
 	for _, it := range items {
 		sb.WriteString(fmt.Sprintf("  %q,\n", it))
 	}
 	sb.WriteString("]\n")
+}
+
+func writeTomlMap(sb *strings.Builder, key string, m map[string]string) {
+	sb.WriteString(key + " = { ")
+	keys := sortedKeys(m)
+	for i, k := range keys {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString(fmt.Sprintf("%q = %q", k, m[k]))
+	}
+	sb.WriteString(" }\n")
+}
+
+func readProps(path string) map[string]string {
+	out := make(map[string]string)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return out
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if idx := strings.IndexByte(line, '='); idx > 0 {
+			out[strings.TrimSpace(line[:idx])] = strings.TrimSpace(line[idx+1:])
+		}
+	}
+	return out
+}
+
+func expandGradleProps(s string, props map[string]string) string {
+	if len(props) == 0 {
+		return s
+	}
+	s = reGradPropExpr.ReplaceAllStringFunc(s, func(match string) string {
+		m := reGradPropExpr.FindStringSubmatch(match)
+		if len(m) == 2 {
+			if v, ok := props[m[1]]; ok {
+				return v
+			}
+		}
+		return match
+	})
+	for k, v := range props {
+		s = strings.ReplaceAll(s, "${"+k+"}", v)
+		s = strings.ReplaceAll(s, "$"+k, v)
+	}
+	return s
 }

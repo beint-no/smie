@@ -175,7 +175,7 @@ func (r *Resolver) ResolveAll(roots []string, boms []string) (map[string]*Resolv
 				var directGAs []string
 				for _, dep := range pom.Deps {
 					depGA := dep.Coord.GA()
-					if item.exclusions[depGA] || item.exclusions[dep.Coord.Group+":*"] {
+					if item.exclusions[depGA] || item.exclusions[dep.Coord.Group+":*"] || item.exclusions["*:*"] || item.exclusions["*:"+dep.Coord.Artifact] {
 						continue
 					}
 					if dep.Scope != "" && dep.Scope != "compile" && dep.Scope != "runtime" {
@@ -384,24 +384,46 @@ func (r *Resolver) loadPOM(c Coord, depth int) (*parsedPOM, error) {
 		}
 	}
 
-	// Process dependencyManagement (including scope=import BOMs)
+	// Prefetch any imported BOMs in parallel
+	var bomCoords []Coord
+	for _, dm := range raw.DependencyManagement {
+		if dm.Scope == "import" && dm.Type == "pom" {
+			dg := interpolate(dm.GroupID, props)
+			da := interpolate(dm.ArtifactID, props)
+			dv := interpolate(dm.Version, props)
+			if dg != "" && da != "" && dv != "" {
+				bomCoords = append(bomCoords, Coord{Group: dg, Artifact: da, Version: dv})
+			}
+		}
+	}
+	if len(bomCoords) > 1 {
+		r.prefetchPOMs(bomCoords)
+	}
+
+	// Process dependencyManagement (child direct entries override imported BOMs, which override parent)
+	localManaged := make(map[string]string)
 	for _, dm := range raw.DependencyManagement {
 		dg := interpolate(dm.GroupID, props)
 		da := interpolate(dm.ArtifactID, props)
 		dv := interpolate(dm.Version, props)
-		if dm.Scope == "import" && dm.Type == "pom" && dg != "" && da != "" && dv != "" {
-			if bomPOM, err := r.loadPOM(Coord{Group: dg, Artifact: da, Version: dv}, depth+1); err == nil {
-				for k, v := range bomPOM.Managed {
-					if _, exists := managed[k]; !exists {
-						managed[k] = v
-					}
-				}
-			}
+		if dm.Scope == "import" && dm.Type == "pom" {
 			continue
 		}
 		if dg != "" && da != "" && dv != "" {
-			managed[dg+":"+da] = dv
+			localManaged[dg+":"+da] = dv
 		}
+	}
+	for _, bc := range bomCoords {
+		if bomPOM, err := r.loadPOM(bc, depth+1); err == nil {
+			for k, v := range bomPOM.Managed {
+				if _, exists := localManaged[k]; !exists {
+					localManaged[k] = v
+				}
+			}
+		}
+	}
+	for k, v := range localManaged {
+		managed[k] = v
 	}
 
 	var deps []resolvedDepDecl

@@ -1,0 +1,360 @@
+package checks
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/beint-no/smie/internal/cache"
+	"github.com/beint-no/smie/internal/config"
+	"github.com/beint-no/smie/internal/graph"
+	"github.com/beint-no/smie/internal/pgcluster"
+	"github.com/beint-no/smie/internal/worker"
+)
+
+type CheckItemResult struct {
+	Name       string `json:"name"`
+	Module     string `json:"module,omitempty"`
+	Status     string `json:"status"` // "passed", "failed"
+	DurationMs int64  `json:"duration_ms"`
+	Error      string `json:"error,omitempty"`
+}
+
+type CheckSummary struct {
+	OK         bool              `json:"ok"`
+	DurationMs int64             `json:"duration_ms"`
+	Passed     int               `json:"passed"`
+	Failed     int               `json:"failed"`
+	Results    []CheckItemResult `json:"results"`
+}
+
+// RunAll executes workspace and module verification checks after a successful build.
+func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int) (*CheckSummary, error) {
+	start := time.Now()
+	if jobs <= 0 {
+		jobs = 8
+	}
+
+	pool := worker.NewPool(proj.Kotlin, proj.Repositories, jobs)
+	defer pool.Close()
+
+	sc := cache.LoadStatCache(proj.RootDir)
+	defer sc.Save()
+
+	var mu sync.Mutex
+	var results []CheckItemResult
+	addResult := func(r CheckItemResult) {
+		mu.Lock()
+		results = append(results, r)
+		mu.Unlock()
+	}
+
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, jobs)
+
+	// 1. Per-module Vev query usage checks
+	var allVevManifests []string
+	for _, id := range buildRes.ModuleOrder {
+		mr := buildRes.Modules[id]
+		if mr != nil && mr.VevManifestPath != "" {
+			allVevManifests = append(allVevManifests, mr.VevManifestPath)
+		}
+		m := proj.Modules[id]
+		if m.Vev != nil && m.Vev.Enabled && config.BoolVal(m.Vev.VerifyQueryUsage, true) && mr != nil && mr.JarPath != "" {
+			qDir := filepath.Join(m.Dir, m.Vev.Queries)
+			if info, err := os.Stat(qDir); err == nil && info.IsDir() {
+				wg.Add(1)
+				go func(mod *config.Module, jarPath, queriesDir string) {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					t0 := time.Now()
+					resp, err := pool.VerifyVevUsage([]string{jarPath}, queriesDir, mod.Vev.Package, mod.Vev.ClassName, mod.Dir)
+					if err != nil {
+						addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "failed", Error: err.Error(), DurationMs: time.Since(t0).Milliseconds()})
+						return
+					}
+					if !resp.OK {
+						addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "failed", Error: resp.Error, DurationMs: time.Since(t0).Milliseconds()})
+						return
+					}
+					addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "passed", DurationMs: time.Since(t0).Milliseconds()})
+				}(m, mr.JarPath, qDir)
+			}
+		}
+	}
+
+	// 2. Workspace-wide Vev table usage checks (on any module with verify_table_usage = true)
+	sort.Strings(allVevManifests)
+	for _, id := range buildRes.ModuleOrder {
+		m := proj.Modules[id]
+		if m.Vev != nil && m.Vev.Enabled && m.Vev.VerifyTableUsage && proj.Vev != "" && len(allVevManifests) > 0 {
+			wg.Add(1)
+			go func(mod *config.Module) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				t0 := time.Now()
+				err := runVevTableUsage(proj, mod, buildRes, allVevManifests, sc, pool)
+				if err != nil {
+					addResult(CheckItemResult{Name: "vev-table-usage", Module: mod.ID, Status: "failed", Error: err.Error(), DurationMs: time.Since(t0).Milliseconds()})
+				} else {
+					addResult(CheckItemResult{Name: "vev-table-usage", Module: mod.ID, Status: "passed", DurationMs: time.Since(t0).Milliseconds()})
+				}
+			}(m)
+		}
+	}
+
+	// 3. Workspace-level [[checks]]
+	for _, chk := range proj.Checks {
+		wg.Add(1)
+		go func(c config.CheckConfig) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			t0 := time.Now()
+			var err error
+			switch c.Kind {
+			case "image-resources":
+				err = checkImageResources(proj, c)
+			case "exec":
+				err = runExecCheck(proj.RootDir, c)
+			default:
+				err = fmt.Errorf("unknown check kind %q", c.Kind)
+			}
+			if err != nil {
+				addResult(CheckItemResult{Name: c.Name, Status: "failed", Error: err.Error(), DurationMs: time.Since(t0).Milliseconds()})
+			} else {
+				addResult(CheckItemResult{Name: c.Name, Status: "passed", DurationMs: time.Since(t0).Milliseconds()})
+			}
+		}(chk)
+	}
+
+	wg.Wait()
+
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].Module != results[j].Module {
+			return results[i].Module < results[j].Module
+		}
+		return results[i].Name < results[j].Name
+	})
+
+	sum := &CheckSummary{
+		OK:         true,
+		DurationMs: time.Since(start).Milliseconds(),
+		Results:    results,
+	}
+	for _, r := range results {
+		if r.Status == "failed" {
+			sum.OK = false
+			sum.Failed++
+		} else {
+			sum.Passed++
+		}
+	}
+	return sum, nil
+}
+
+func runVevTableUsage(
+	proj *config.Project,
+	m *config.Module,
+	buildRes *graph.BuildResult,
+	manifests []string,
+	sc *cache.StatCache,
+	pool *worker.Pool,
+) error {
+	_, pgVer, err := pgcluster.FindPostgres19Bin()
+	if err != nil {
+		return err
+	}
+	migDir := m.Vev.Migrations
+	if !filepath.IsAbs(migDir) {
+		cand := filepath.Join(proj.RootDir, migDir)
+		if _, err := os.Stat(cand); err == nil {
+			migDir = cand
+		} else {
+			migDir = filepath.Join(m.Dir, migDir)
+		}
+	}
+	migHash, err := sc.HashDir(migDir)
+	if err != nil {
+		return err
+	}
+	sh := sha256.New()
+	sh.Write([]byte(pgVer + "\n" + migHash + "\nnone"))
+	dbName := "vev_" + hex.EncodeToString(sh.Sum(nil))[:24]
+
+	vevCoord := "no.beint.vev:compiler:" + proj.Vev
+	var vevCp []string
+	for _, ga := range buildRes.Closures[vevCoord] {
+		if art, ok := buildRes.Artifacts[ga]; ok && art.Path != "" {
+			vevCp = append(vevCp, art.Path)
+		}
+	}
+	sort.Strings(vevCp)
+
+	pgInfo, err := pgcluster.WithMigratedDatabase(dbName, func(info pgcluster.Info) error {
+		resp, err := pool.RunVev(vevCp, []string{
+			"--mode", "migrate",
+			"--migrations", migDir,
+			"--url", info.MaintenanceURL(),
+			"--user", info.User,
+			"--password", info.Password,
+			"--database", dbName,
+		})
+		if err != nil {
+			return err
+		}
+		if !resp.OK {
+			return fmt.Errorf("%s", resp.Error)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	manifestListFile := filepath.Join(proj.RootDir, ".smie", "vev", "all-manifests.txt")
+	_ = os.MkdirAll(filepath.Dir(manifestListFile), 0o755)
+	_ = os.WriteFile(manifestListFile, []byte(strings.Join(manifests, "\n")+"\n"), 0o644)
+
+	reportFile := filepath.Join(proj.RootDir, ".smie", "reports", "vev-table-usage.txt")
+	_ = os.MkdirAll(filepath.Dir(reportFile), 0o755)
+
+	schemas := m.Vev.Schemas
+	if len(schemas) == 0 {
+		schemas = []string{"public"}
+	}
+	args := []string{
+		"--mode", "verify-tables",
+		"--manifests-file", manifestListFile,
+		"--schemas", strings.Join(schemas, ","),
+		"--report", reportFile,
+		"--url", pgInfo.MaintenanceURL(),
+		"--user", pgInfo.User,
+		"--password", pgInfo.Password,
+		"--database", dbName,
+	}
+	if len(m.Vev.IgnoredTables) > 0 {
+		args = append(args, "--ignore-tables", strings.Join(m.Vev.IgnoredTables, ","))
+	}
+	resp, err := pool.RunVev(vevCp, args)
+	if err != nil {
+		return err
+	}
+	if !resp.OK {
+		if resp.Error != "" {
+			return fmt.Errorf("%s", resp.Error)
+		}
+		if len(resp.Diagnostics) > 0 {
+			return fmt.Errorf("%s", resp.Diagnostics[0].Message)
+		}
+		return fmt.Errorf("vev verify-tables failed")
+	}
+	return nil
+}
+
+var (
+	reImagePath = regexp.MustCompile(`(?m)^\s*(?:-\s*)?e?ip:\s*(.*?)\s*$`)
+	reAnimPath  = regexp.MustCompile(`(?m)^\s*(?:-\s*)?qa_a:\s*(.*?)\s*$`)
+)
+
+func checkImageResources(proj *config.Project, chk config.CheckConfig) error {
+	staticRoot := filepath.Join(proj.RootDir, chk.Config["static_root"])
+	quizRoot := filepath.Join(proj.RootDir, chk.Config["quiz_data_root"])
+
+	avail := make(map[string]bool)
+	availLower := make(map[string]string)
+	err := filepath.WalkDir(staticRoot, func(p string, de os.DirEntry, err error) error {
+		if err != nil || de.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(staticRoot, p)
+		rel = filepath.ToSlash(rel)
+		avail[rel] = true
+		availLower[strings.ToLower(rel)] = rel
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("walk static root %s: %w", staticRoot, err)
+	}
+
+	var missing []string
+	seenMissing := make(map[string]bool)
+	recordMissing := func(src, expected string) {
+		msg := fmt.Sprintf("%s -> %s", src, expected)
+		if actual, ok := availLower[strings.ToLower(expected)]; ok {
+			msg = fmt.Sprintf("%s -> %s (case mismatch, actual file: %s)", src, expected, actual)
+		}
+		if !seenMissing[msg] {
+			seenMissing[msg] = true
+			missing = append(missing, msg)
+		}
+	}
+
+	err = filepath.WalkDir(quizRoot, func(p string, de os.DirEntry, err error) error {
+		if err != nil || de.IsDir() || !strings.HasSuffix(de.Name(), ".yaml") {
+			return err
+		}
+		relSrc, _ := filepath.Rel(proj.RootDir, p)
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		text := string(raw)
+		for _, m := range reImagePath.FindAllStringSubmatch(text, -1) {
+			val := strings.Trim(strings.TrimSpace(m[1]), `"'`)
+			if val == "" {
+				continue
+			}
+			norm := strings.TrimPrefix(strings.TrimPrefix(val, "/"), "static/")
+			expected := norm
+			if strings.HasSuffix(norm, ".md") {
+				expected = "tables/" + norm
+			}
+			if !avail[expected] {
+				recordMissing(relSrc, expected)
+			}
+		}
+		for _, m := range reAnimPath.FindAllStringSubmatch(text, -1) {
+			val := strings.Trim(strings.TrimSpace(m[1]), `"'`)
+			if val == "" {
+				continue
+			}
+			norm := strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(val, "/"), "static/"), "animation/")
+			expected := "animation/" + norm
+			if !avail[expected] {
+				recordMissing(relSrc, expected)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		return fmt.Errorf("missing image resources:\n%s", strings.Join(missing, "\n"))
+	}
+	return nil
+}
+
+func runExecCheck(rootDir string, chk config.CheckConfig) error {
+	if len(chk.Args) == 0 {
+		return fmt.Errorf("exec check %q requires args", chk.Name)
+	}
+	cmd := exec.Command(chk.Args[0], chk.Args[1:]...)
+	cmd.Dir = rootDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%v\n%s", err, string(out))
+	}
+	return nil
+}

@@ -27,6 +27,9 @@ import (
 //go:embed SmieWorker.java
 var smieWorkerJava string
 
+//go:embed SmieBytecodeTools.java
+var smieBytecodeToolsJava string
+
 type Diagnostic struct {
 	Severity string `json:"severity"`
 	File     string `json:"file"`
@@ -36,26 +39,57 @@ type Diagnostic struct {
 }
 
 type CompileRequest struct {
-	ID         string   `json:"id"`
-	KtFiles    []string `json:"kt_files"`
-	JavaFiles  []string `json:"java_files"`
-	Classpath  []string `json:"classpath"`
-	KotlinArgs []string `json:"kotlin_args"`
-	JavacArgs  []string `json:"javac_args"`
-	OutDir     string   `json:"out_dir"`
-	JVMTarget  string   `json:"jvm_target"`
-	ModuleName string   `json:"module_name"`
+	ID                 string   `json:"id"`
+	Op                 string   `json:"op"`
+	KtFiles            []string `json:"kt_files"`
+	JavaFiles          []string `json:"java_files"`
+	Classpath          []string `json:"classpath"`
+	ProcessorClasspath []string `json:"processor_classpath,omitempty"`
+	KotlinArgs         []string `json:"kotlin_args"`
+	JavacArgs          []string `json:"javac_args"`
+	OutDir             string   `json:"out_dir"`
+	ModuleName         string   `json:"module_name"`
 }
 
-type CompileResponse struct {
+type KSPRequest struct {
+	KSPRuntimeCp      []string
+	ProcessorCp       []string
+	ModuleName        string
+	SourceRoots       []string
+	JavaSourceRoots   []string
+	Libraries         []string
+	ProcessorOptions  map[string]string
+	ProjectBaseDir    string
+	OutputBaseDir     string
+	CachesDir         string
+	ClassOutputDir    string
+	KotlinOutputDir   string
+	JavaOutputDir     string
+	ResourceOutputDir string
+	JDKHome           string
+	LanguageVersion   string
+	APIVersion        string
+}
+
+type VevRequest struct {
+	ID    string   `json:"id"`
+	Op    string   `json:"op"`
+	VevCp []string `json:"vev_cp"`
+	Args  []string `json:"args"`
+}
+
+type Response struct {
 	ID          string       `json:"id"`
 	OK          bool         `json:"ok"`
 	Error       string       `json:"error,omitempty"`
 	Diagnostics []Diagnostic `json:"diagnostics"`
 }
 
-// Pool manages an ephemeral build-scoped JVM worker process.
-// It starts lazily only when the first Compile call is made, and shuts down cleanly on Close().
+// CompileResponse is kept as an alias for compatibility.
+type CompileResponse = Response
+
+// Pool manages a connection to the shared stateless Unix-socket SmieWorker JVM
+// (or an ephemeral stdin/stdout SmieWorker when SMIE_NO_DAEMON=1).
 type Pool struct {
 	kotlinVersion string
 	repos         []string
@@ -66,7 +100,7 @@ type Pool struct {
 	cmd     *exec.Cmd
 	conn    net.Conn
 	stdin   io.WriteCloser
-	pending map[string]chan CompileResponse
+	pending map[string]chan Response
 	seq     atomic.Int64
 	err     error
 }
@@ -76,7 +110,7 @@ func NewPool(kotlinVersion string, repos []string, jobs int) *Pool {
 		kotlinVersion: kotlinVersion,
 		repos:         repos,
 		jobs:          jobs,
-		pending:       make(map[string]chan CompileResponse),
+		pending:       make(map[string]chan Response),
 	}
 }
 
@@ -94,7 +128,6 @@ func (p *Pool) ensureStarted() error {
 		return err
 	}
 
-	// Resolve kotlin-compiler-embeddable
 	res := maven.NewResolver(p.repos)
 	arts, _, err := res.ResolveAll([]string{"org.jetbrains.kotlin:kotlin-compiler-embeddable:" + p.kotlinVersion}, nil)
 	if err != nil {
@@ -109,21 +142,17 @@ func (p *Pool) ensureStarted() error {
 	}
 	sort.Strings(cpPaths)
 
-	javaBin := findJavaTool("java")
+	javaBin := FindJavaTool("java")
 	baseArgs := []string{
-		"-Xmx1536m",
+		"-Xmx4g",
 		"-XX:+UseParallelGC",
-		"-XX:TieredStopAtLevel=1",
+		"--sun-misc-unsafe-memory-access=allow",
+		"-Dsmie.compiler.cp=" + strings.Join(cpPaths, string(os.PathListSeparator)),
 	}
-	if supportsUnsafeAllow(javaBin) {
-		baseArgs = append(baseArgs, "--sun-misc-unsafe-memory-access=allow")
-	}
-	baseArgs = append(baseArgs, "-Dsmie.compiler.cp="+strings.Join(cpPaths, string(os.PathListSeparator)))
 	if p.jobs > 0 {
 		baseArgs = append(baseArgs, "-Dsmie.jobs="+strconv.Itoa(p.jobs))
 	}
 
-	// Try shared stateless Unix-socket worker unless SMIE_NO_DAEMON=1
 	if os.Getenv("SMIE_NO_DAEMON") != "1" {
 		sockPath := SocketPath(p.kotlinVersion)
 		if conn, ok := connectOrStartSocketWorker(javaBin, baseArgs, workerDir, sockPath); ok {
@@ -155,14 +184,22 @@ func (p *Pool) ensureStarted() error {
 
 	p.cmd = cmd
 	p.stdin = stdin
-
 	go p.readLoop(stdout)
 	return nil
 }
 
 func SocketPath(kotlinVer string) string {
-	h := sha256.Sum256([]byte(maven.SmieHome() + ":" + kotlinVer))
+	h := sha256.Sum256([]byte(maven.SmieHome() + ":" + kotlinVer + ":" + workerCodeHash()))
 	return fmt.Sprintf("/tmp/smie-%d-%s.sock", os.Getuid(), hex.EncodeToString(h[:6]))
+}
+
+func StopSocketWorker(kotlinVer string) {
+	sock := SocketPath(kotlinVer)
+	if conn, err := net.DialTimeout("unix", sock, 200*time.Millisecond); err == nil {
+		_, _ = conn.Write([]byte("{\"op\":\"kill\"}\n"))
+		_ = conn.Close()
+	}
+	_ = os.Remove(sock)
 }
 
 func connectOrStartSocketWorker(javaBin string, baseArgs []string, workerDir, sockPath string) (net.Conn, bool) {
@@ -170,9 +207,20 @@ func connectOrStartSocketWorker(javaBin string, baseArgs []string, workerDir, so
 		return conn, true
 	}
 
-	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
-		return nil, false
+	lockPath := sockPath + ".lock"
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err == nil {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_EX)
+		defer func() {
+			_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+			lf.Close()
+		}()
+		// Re-check after acquiring lock
+		if conn, err := net.DialTimeout("unix", sockPath, 150*time.Millisecond); err == nil {
+			return conn, true
+		}
 	}
+
 	args := append([]string{}, baseArgs...)
 	args = append(args, "-Dsmie.socket="+sockPath, "-cp", workerDir, "SmieWorker")
 	cmd := exec.Command(javaBin, args...)
@@ -206,10 +254,10 @@ func connectOrStartSocketWorker(javaBin string, baseArgs []string, workerDir, so
 
 func (p *Pool) readLoop(r io.Reader) {
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
 	for scanner.Scan() {
 		line := scanner.Bytes()
-		var resp CompileResponse
+		var resp Response
 		if err := json.Unmarshal(line, &resp); err != nil {
 			continue
 		}
@@ -221,26 +269,25 @@ func (p *Pool) readLoop(r io.Reader) {
 			ch <- resp
 		}
 	}
-	// If stdout closes unexpectedly, unblock any waiting callers
 	p.mu.Lock()
 	for id, ch := range p.pending {
-		ch <- CompileResponse{ID: id, OK: false, Error: "SmieWorker exited unexpectedly"}
+		ch <- Response{ID: id, OK: false, Error: "SmieWorker exited unexpectedly"}
 		delete(p.pending, id)
 	}
 	p.mu.Unlock()
 }
 
-func (p *Pool) Compile(req CompileRequest) (CompileResponse, error) {
+func (p *Pool) call(payload map[string]any) (Response, error) {
 	if err := p.ensureStarted(); err != nil {
-		return CompileResponse{}, err
+		return Response{}, err
 	}
 	id := strconv.FormatInt(p.seq.Add(1), 10)
-	req.ID = id
-	data, err := json.Marshal(req)
+	payload["id"] = id
+	data, err := json.Marshal(payload)
 	if err != nil {
-		return CompileResponse{}, err
+		return Response{}, err
 	}
-	ch := make(chan CompileResponse, 1)
+	ch := make(chan Response, 1)
 
 	p.mu.Lock()
 	p.pending[id] = ch
@@ -248,12 +295,97 @@ func (p *Pool) Compile(req CompileRequest) (CompileResponse, error) {
 	if writeErr != nil {
 		delete(p.pending, id)
 		p.mu.Unlock()
-		return CompileResponse{}, writeErr
+		return Response{}, writeErr
 	}
 	p.mu.Unlock()
 
 	resp := <-ch
 	return resp, nil
+}
+
+func (p *Pool) Compile(req CompileRequest) (Response, error) {
+	return p.call(map[string]any{
+		"op":                  "compile",
+		"kt_files":            nonNil(req.KtFiles),
+		"java_files":          nonNil(req.JavaFiles),
+		"classpath":           nonNil(req.Classpath),
+		"processor_classpath": nonNil(req.ProcessorClasspath),
+		"kotlin_args":         nonNil(req.KotlinArgs),
+		"javac_args":          nonNil(req.JavacArgs),
+		"out_dir":             req.OutDir,
+		"module_name":         req.ModuleName,
+	})
+}
+
+func (p *Pool) RunKSP(req KSPRequest) (Response, error) {
+	opts := req.ProcessorOptions
+	if opts == nil {
+		opts = map[string]string{}
+	}
+	return p.call(map[string]any{
+		"op":                  "ksp",
+		"ksp_runtime_cp":      nonNil(req.KSPRuntimeCp),
+		"processor_cp":        nonNil(req.ProcessorCp),
+		"module_name":         req.ModuleName,
+		"source_roots":        nonNil(req.SourceRoots),
+		"java_source_roots":   nonNil(req.JavaSourceRoots),
+		"libraries":           nonNil(req.Libraries),
+		"processor_options":   opts,
+		"project_base_dir":    req.ProjectBaseDir,
+		"output_base_dir":     req.OutputBaseDir,
+		"caches_dir":          req.CachesDir,
+		"class_output_dir":    req.ClassOutputDir,
+		"kotlin_output_dir":   req.KotlinOutputDir,
+		"java_output_dir":     req.JavaOutputDir,
+		"resource_output_dir": req.ResourceOutputDir,
+		"jdk_home":            req.JDKHome,
+		"language_version":    req.LanguageVersion,
+		"api_version":         req.APIVersion,
+	})
+}
+
+func (p *Pool) RunVev(vevCp, args []string) (Response, error) {
+	return p.call(map[string]any{
+		"op":     "vev",
+		"vev_cp": nonNil(vevCp),
+		"args":   nonNil(args),
+	})
+}
+
+func (p *Pool) ExtractThimRoutes(inputs []string, output string) (Response, error) {
+	return p.call(map[string]any{
+		"op":     "thim_routes",
+		"inputs": nonNil(inputs),
+		"output": output,
+	})
+}
+
+func (p *Pool) GenerateSpringIndex(inputs []string, output string) (Response, error) {
+	return p.call(map[string]any{
+		"op":     "spring_index",
+		"inputs": nonNil(inputs),
+		"output": output,
+	})
+}
+
+func (p *Pool) VerifyVevUsage(inputs []string, queriesDir, pkg, cls, projDir string) (Response, error) {
+	return p.call(map[string]any{
+		"op":           "vev_verify_usage",
+		"inputs":       nonNil(inputs),
+		"queries_dir":  queriesDir,
+		"package_name": pkg,
+		"class_name":   cls,
+		"project_dir":  projDir,
+	})
+}
+
+func (p *Pool) JavaExec(classpath []string, mainClass string, args []string) (Response, error) {
+	return p.call(map[string]any{
+		"op":         "java_exec",
+		"classpath":  nonNil(classpath),
+		"main_class": mainClass,
+		"args":       nonNil(args),
+	})
 }
 
 func (p *Pool) Close() error {
@@ -279,30 +411,51 @@ func (p *Pool) Close() error {
 	return cmd.Wait()
 }
 
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+func workerCodeHash() string {
+	h := sha256.New()
+	h.Write([]byte(smieWorkerJava))
+	h.Write([]byte{0})
+	h.Write([]byte(smieBytecodeToolsJava))
+	return hex.EncodeToString(h.Sum(nil)[:8])
+}
+
 func ensureWorkerCompiled() (string, error) {
-	h := sha256.Sum256([]byte(smieWorkerJava))
-	ver := hex.EncodeToString(h[:8])
+	ver := workerCodeHash()
 	dir := filepath.Join(maven.SmieHome(), "worker", ver)
 	classFile := filepath.Join(dir, "SmieWorker.class")
+	toolsFile := filepath.Join(dir, "SmieBytecodeTools.class")
 	if _, err := os.Stat(classFile); err == nil {
-		return dir, nil
+		if _, err2 := os.Stat(toolsFile); err2 == nil {
+			return dir, nil
+		}
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	srcFile := filepath.Join(dir, "SmieWorker.java")
-	if err := os.WriteFile(srcFile, []byte(smieWorkerJava), 0o644); err != nil {
+	src1 := filepath.Join(dir, "SmieWorker.java")
+	src2 := filepath.Join(dir, "SmieBytecodeTools.java")
+	if err := os.WriteFile(src1, []byte(smieWorkerJava), 0o644); err != nil {
 		return "", err
 	}
-	javac := findJavaTool("javac")
-	cmd := exec.Command(javac, "-d", dir, srcFile)
+	if err := os.WriteFile(src2, []byte(smieBytecodeToolsJava), 0o644); err != nil {
+		return "", err
+	}
+	javac := FindJavaTool("javac")
+	cmd := exec.Command(javac, "--release", "27", "-d", dir, src1, src2)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("compile SmieWorker.java: %w\n%s", err, string(out))
+		return "", fmt.Errorf("compile SmieWorker (JDK 27 required): %w\n%s", err, string(out))
 	}
 	return dir, nil
 }
 
-func findJavaTool(name string) string {
+func FindJavaTool(name string) string {
 	if jh := os.Getenv("JAVA_HOME"); jh != "" {
 		cand := filepath.Join(jh, "bin", name)
 		if _, err := os.Stat(cand); err == nil {
@@ -312,21 +465,23 @@ func findJavaTool(name string) string {
 	return name
 }
 
-var (
-	unsafeCheckOnce sync.Once
-	unsafeSupported bool
-)
-
-func supportsUnsafeAllow(javaBin string) bool {
-	unsafeCheckOnce.Do(func() {
-		cmd := exec.Command(javaBin, "--sun-misc-unsafe-memory-access=allow", "-version")
-		unsafeSupported = cmd.Run() == nil
-	})
-	return unsafeSupported
+func FindJavaHome() string {
+	if jh := os.Getenv("JAVA_HOME"); jh != "" {
+		return jh
+	}
+	javaPath, err := exec.LookPath("java")
+	if err != nil {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(javaPath)
+	if err == nil {
+		javaPath = resolved
+	}
+	return filepath.Dir(filepath.Dir(javaPath))
 }
 
-// PackageJar packs classesDir and any resourceDirs into a deterministic JAR at outJar.
-func PackageJar(outJar, classesDir string, resourceDirs []string, mainClass string) error {
+// PackageJar packs classesDir, resourceDirs (honoring exclusions), and extraDirs into an uncompressed deterministic JAR.
+func PackageJar(outJar, classesDir string, resourceDirs []string, resourceExcludes []string, extraResourceDirs []string, mainClass string) error {
 	if err := os.MkdirAll(filepath.Dir(outJar), 0o755); err != nil {
 		return err
 	}
@@ -340,8 +495,7 @@ func PackageJar(outJar, classesDir string, resourceDirs []string, mainClass stri
 	seen := make(map[string]bool)
 	fixedTime := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 
-	// Write MANIFEST.MF
-	manifest := "Manifest-Version: 1.0\nCreated-By: smie\n"
+	manifest := "Manifest-Version: 1.0\nCreated-By: smie\nEnable-Native-Access: ALL-UNNAMED\n"
 	if mainClass != "" {
 		manifest += "Main-Class: " + mainClass + "\n"
 	}
@@ -360,7 +514,23 @@ func PackageJar(outJar, classesDir string, resourceDirs []string, mainClass stri
 	}
 	_, _ = mw.Write([]byte(manifest))
 
-	addTree := func(root string) error {
+	isExcluded := func(relSlash string) bool {
+		for _, pat := range resourceExcludes {
+			pat = filepath.ToSlash(strings.TrimPrefix(pat, "/"))
+			if strings.HasSuffix(pat, "/") && strings.HasPrefix(relSlash, pat) {
+				return true
+			}
+			if matched, _ := filepath.Match(pat, relSlash); matched {
+				return true
+			}
+			if strings.HasPrefix(relSlash, pat+"/") {
+				return true
+			}
+		}
+		return false
+	}
+
+	addTree := func(root string, checkExcludes bool) error {
 		if root == "" {
 			return nil
 		}
@@ -386,6 +556,9 @@ func PackageJar(outJar, classesDir string, resourceDirs []string, mainClass stri
 				return err
 			}
 			zipName := filepath.ToSlash(rel)
+			if checkExcludes && isExcluded(zipName) {
+				continue
+			}
 			if seen[zipName] {
 				continue
 			}
@@ -412,14 +585,22 @@ func PackageJar(outJar, classesDir string, resourceDirs []string, mainClass stri
 		return nil
 	}
 
-	if err := addTree(classesDir); err != nil {
+	if err := addTree(classesDir, false); err != nil {
 		zw.Close()
 		f.Close()
 		os.Remove(tmp)
 		return err
 	}
+	for _, rd := range extraResourceDirs {
+		if err := addTree(rd, false); err != nil {
+			zw.Close()
+			f.Close()
+			os.Remove(tmp)
+			return err
+		}
+	}
 	for _, rd := range resourceDirs {
-		if err := addTree(rd); err != nil {
+		if err := addTree(rd, true); err != nil {
 			zw.Close()
 			f.Close()
 			os.Remove(tmp)

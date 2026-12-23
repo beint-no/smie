@@ -11,8 +11,10 @@ import (
 )
 
 const (
-	DefaultKotlinVersion = "2.1.20"
-	DefaultJVMTarget     = "21"
+	// Smie targets JDK 27 exclusively (no legacy JDK compatibility branches).
+	JVMTarget            = "27"
+	DefaultKotlinVersion = "2.5.20-Beta1"
+	DefaultKSPVersion    = "2.3.16"
 	DefaultJUnitVersion  = "1.12.2"
 	DefaultMavenRepo     = "https://repo1.maven.org/maven2"
 )
@@ -23,101 +25,305 @@ type WorkspaceConfig struct {
 	Defaults     ModuleDefaults    `toml:"defaults"`
 	Dependencies map[string]string `toml:"dependencies"`
 	BOMs         map[string]string `toml:"boms"`
+	Checks       []CheckConfig     `toml:"checks"`
 
 	// Single-module fields if root smie.toml is also a module.
-	Name             string   `toml:"name"`
-	Type             string   `toml:"type"`
-	Main             string   `toml:"main"`
-	Deps             []string `toml:"deps"`
-	APIDeps          []string `toml:"api_deps"`
-	CompileOnlyDeps  []string `toml:"compile_only"`
-	RuntimeOnlyDeps  []string `toml:"runtime_only"`
-	TestDeps         []string `toml:"test_deps"`
-	Exclude          []string `toml:"exclude"`
-	Plugins          []string `toml:"plugins"`
-	KotlinArgs       []string `toml:"kotlin_args"`
-	JavacArgs        []string `toml:"javac_args"`
-	SrcDirs          []string `toml:"src_dirs"`
-	ResourceDirs     []string `toml:"resource_dirs"`
-	TestSrcDirs      []string `toml:"test_src_dirs"`
-	TestResourceDirs []string `toml:"test_resource_dirs"`
+	Name                 string            `toml:"name"`
+	Type                 string            `toml:"type"`
+	Main                 string            `toml:"main"`
+	KotlinOnly           bool              `toml:"kotlin_only"`
+	NoDefaultDeps        bool              `toml:"no_default_deps"`
+	Deps                 []string          `toml:"deps"`
+	APIDeps              []string          `toml:"api_deps"`
+	CompileOnlyDeps      []string          `toml:"compile_only"`
+	RuntimeOnlyDeps      []string          `toml:"runtime_only"`
+	TestDeps             []string          `toml:"test_deps"`
+	TestRuntimeOnlyDeps  []string          `toml:"test_runtime_only"`
+	AnnotationProcessors []string          `toml:"annotation_processors"`
+	Exclude              []string          `toml:"exclude"`
+	Plugins              []string          `toml:"plugins"`
+	KotlinArgs           []string          `toml:"kotlin_args"`
+	JavacArgs            []string          `toml:"javac_args"`
+	TestJVMArgs          []string          `toml:"test_jvm_args"`
+	SrcDirs              []string          `toml:"src_dirs"`
+	ResourceDirs         []string          `toml:"resource_dirs"`
+	ResourceExcludes     []string          `toml:"resource_excludes"`
+	TestSrcDirs          []string          `toml:"test_src_dirs"`
+	TestResourceDirs     []string          `toml:"test_resource_dirs"`
+	Vev                  *VevConfig        `toml:"vev"`
+	Thim                 *ThimConfig       `toml:"thim"`
+	Riss                 *RissConfig       `toml:"riss"`
+	Pgway                *PgwayConfig      `toml:"pgway"`
+	KSP                  *KSPConfig        `toml:"ksp"`
+	SpringBoot           *SpringBootConfig `toml:"spring_boot"`
+	Generators           []GeneratorConfig `toml:"generators"`
 }
 
 type WorkspaceSection struct {
-	Name         string   `toml:"name"`
-	Kotlin       string   `toml:"kotlin"`
-	JVM          string   `toml:"jvm"`
-	JUnit        string   `toml:"junit"`
-	Repositories []string `toml:"repositories"`
-	Modules      []string `toml:"modules"`
+	Name         string            `toml:"name"`
+	Group        string            `toml:"group"`
+	Version      string            `toml:"version"`
+	Kotlin       string            `toml:"kotlin"`
+	KSP          string            `toml:"ksp"`
+	SpringBoot   string            `toml:"spring_boot"`
+	Vev          string            `toml:"vev"`
+	Thim         string            `toml:"thim"`
+	Riss         string            `toml:"riss"`
+	Pgway        string            `toml:"pgway"`
+	JUnit        string            `toml:"junit"`
+	Repositories []string          `toml:"repositories"`
+	Modules      []string          `toml:"modules"`
+	ModuleDirs   map[string]string `toml:"module_dirs"`
 }
 
 type ModuleDefaults struct {
-	KotlinArgs []string `toml:"kotlin_args"`
-	JavacArgs  []string `toml:"javac_args"`
-	Plugins    []string `toml:"plugins"`
-	TestDeps   []string `toml:"test_deps"`
+	Deps                 []string `toml:"deps"`
+	APIDeps              []string `toml:"api_deps"`
+	CompileOnlyDeps      []string `toml:"compile_only"`
+	RuntimeOnlyDeps      []string `toml:"runtime_only"`
+	TestDeps             []string `toml:"test_deps"`
+	TestRuntimeOnlyDeps  []string `toml:"test_runtime_only"`
+	AnnotationProcessors []string `toml:"annotation_processors"`
+	Exclude              []string `toml:"exclude"`
+	Plugins              []string `toml:"plugins"`
+	KotlinArgs           []string `toml:"kotlin_args"`
+	JavacArgs            []string `toml:"javac_args"`
+	TestJVMArgs          []string `toml:"test_jvm_args"`
+	TestWorkingDir       string   `toml:"test_working_dir"` // "module" (default) or "root"
+	VevMigrations        string   `toml:"vev_migrations"`
+	VevPackagePrefix     string   `toml:"vev_package_prefix"`
+	VevCallGraphPackages []string `toml:"vev_call_graph_packages"`
+	VevTenantBinders     []string `toml:"vev_tenant_binders"`
+}
+
+type VevConfig struct {
+	Enabled           bool     `toml:"enabled"`
+	Package           string   `toml:"package"`
+	ClassName         string   `toml:"class_name"`
+	Migrations        string   `toml:"migrations"`
+	Queries           string   `toml:"queries"`
+	Fixtures          string   `toml:"fixtures"`
+	VerifyQueryUsage  *bool    `toml:"verify_query_usage"`
+	VerifyTableUsage  bool     `toml:"verify_table_usage"`
+	VerifyCallGraph   bool     `toml:"verify_call_graph"`
+	CallGraphPackages []string `toml:"call_graph_packages"`
+	TenantBinders     []string `toml:"tenant_binders"`
+	IgnoredTables     []string `toml:"ignored_tables"`
+	Schemas           []string `toml:"schemas"`
+}
+
+type ThimConfig struct {
+	Enabled                   bool     `toml:"enabled"`
+	Templates                 string   `toml:"templates"`
+	Messages                  string   `toml:"messages"`
+	DefaultLocale             string   `toml:"default_locale"`
+	SupportedLocales          []string `toml:"supported_locales"`
+	GeneratedPackage          string   `toml:"generated_package"`
+	RegistryName              string   `toml:"registry_name"`
+	ModelPackages             []string `toml:"model_packages"`
+	StrictTemplates           *bool    `toml:"strict_templates"`
+	FailOnUnusedMessages      *bool    `toml:"fail_on_unused_messages"`
+	FailOnUnusedFragments     *bool    `toml:"fail_on_unused_fragments"`
+	ValidateRoutes            *bool    `toml:"validate_routes"`
+	GenerateRoutes            bool     `toml:"generate_routes"`
+	RoutesName                string   `toml:"routes_name"`
+	GenerateMessages          *bool    `toml:"generate_messages"`
+	MessagesName              string   `toml:"messages_name"`
+	TrustedPaths              []string `toml:"trusted_paths"`
+	StrictModels              *bool    `toml:"strict_models"`
+	ForbiddenModelAnnotations []string `toml:"forbidden_model_annotations"`
+	CSS                       string   `toml:"css"`
+	ExternalCSS               []string `toml:"external_css"`
+	RuntimeCSSClasses         []string `toml:"runtime_css_classes"`
+	RuntimeIDs                []string `toml:"runtime_ids"`
+	FailOnUnusedCSS           *bool    `toml:"fail_on_unused_css"`
+	FailOnUnstyledCSS         *bool    `toml:"fail_on_unstyled_css"`
+	FailOnBrokenIDReferences  *bool    `toml:"fail_on_broken_id_references"`
+}
+
+type RissConfig struct {
+	Enabled                    bool              `toml:"enabled"`
+	Catalog                    *bool             `toml:"catalog"`
+	Validation                 *bool             `toml:"validation"`
+	GeneratedPackage           string            `toml:"generated_package"`
+	RegistryName               string            `toml:"registry_name"`
+	ValidatorRegistryName      string            `toml:"validator_registry_name"`
+	SpecName                   string            `toml:"spec_name"`
+	ScanPackages               []string          `toml:"scan_packages"`
+	Paths                      []string          `toml:"paths"`
+	ExcludePaths               []string          `toml:"exclude_paths"`
+	Title                      string            `toml:"title"`
+	Version                    string            `toml:"version"`
+	Strict                     *bool             `toml:"strict"`
+	LintBannedNamesFile        string            `toml:"lint_banned_names_file"`
+	LintBannedNames            map[string]string `toml:"lint_banned_names"`
+	LintBannedNamePatterns     map[string]string `toml:"lint_banned_name_patterns"`
+	LintBannedSchemaSuffixes   []string          `toml:"lint_banned_schema_suffixes"`
+	LintEnumPattern            string            `toml:"lint_enum_pattern"`
+	LintFormatBySuffix         map[string]string `toml:"lint_format_by_suffix"`
+	LintPageSchemaPrefix       string            `toml:"lint_page_schema_prefix"`
+	LintPositiveIDs            bool              `toml:"lint_positive_ids"`
+	LintKebabPaths             bool              `toml:"lint_kebab_paths"`
+	LintRequireSummary         bool              `toml:"lint_require_summary"`
+	LintRequireValidReqBody    bool              `toml:"lint_require_valid_request_body"`
+	LintRequireAuthorization   bool              `toml:"lint_require_authorization"`
+	LintAuthorizationAnns      []string          `toml:"lint_authorization_annotations"`
+	LintPublicPaths            []string          `toml:"lint_public_paths"`
+	LintBaseline               string            `toml:"lint_baseline"`
+}
+
+type PgwayConfig struct {
+	Enabled                bool     `toml:"enabled"`
+	Migrations             string   `toml:"migrations"`
+	Schema                 string   `toml:"schema"`
+	TenantColumn           string   `toml:"tenant_column"`
+	AllowedCrossTenantFKs  []string `toml:"allowed_cross_tenant_fks"`
+	LintRedundantIndexes   *bool    `toml:"lint_redundant_indexes"`
+	ForbidExplicitNames    bool     `toml:"forbid_explicit_names"`
+}
+
+type KSPConfig struct {
+	Processors []string          `toml:"processors"`
+	Args       map[string]string `toml:"args"`
+}
+
+type SpringBootConfig struct {
+	Enabled               bool              `toml:"enabled"`
+	Main                  string            `toml:"main"`
+	SpringComponentsIndex *bool             `toml:"spring_components_index"`
+	DevLaunchEnv          map[string]string `toml:"dev_launch_env"`
+	DevLaunchJVMArgs      []string          `toml:"dev_launch_jvm_args"`
+	RuntimeExcludes       []string          `toml:"runtime_excludes"`
+}
+
+type GeneratorConfig struct {
+	Name             string   `toml:"name"`
+	Kind             string   `toml:"kind"` // "quiz-data", "graphql", "java-exec", "exec"
+	Inputs           []string `toml:"inputs"`
+	OutputDir        string   `toml:"output_dir"`
+	OutputKind       string   `toml:"output_kind"` // "kotlin", "java", "resources"
+	ResourcesPrefix  string   `toml:"resources_prefix"`
+	Package          string   `toml:"package"`
+	Schema           string   `toml:"schema"`
+	MainClass        string   `toml:"main_class"`
+	ClasspathDeps    []string `toml:"classpath_deps"`
+	Args             []string `toml:"args"`
+	DependsOnModules []string `toml:"depends_on_modules"`
+}
+
+type CheckConfig struct {
+	Name   string            `toml:"name"`
+	Kind   string            `toml:"kind"` // "image-resources", "agents-api-links", "conventions", "module-deps", "exec"
+	Inputs []string          `toml:"inputs"`
+	Args   []string          `toml:"args"`
+	Config map[string]string `toml:"config"`
 }
 
 // ModuleConfig represents a single module's smie.toml.
 type ModuleConfig struct {
-	Name             string   `toml:"name"`
-	Type             string   `toml:"type"`
-	Main             string   `toml:"main"`
-	Deps             []string `toml:"deps"`
-	APIDeps          []string `toml:"api_deps"`
-	CompileOnlyDeps  []string `toml:"compile_only"`
-	RuntimeOnlyDeps  []string `toml:"runtime_only"`
-	TestDeps         []string `toml:"test_deps"`
-	Exclude          []string `toml:"exclude"`
-	Plugins          []string `toml:"plugins"`
-	KotlinArgs       []string `toml:"kotlin_args"`
-	JavacArgs        []string `toml:"javac_args"`
-	SrcDirs          []string `toml:"src_dirs"`
-	ResourceDirs     []string `toml:"resource_dirs"`
-	TestSrcDirs      []string `toml:"test_src_dirs"`
-	TestResourceDirs []string `toml:"test_resource_dirs"`
+	Name                 string            `toml:"name"`
+	Type                 string            `toml:"type"`
+	Main                 string            `toml:"main"`
+	KotlinOnly           bool              `toml:"kotlin_only"`
+	NoDefaultDeps        bool              `toml:"no_default_deps"`
+	Deps                 []string          `toml:"deps"`
+	APIDeps              []string          `toml:"api_deps"`
+	CompileOnlyDeps      []string          `toml:"compile_only"`
+	RuntimeOnlyDeps      []string          `toml:"runtime_only"`
+	TestDeps             []string          `toml:"test_deps"`
+	TestRuntimeOnlyDeps  []string          `toml:"test_runtime_only"`
+	AnnotationProcessors []string          `toml:"annotation_processors"`
+	Exclude              []string          `toml:"exclude"`
+	Plugins              []string          `toml:"plugins"`
+	KotlinArgs           []string          `toml:"kotlin_args"`
+	JavacArgs            []string          `toml:"javac_args"`
+	TestJVMArgs          []string          `toml:"test_jvm_args"`
+	SrcDirs              []string          `toml:"src_dirs"`
+	ResourceDirs         []string          `toml:"resource_dirs"`
+	ResourceExcludes     []string          `toml:"resource_excludes"`
+	TestSrcDirs          []string          `toml:"test_src_dirs"`
+	TestResourceDirs     []string          `toml:"test_resource_dirs"`
+	Vev                  *VevConfig        `toml:"vev"`
+	Thim                 *ThimConfig       `toml:"thim"`
+	Riss                 *RissConfig       `toml:"riss"`
+	Pgway                *PgwayConfig      `toml:"pgway"`
+	KSP                  *KSPConfig        `toml:"ksp"`
+	SpringBoot           *SpringBootConfig `toml:"spring_boot"`
+	Generators           []GeneratorConfig `toml:"generators"`
+	Checks               []CheckConfig     `toml:"checks"`
 }
 
 // Module is the resolved, normalized representation of a buildable module.
 type Module struct {
-	ID               string   // e.g. "brreg" or "domain-registrar:norid-integration"
-	Dir              string   // absolute path to module directory
-	RelDir           string   // path relative to workspace root
-	Type             string   // "library" or "app"
-	Main             string
-	ProjectDeps       []string // internal module IDs (without leading ':')
-	ProjectAPIDeps    []string // internal module IDs exported transitively
-	MavenDeps         []string // resolved group:artifact[:version]
-	MavenAPIDeps      []string // exported Maven coords
-	CompileOnlyMaven  []string
-	RuntimeOnlyMaven  []string
-	TestProjectDeps   []string
-	TestMavenDeps     []string
-	Exclude           map[string]bool
-	Plugins          []string
-	KotlinArgs       []string
-	JavacArgs        []string
-	SrcDirs          []string
-	ResourceDirs     []string
-	TestSrcDirs      []string
-	TestResourceDirs []string
+	ID                   string
+	Dir                  string
+	RelDir               string
+	Type                 string // "library", "app", "spring-boot"
+	Main                 string
+	KotlinOnly           bool
+	ProjectDeps          []string
+	ProjectAPIDeps       []string
+	MavenDeps            []string
+	MavenAPIDeps         []string
+	CompileOnlyMaven     []string
+	RuntimeOnlyMaven     []string
+	TestProjectDeps      []string
+	TestMavenDeps        []string
+	TestRuntimeOnlyMaven []string
+	AnnotationProcessors []string
+	Exclude              map[string]bool
+	RuntimeExclude       map[string]bool
+	Plugins              []string
+	KotlinArgs           []string
+	JavacArgs            []string
+	TestJVMArgs          []string
+	TestWorkingDir       string
+	SrcDirs              []string
+	ResourceDirs         []string
+	ResourceExcludes     []string
+	TestSrcDirs          []string
+	TestResourceDirs     []string
+	Vev                  *VevConfig
+	Thim                 *ThimConfig
+	Riss                 *RissConfig
+	Pgway                *PgwayConfig
+	KSP                  *KSPConfig
+	SpringBoot           *SpringBootConfig
+	Generators           []GeneratorConfig
+	Checks               []CheckConfig
 }
 
 // Project is the fully loaded workspace + all modules.
 type Project struct {
 	RootDir      string
 	Name         string
+	Group        string
+	Version      string
 	Kotlin       string
+	KSP          string
+	SpringBoot   string
+	Vev          string
+	Thim         string
+	Riss         string
+	Pgway        string
 	JVM          string
 	JUnit        string
 	Repositories []string
 	BOMs         []string
+	Dependencies map[string]string
 	Modules      map[string]*Module
-	ModuleOrder  []string // sorted module IDs
+	ModuleOrder  []string
+	Checks       []CheckConfig
 }
 
-// FindRoot walks up from startDir looking for smie.toml.
+func BoolVal(b *bool, def bool) bool {
+	if b == nil {
+		return def
+	}
+	return *b
+}
+
+// FindRoot walks up from startDir looking for the root smie.toml.
 func FindRoot(startDir string) (string, error) {
 	dir, err := filepath.Abs(startDir)
 	if err != nil {
@@ -128,7 +334,6 @@ func FindRoot(startDir string) (string, error) {
 		candidate := filepath.Join(dir, "smie.toml")
 		if _, err := os.Stat(candidate); err == nil {
 			deepest = dir
-			// Check if this smie.toml has a [workspace] section; if so, it's definitely the root.
 			var probe struct {
 				Workspace WorkspaceSection `toml:"workspace"`
 			}
@@ -166,9 +371,9 @@ func Load(rootDir string) (*Project, error) {
 	if kotlinVer == "" {
 		kotlinVer = DefaultKotlinVersion
 	}
-	jvmVer := ws.Workspace.JVM
-	if jvmVer == "" {
-		jvmVer = DefaultJVMTarget
+	kspVer := ws.Workspace.KSP
+	if kspVer == "" {
+		kspVer = DefaultKSPVersion
 	}
 	junitVer := ws.Workspace.JUnit
 	if junitVer == "" {
@@ -182,45 +387,90 @@ func Load(rootDir string) (*Project, error) {
 	if wsName == "" {
 		wsName = filepath.Base(absRoot)
 	}
+	wsGroup := ws.Workspace.Group
+	if wsGroup == "" {
+		wsGroup = wsName
+	}
+	wsVersion := ws.Workspace.Version
+	if wsVersion == "" {
+		wsVersion = "0.0.1-SNAPSHOT"
+	}
 
-	boms := make([]string, 0, len(ws.BOMs))
+	boms := make([]string, 0, len(ws.BOMs)+1)
+	seenBom := make(map[string]bool)
 	for _, coord := range ws.BOMs {
-		boms = append(boms, coord)
+		if !seenBom[coord] {
+			seenBom[coord] = true
+			boms = append(boms, coord)
+		}
+	}
+	if ws.Workspace.SpringBoot != "" {
+		sbBom := "org.springframework.boot:spring-boot-dependencies:" + ws.Workspace.SpringBoot
+		if !seenBom[sbBom] {
+			boms = append(boms, sbBom)
+		}
 	}
 	sort.Strings(boms)
 
 	proj := &Project{
 		RootDir:      absRoot,
 		Name:         wsName,
+		Group:        wsGroup,
+		Version:      wsVersion,
 		Kotlin:       kotlinVer,
-		JVM:          jvmVer,
+		KSP:          kspVer,
+		SpringBoot:   ws.Workspace.SpringBoot,
+		Vev:          ws.Workspace.Vev,
+		Thim:         ws.Workspace.Thim,
+		Riss:         ws.Workspace.Riss,
+		Pgway:        ws.Workspace.Pgway,
+		JVM:          JVMTarget,
 		JUnit:        junitVer,
 		Repositories: repos,
 		BOMs:         boms,
+		Dependencies: ws.Dependencies,
 		Modules:      make(map[string]*Module),
+		Checks:       ws.Checks,
 	}
 
 	// Single-module workspace
 	if len(ws.Workspace.Modules) == 0 {
 		mc := ModuleConfig{
-			Name:             ws.Name,
-			Type:             ws.Type,
-			Main:             ws.Main,
-			Deps:             ws.Deps,
-			APIDeps:          ws.APIDeps,
-			TestDeps:         ws.TestDeps,
-			Plugins:          ws.Plugins,
-			KotlinArgs:       ws.KotlinArgs,
-			JavacArgs:        ws.JavacArgs,
-			SrcDirs:          ws.SrcDirs,
-			ResourceDirs:     ws.ResourceDirs,
-			TestSrcDirs:      ws.TestSrcDirs,
-			TestResourceDirs: ws.TestResourceDirs,
+			Name:                 ws.Name,
+			Type:                 ws.Type,
+			Main:                 ws.Main,
+			KotlinOnly:           ws.KotlinOnly,
+			NoDefaultDeps:        ws.NoDefaultDeps,
+			Deps:                 ws.Deps,
+			APIDeps:              ws.APIDeps,
+			CompileOnlyDeps:      ws.CompileOnlyDeps,
+			RuntimeOnlyDeps:      ws.RuntimeOnlyDeps,
+			TestDeps:             ws.TestDeps,
+			TestRuntimeOnlyDeps:  ws.TestRuntimeOnlyDeps,
+			AnnotationProcessors: ws.AnnotationProcessors,
+			Exclude:              ws.Exclude,
+			Plugins:              ws.Plugins,
+			KotlinArgs:           ws.KotlinArgs,
+			JavacArgs:            ws.JavacArgs,
+			TestJVMArgs:          ws.TestJVMArgs,
+			SrcDirs:              ws.SrcDirs,
+			ResourceDirs:         ws.ResourceDirs,
+			ResourceExcludes:     ws.ResourceExcludes,
+			TestSrcDirs:          ws.TestSrcDirs,
+			TestResourceDirs:     ws.TestResourceDirs,
+			Vev:                  ws.Vev,
+			Thim:                 ws.Thim,
+			Riss:                 ws.Riss,
+			Pgway:                ws.Pgway,
+			KSP:                  ws.KSP,
+			SpringBoot:           ws.SpringBoot,
+			Generators:           ws.Generators,
+			Checks:               ws.Checks,
 		}
 		if mc.Name == "" {
 			mc.Name = wsName
 		}
-		mod, err := buildModule(mc.Name, absRoot, ".", mc, &ws)
+		mod, err := buildModule(mc.Name, absRoot, ".", mc, &ws, proj)
 		if err != nil {
 			return nil, err
 		}
@@ -229,17 +479,37 @@ func Load(rootDir string) (*Project, error) {
 		return proj, nil
 	}
 
-	// Multi-module workspace: expand module paths/globs
+	// Multi-module workspace
 	seen := make(map[string]bool)
 	for _, pattern := range ws.Workspace.Modules {
-		relPattern := strings.ReplaceAll(strings.TrimPrefix(pattern, ":"), ":", string(filepath.Separator))
+		cleanID := strings.TrimPrefix(pattern, ":")
+		if customRel, ok := ws.Workspace.ModuleDirs[cleanID]; ok {
+			modDir := filepath.Join(absRoot, filepath.FromSlash(customRel))
+			info, err := os.Stat(modDir)
+			if err != nil || !info.IsDir() {
+				return nil, fmt.Errorf("module directory %q for %q does not exist", modDir, cleanID)
+			}
+			if seen[cleanID] {
+				continue
+			}
+			seen[cleanID] = true
+			mc := loadModuleConfig(modDir)
+			mod, err := buildModule(cleanID, modDir, customRel, mc, &ws, proj)
+			if err != nil {
+				return nil, err
+			}
+			proj.Modules[mod.ID] = mod
+			proj.ModuleOrder = append(proj.ModuleOrder, mod.ID)
+			continue
+		}
+
+		relPattern := strings.ReplaceAll(cleanID, ":", string(filepath.Separator))
 		absPattern := filepath.Join(absRoot, relPattern)
 		matches, err := filepath.Glob(absPattern)
 		if err != nil {
 			return nil, fmt.Errorf("invalid module glob %q: %w", pattern, err)
 		}
 		if len(matches) == 0 {
-			// Treat as literal directory path so we give a clear error if missing
 			matches = []string{absPattern}
 		}
 		for _, modDir := range matches {
@@ -264,7 +534,7 @@ func Load(rootDir string) (*Project, error) {
 					return nil, fmt.Errorf("parse %s: %w", modFile, err)
 				}
 			}
-			mod, err := buildModule(modID, modDir, relDir, mc, &ws)
+			mod, err := buildModule(modID, modDir, relDir, mc, &ws, proj)
 			if err != nil {
 				return nil, err
 			}
@@ -297,14 +567,30 @@ func Load(rootDir string) (*Project, error) {
 	return proj, nil
 }
 
-func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig) (*Module, error) {
+func loadModuleConfig(modDir string) ModuleConfig {
+	var mc ModuleConfig
+	modFile := filepath.Join(modDir, "smie.toml")
+	if _, err := os.Stat(modFile); err == nil {
+		_, _ = toml.DecodeFile(modFile, &mc)
+	}
+	return mc
+}
+
+func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig, proj *Project) (*Module, error) {
 	modType := mc.Type
 	if modType == "" {
-		if mc.Main != "" {
+		if mc.SpringBoot != nil && mc.SpringBoot.Enabled {
+			modType = "spring-boot"
+		} else if mc.Main != "" {
 			modType = "app"
 		} else {
 			modType = "library"
 		}
+	}
+
+	mainCls := mc.Main
+	if mainCls == "" && mc.SpringBoot != nil && mc.SpringBoot.Main != "" {
+		mainCls = mc.SpringBoot.Main
 	}
 
 	srcDirs := mc.SrcDirs
@@ -324,39 +610,105 @@ func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig) (
 		testResDirs = []string{"src/test/resources"}
 	}
 
+	plugins := mc.Plugins
+	if !mc.KotlinOnly {
+		plugins = mergeUnique(ws.Defaults.Plugins, mc.Plugins)
+	}
+	javacArgs := mc.JavacArgs
+	if !mc.KotlinOnly {
+		javacArgs = mergeUnique(ws.Defaults.JavacArgs, mc.JavacArgs)
+	}
+
 	m := &Module{
 		ID:               id,
 		Dir:              dir,
 		RelDir:           relDir,
 		Type:             modType,
-		Main:             mc.Main,
-		Plugins:          mergeUnique(ws.Defaults.Plugins, mc.Plugins),
+		Main:             mainCls,
+		KotlinOnly:       mc.KotlinOnly,
+		Plugins:          plugins,
 		KotlinArgs:       mergeUnique(ws.Defaults.KotlinArgs, mc.KotlinArgs),
-		JavacArgs:        mergeUnique(ws.Defaults.JavacArgs, mc.JavacArgs),
+		JavacArgs:        javacArgs,
+		TestJVMArgs:      mergeUnique(ws.Defaults.TestJVMArgs, mc.TestJVMArgs),
+		TestWorkingDir:   ws.Defaults.TestWorkingDir,
 		SrcDirs:          srcDirs,
 		ResourceDirs:     resDirs,
+		ResourceExcludes: mc.ResourceExcludes,
 		TestSrcDirs:      testSrcDirs,
 		TestResourceDirs: testResDirs,
 		Exclude:          make(map[string]bool),
+		RuntimeExclude:   make(map[string]bool),
+		Vev:              mc.Vev,
+		Thim:             mc.Thim,
+		Riss:             mc.Riss,
+		Pgway:            mc.Pgway,
+		KSP:              mc.KSP,
+		SpringBoot:       mc.SpringBoot,
+		Generators:       mc.Generators,
+		Checks:           mc.Checks,
+	}
+
+	for _, ex := range ws.Defaults.Exclude {
+		m.Exclude[ex] = true
 	}
 	for _, ex := range mc.Exclude {
 		m.Exclude[ex] = true
 	}
+	if mc.SpringBoot != nil {
+		for _, ex := range mc.SpringBoot.RuntimeExcludes {
+			m.RuntimeExclude[ex] = true
+		}
+	}
 
 	classifyDep := func(raw string, projOut, mavenOut *[]string) error {
 		if strings.HasPrefix(raw, ":") {
-			*projOut = append(*projOut, strings.TrimPrefix(raw, ":"))
+			depID := strings.TrimPrefix(raw, ":")
+			if projOut != nil {
+				*projOut = appendUnique(*projOut, depID)
+			}
 			return nil
 		}
 		if strings.Contains(raw, ":") {
-			*mavenOut = append(*mavenOut, raw)
+			*mavenOut = appendUnique(*mavenOut, raw)
 			return nil
 		}
 		if resolved, ok := ws.Dependencies[raw]; ok {
-			*mavenOut = append(*mavenOut, resolved)
+			*mavenOut = appendUnique(*mavenOut, resolved)
 			return nil
 		}
-		return fmt.Errorf("module %q: unknown dependency alias %q (not in [dependencies] and not a :module or group:artifact)", id, raw)
+		return fmt.Errorf("module %q: unknown dependency alias %q (not in [dependencies] and not :module or group:artifact)", id, raw)
+	}
+
+	// Default dependencies (unless kotlin_only or no_default_deps)
+	if !mc.KotlinOnly && !mc.NoDefaultDeps {
+		for _, d := range ws.Defaults.Deps {
+			if err := classifyDep(d, &m.ProjectDeps, &m.MavenDeps); err != nil {
+				return nil, err
+			}
+		}
+		for _, d := range ws.Defaults.APIDeps {
+			if err := classifyDep(d, &m.ProjectAPIDeps, &m.MavenAPIDeps); err != nil {
+				return nil, err
+			}
+			if err := classifyDep(d, &m.ProjectDeps, &m.MavenDeps); err != nil {
+				return nil, err
+			}
+		}
+		for _, d := range ws.Defaults.CompileOnlyDeps {
+			if err := classifyDep(d, nil, &m.CompileOnlyMaven); err != nil {
+				return nil, err
+			}
+		}
+		for _, d := range ws.Defaults.RuntimeOnlyDeps {
+			if err := classifyDep(d, nil, &m.RuntimeOnlyMaven); err != nil {
+				return nil, err
+			}
+		}
+		for _, d := range ws.Defaults.AnnotationProcessors {
+			if err := classifyDep(d, nil, &m.AnnotationProcessors); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	for _, d := range mc.Deps {
@@ -368,36 +720,182 @@ func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig) (
 		if err := classifyDep(d, &m.ProjectAPIDeps, &m.MavenAPIDeps); err != nil {
 			return nil, err
 		}
-		// API deps are also compile/runtime deps for this module
-		if strings.HasPrefix(d, ":") {
-			m.ProjectDeps = appendUnique(m.ProjectDeps, strings.TrimPrefix(d, ":"))
-		} else if strings.Contains(d, ":") {
-			m.MavenDeps = appendUnique(m.MavenDeps, d)
-		} else if resolved, ok := ws.Dependencies[d]; ok {
-			m.MavenDeps = appendUnique(m.MavenDeps, resolved)
+		if err := classifyDep(d, &m.ProjectDeps, &m.MavenDeps); err != nil {
+			return nil, err
 		}
 	}
 	for _, d := range mc.CompileOnlyDeps {
-		var dummy []string
-		if err := classifyDep(d, &dummy, &m.CompileOnlyMaven); err != nil {
+		if err := classifyDep(d, nil, &m.CompileOnlyMaven); err != nil {
 			return nil, err
 		}
 	}
 	for _, d := range mc.RuntimeOnlyDeps {
-		var dummy []string
-		if err := classifyDep(d, &dummy, &m.RuntimeOnlyMaven); err != nil {
+		if err := classifyDep(d, nil, &m.RuntimeOnlyMaven); err != nil {
 			return nil, err
 		}
 	}
-	allTestDeps := append([]string{}, ws.Defaults.TestDeps...)
-	allTestDeps = append(allTestDeps, mc.TestDeps...)
-	for _, d := range allTestDeps {
+	for _, d := range mc.AnnotationProcessors {
+		if err := classifyDep(d, nil, &m.AnnotationProcessors); err != nil {
+			return nil, err
+		}
+	}
+	for _, d := range append(append([]string{}, ws.Defaults.TestDeps...), mc.TestDeps...) {
 		if err := classifyDep(d, &m.TestProjectDeps, &m.TestMavenDeps); err != nil {
 			return nil, err
 		}
 	}
+	for _, d := range append(append([]string{}, ws.Defaults.TestRuntimeOnlyDeps...), mc.TestRuntimeOnlyDeps...) {
+		if err := classifyDep(d, nil, &m.TestRuntimeOnlyMaven); err != nil {
+			return nil, err
+		}
+	}
+
+	// Normalize Vev defaults + automatic runtime dependency
+	if m.Vev != nil && m.Vev.Enabled {
+		if m.Vev.ClassName == "" {
+			m.Vev.ClassName = "Queries"
+		}
+		if m.Vev.Queries == "" {
+			m.Vev.Queries = "src/main/sql"
+		}
+		if m.Vev.Migrations == "" {
+			if ws.Defaults.VevMigrations != "" {
+				m.Vev.Migrations = ws.Defaults.VevMigrations
+			} else {
+				m.Vev.Migrations = "src/main/resources/db/migration"
+			}
+		}
+		if m.Vev.Package == "" && ws.Defaults.VevPackagePrefix != "" {
+			m.Vev.Package = ws.Defaults.VevPackagePrefix + strings.ReplaceAll(strings.ReplaceAll(id, "-", ""), ":", ".")
+		}
+		if len(m.Vev.CallGraphPackages) == 0 {
+			m.Vev.CallGraphPackages = ws.Defaults.VevCallGraphPackages
+		}
+		if len(m.Vev.TenantBinders) == 0 {
+			m.Vev.TenantBinders = ws.Defaults.VevTenantBinders
+		}
+		if proj.Vev != "" {
+			m.MavenDeps = appendUnique(m.MavenDeps, "no.beint.vev:runtime:"+proj.Vev)
+		}
+	}
+
+	// Normalize Thim defaults + automatic runtime/spring dependencies
+	if m.Thim != nil && m.Thim.Enabled {
+		if m.Thim.Templates == "" {
+			m.Thim.Templates = "src/main/resources/templates"
+		}
+		if m.Thim.Messages == "" {
+			m.Thim.Messages = "src/main/resources/i18n"
+		}
+		if m.Thim.DefaultLocale == "" {
+			m.Thim.DefaultLocale = "en"
+		}
+		if m.Thim.RegistryName == "" {
+			m.Thim.RegistryName = "ThimTemplates"
+		}
+		if m.Thim.GeneratedPackage == "" {
+			m.Thim.GeneratedPackage = DefaultGeneratedPackage(proj.Group, id, "thim")
+		}
+		if len(m.Thim.ModelPackages) == 0 {
+			m.Thim.ModelPackages = []string{proj.Group + ".page"}
+		}
+		if m.Thim.MessagesName == "" {
+			base := strings.TrimSuffix(m.Thim.RegistryName, "Templates")
+			m.Thim.MessagesName = base + "Messages"
+		}
+		if m.Thim.RoutesName == "" {
+			base := strings.TrimSuffix(m.Thim.RegistryName, "Templates")
+			m.Thim.RoutesName = base + "Routes"
+		}
+		if len(m.Thim.ForbiddenModelAnnotations) == 0 {
+			m.Thim.ForbiddenModelAnnotations = []string{
+				"jakarta.persistence.Entity", "jakarta.persistence.Embeddable", "jakarta.persistence.MappedSuperclass",
+				"javax.persistence.Entity", "javax.persistence.Embeddable", "javax.persistence.MappedSuperclass",
+			}
+		}
+		if proj.Thim != "" {
+			m.MavenDeps = appendUnique(m.MavenDeps, "no.beint.thim:runtime:"+proj.Thim)
+			if m.Type == "spring-boot" {
+				m.MavenDeps = appendUnique(m.MavenDeps, "no.beint.thim:spring:"+proj.Thim)
+			}
+		}
+	}
+
+	// Normalize Riss defaults + automatic runtime/spring dependencies
+	if m.Riss != nil && m.Riss.Enabled {
+		if m.Riss.GeneratedPackage == "" {
+			m.Riss.GeneratedPackage = DefaultGeneratedPackage(proj.Group, id, "riss")
+		}
+		if m.Riss.RegistryName == "" {
+			m.Riss.RegistryName = "RissSpec"
+		}
+		if m.Riss.ValidatorRegistryName == "" {
+			m.Riss.ValidatorRegistryName = "RissValidators"
+		}
+		if m.Riss.SpecName == "" {
+			m.Riss.SpecName = "api"
+		}
+		if m.Riss.Version == "" {
+			m.Riss.Version = "1"
+		}
+		if len(m.Riss.LintAuthorizationAnns) == 0 {
+			m.Riss.LintAuthorizationAnns = []string{"org.springframework.security.access.prepost.PreAuthorize"}
+		}
+		if proj.Riss != "" {
+			if BoolVal(m.Riss.Catalog, true) {
+				m.MavenDeps = appendUnique(m.MavenDeps, "no.beint.riss:spring:"+proj.Riss)
+			} else {
+				m.MavenDeps = appendUnique(m.MavenDeps, "no.beint.riss:runtime:"+proj.Riss)
+			}
+		}
+	}
+
+	// Normalize Pgway defaults
+	if m.Pgway != nil && m.Pgway.Enabled {
+		if m.Pgway.Migrations == "" {
+			m.Pgway.Migrations = "src/main/resources/db/migration"
+		}
+		if m.Pgway.Schema == "" {
+			m.Pgway.Schema = "public"
+		}
+	}
 
 	return m, nil
+}
+
+// DefaultGeneratedPackage matches RissPlugin/ThimPlugin's exact Java-identifier package naming.
+func DefaultGeneratedPackage(group, moduleID, tool string) string {
+	var parts []string
+	if group != "" {
+		parts = append(parts, group)
+	}
+	for _, seg := range strings.Split(strings.ReplaceAll(moduleID, ":", "."), ".") {
+		if seg == "" {
+			continue
+		}
+		parts = append(parts, toJavaIdent(seg))
+	}
+	parts = append(parts, tool, "generated")
+	return strings.Join(parts, ".")
+}
+
+func toJavaIdent(s string) string {
+	var sb strings.Builder
+	for i, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+			if i == 0 && r >= '0' && r <= '9' {
+				sb.WriteByte('_')
+			}
+			sb.WriteRune(r)
+		} else {
+			sb.WriteByte('_')
+		}
+	}
+	res := sb.String()
+	if res == "" {
+		return "_"
+	}
+	return res
 }
 
 func mergeUnique(a, b []string) []string {

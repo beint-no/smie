@@ -20,6 +20,6 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "25"
+          java-version: "27"
       - run: go test -race ./...
       - run: make build

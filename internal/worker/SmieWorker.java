@@ -1,7 +1,7 @@
 import javax.tools.*;
 import java.io.*;
-import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.net.StandardProtocolFamily;
 import java.net.UnixDomainSocketAddress;
 import java.net.URL;
@@ -15,30 +15,26 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public class SmieWorker {
-    private static final Object STDOUT_LOCK = new Object();
     private static URL[] compilerURLs;
+    private static final ConcurrentHashMap<String, URLClassLoader> TOOL_CLASSLOADERS = new ConcurrentHashMap<>();
+    private static final Object KSP_LOCK = new Object();
 
     public static void main(String[] args) throws Exception {
         String cpProp = System.getProperty("smie.compiler.cp", "");
         if (!cpProp.isEmpty()) {
-            String[] parts = cpProp.split(File.pathSeparator);
-            List<URL> urls = new ArrayList<>();
-            for (String p : parts) {
-                if (!p.isEmpty()) {
-                    urls.add(Paths.get(p).toUri().toURL());
-                }
-            }
-            compilerURLs = urls.toArray(new URL[0]);
+            compilerURLs = pathsToUrls(Arrays.asList(cpProp.split(File.pathSeparator)));
         }
 
-        int threads = Math.max(2, Math.min(8, Runtime.getRuntime().availableProcessors()));
+        int threads = Math.max(2, Runtime.getRuntime().availableProcessors());
         String jobsProp = System.getProperty("smie.jobs");
         if (jobsProp != null && !jobsProp.isEmpty()) {
             threads = Math.max(1, Integer.parseInt(jobsProp));
         }
 
         ExecutorService pool = Executors.newFixedThreadPool(threads);
-        final URLClassLoader sharedCL = new URLClassLoader(compilerURLs, ClassLoader.getPlatformClassLoader());
+        final URLClassLoader sharedCL = compilerURLs != null && compilerURLs.length > 0
+                ? new URLClassLoader(compilerURLs, ClassLoader.getPlatformClassLoader())
+                : null;
         ThreadLocal<CompilerSlot> slotLocal = ThreadLocal.withInitial(() -> {
             try {
                 return new CompilerSlot(sharedCL);
@@ -47,13 +43,13 @@ public class SmieWorker {
             }
         });
 
-        BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         String socketPath = System.getProperty("smie.socket", "");
         if (!socketPath.isEmpty()) {
             serveUnixSocket(socketPath, pool, slotLocal);
             pool.shutdown();
             return;
         }
+        BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         handleStream(reader, System.out, pool, slotLocal);
         pool.shutdown();
     }
@@ -67,7 +63,6 @@ public class SmieWorker {
 
         try (ServerSocketChannel server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
             server.bind(UnixDomainSocketAddress.of(sock));
-            // Idle watchdog thread
             Thread watchdog = new Thread(() -> {
                 while (true) {
                     try {
@@ -96,7 +91,7 @@ public class SmieWorker {
                     break;
                 }
                 lastActive[0] = System.currentTimeMillis();
-                Thread connThread = new Thread(() -> {
+                Thread.ofVirtual().name("smie-conn").start(() -> {
                     try (SocketChannel c = client) {
                         BufferedReader r = new BufferedReader(new InputStreamReader(Channels.newInputStream(c), StandardCharsets.UTF_8));
                         PrintStream out = new PrintStream(Channels.newOutputStream(c), true, StandardCharsets.UTF_8);
@@ -104,9 +99,7 @@ public class SmieWorker {
                         lastActive[0] = System.currentTimeMillis();
                     } catch (Exception ignored) {
                     }
-                }, "smie-conn");
-                connThread.setDaemon(true);
-                connThread.start();
+                });
             }
         } finally {
             Files.deleteIfExists(sock);
@@ -123,39 +116,60 @@ public class SmieWorker {
             if (line.equals("{\"op\":\"shutdown\"}")) {
                 break;
             }
+            if (line.equals("{\"op\":\"kill\"}")) {
+                System.exit(0);
+            }
             final String reqLine = line;
             futures.add(pool.submit(() -> {
                 String id = "";
                 try {
                     Map<String, Object> req = parseJsonObject(reqLine);
                     id = asString(req.get("id"));
-                    List<String> ktFiles = asStringList(req.get("kt_files"));
-                    List<String> javaFiles = asStringList(req.get("java_files"));
-                    List<String> classpath = asStringList(req.get("classpath"));
-                    List<String> ktArgs = asStringList(req.get("kotlin_args"));
-                    List<String> javaArgs = asStringList(req.get("javac_args"));
-                    String outDir = asString(req.get("out_dir"));
-                    String jvmTarget = asString(req.get("jvm_target"));
-                    String moduleName = asString(req.get("module_name"));
+                    String op = asString(req.get("op"));
+                    if (op.isEmpty()) op = "compile";
 
-                    Files.createDirectories(Paths.get(outDir));
                     List<Diag> diags = new ArrayList<>();
-                    boolean ok = true;
+                    boolean ok;
+                    String err = null;
 
-                    if (!ktFiles.isEmpty()) {
-                        CompilerSlot slot = slotLocal.get();
-                        ok = slot.compileKotlin(ktFiles, javaFiles, classpath, ktArgs, outDir, jvmTarget, moduleName, diags);
+                    switch (op) {
+                        case "compile" -> ok = handleCompile(req, slotLocal, diags);
+                        case "ksp" -> ok = handleKsp(req, diags);
+                        case "vev" -> ok = handleVev(req, diags);
+                        case "thim_routes" -> {
+                            SmieBytecodeTools.extractThimRoutes(asStringList(req.get("inputs")), asString(req.get("output")));
+                            ok = true;
+                        }
+                        case "spring_index" -> {
+                            SmieBytecodeTools.generateSpringComponentsIndex(asStringList(req.get("inputs")), asString(req.get("output")));
+                            ok = true;
+                        }
+                        case "vev_verify_usage" -> {
+                            err = SmieBytecodeTools.verifyVevQueryUsage(
+                                    asStringList(req.get("inputs")),
+                                    asString(req.get("queries_dir")),
+                                    asString(req.get("package_name")),
+                                    asString(req.get("class_name")),
+                                    asString(req.get("project_dir"))
+                            );
+                            ok = err == null;
+                        }
+                        case "java_exec" -> ok = handleJavaExec(req, diags);
+                        default -> {
+                            ok = false;
+                            err = "unknown worker op: " + op;
+                        }
                     }
 
-                    if (ok && !javaFiles.isEmpty()) {
-                        ok = compileJava(javaFiles, classpath, javaArgs, outDir, jvmTarget, diags);
-                    }
-
-                    emitResponse(out, outLock, id, ok, diags, null);
+                    emitResponse(out, outLock, id, ok, diags, err);
                 } catch (Throwable t) {
+                    Throwable cause = t;
+                    if (cause instanceof java.lang.reflect.InvocationTargetException ite && ite.getCause() != null) {
+                        cause = ite.getCause();
+                    }
                     StringWriter sw = new StringWriter();
-                    t.printStackTrace(new PrintWriter(sw));
-                    emitResponse(out, outLock, id, false, Collections.emptyList(), sw.toString());
+                    cause.printStackTrace(new PrintWriter(sw));
+                    emitResponse(out, outLock, id, false, Collections.emptyList(), cause.getMessage() != null ? cause.getMessage() + "\n" + sw : sw.toString());
                 }
             }));
         }
@@ -168,17 +182,203 @@ public class SmieWorker {
         }
     }
 
+    private static boolean handleCompile(Map<String, Object> req, ThreadLocal<CompilerSlot> slotLocal, List<Diag> diags) throws Exception {
+        List<String> ktFiles = asStringList(req.get("kt_files"));
+        List<String> javaFiles = asStringList(req.get("java_files"));
+        List<String> classpath = asStringList(req.get("classpath"));
+        List<String> procClasspath = asStringList(req.get("processor_classpath"));
+        List<String> ktArgs = asStringList(req.get("kotlin_args"));
+        List<String> javaArgs = asStringList(req.get("javac_args"));
+        String outDir = asString(req.get("out_dir"));
+        String moduleName = asString(req.get("module_name"));
+
+        Files.createDirectories(Paths.get(outDir));
+        boolean ok = true;
+
+        if (!ktFiles.isEmpty()) {
+            CompilerSlot slot = slotLocal.get();
+            ok = slot.compileKotlin(ktFiles, javaFiles, classpath, ktArgs, outDir, "27", moduleName, diags);
+        }
+
+        if (ok && !javaFiles.isEmpty()) {
+            ok = compileJava(javaFiles, classpath, procClasspath, javaArgs, outDir, diags);
+        }
+        return ok;
+    }
+
+    private static boolean handleKsp(Map<String, Object> req, List<Diag> diags) throws Exception {
+        List<String> kspRuntimeCp = asStringList(req.get("ksp_runtime_cp"));
+        List<String> procCp = asStringList(req.get("processor_cp"));
+
+        URLClassLoader kspCL = getOrCreateToolClassLoader("ksp:" + String.join(File.pathSeparator, kspRuntimeCp), kspRuntimeCp);
+
+        synchronized (KSP_LOCK) {
+            ClassLoader prevTCC = Thread.currentThread().getContextClassLoader();
+            try {
+                Thread.currentThread().setContextClassLoader(kspCL);
+
+                Class<?> builderClass = kspCL.loadClass("com.google.devtools.ksp.processing.KSPJvmConfig$Builder");
+                Object b = builderClass.getDeclaredConstructor().newInstance();
+
+                builderClass.getMethod("setModuleName", String.class).invoke(b, asString(req.get("module_name")));
+                builderClass.getMethod("setSourceRoots", List.class).invoke(b, toFileList(asStringList(req.get("source_roots"))));
+                builderClass.getMethod("setJavaSourceRoots", List.class).invoke(b, toFileList(asStringList(req.get("java_source_roots"))));
+                builderClass.getMethod("setLibraries", List.class).invoke(b, toFileList(asStringList(req.get("libraries"))));
+                builderClass.getMethod("setProcessorOptions", Map.class).invoke(b, asStringMap(req.get("processor_options")));
+                builderClass.getMethod("setProjectBaseDir", File.class).invoke(b, new File(asString(req.get("project_base_dir"))));
+                builderClass.getMethod("setOutputBaseDir", File.class).invoke(b, new File(asString(req.get("output_base_dir"))));
+                builderClass.getMethod("setCachesDir", File.class).invoke(b, new File(asString(req.get("caches_dir"))));
+                builderClass.getMethod("setClassOutputDir", File.class).invoke(b, new File(asString(req.get("class_output_dir"))));
+                builderClass.getMethod("setKotlinOutputDir", File.class).invoke(b, new File(asString(req.get("kotlin_output_dir"))));
+                builderClass.getMethod("setJavaOutputDir", File.class).invoke(b, new File(asString(req.get("java_output_dir"))));
+                builderClass.getMethod("setResourceOutputDir", File.class).invoke(b, new File(asString(req.get("resource_output_dir"))));
+                builderClass.getMethod("setJdkHome", File.class).invoke(b, new File(asString(req.get("jdk_home"))));
+                builderClass.getMethod("setJvmTarget", String.class).invoke(b, "27");
+                builderClass.getMethod("setLanguageVersion", String.class).invoke(b, asString(req.get("language_version")));
+                builderClass.getMethod("setApiVersion", String.class).invoke(b, asString(req.get("api_version")));
+
+                Object kspConfig = builderClass.getMethod("build").invoke(b);
+
+                URL[] procUrls = pathsToUrls(procCp);
+                try (URLClassLoader procCL = new URLClassLoader(procUrls, kspCL)) {
+                    Class<?> providerIface = kspCL.loadClass("com.google.devtools.ksp.processing.SymbolProcessorProvider");
+                    List<Object> providers = new ArrayList<>();
+                    for (Object p : ServiceLoader.load(providerIface, procCL)) {
+                        providers.add(p);
+                    }
+                    if (providers.isEmpty()) {
+                        diags.add(new Diag("error", "", 0, 0, "No KSP SymbolProcessorProvider found in processor classpath: " + procCp));
+                        return false;
+                    }
+
+                    Class<?> loggerIface = kspCL.loadClass("com.google.devtools.ksp.processing.KSPLogger");
+                    final boolean[] hasError = {false};
+                    Object logger = Proxy.newProxyInstance(kspCL, new Class<?>[]{loggerIface}, (proxy, method, mArgs) -> {
+                        String name = method.getName();
+                        if (name.equals("error") && mArgs != null && mArgs.length >= 1) {
+                            String msg = String.valueOf(mArgs[0]);
+                            // KSP2 2.3.x Analysis API emits a non-fatal syntax notice for Kotlin 2.5 unnamed local variables (`val _ = ...`)
+                            if (msg.contains("UnnamedLocalVariables")) {
+                                return null;
+                            }
+                            hasError[0] = true;
+                            diags.add(new Diag("error", "", 0, 0, msg));
+                        } else if (name.equals("exception") && mArgs != null && mArgs.length >= 1) {
+                            hasError[0] = true;
+                            Throwable th = (Throwable) mArgs[0];
+                            diags.add(new Diag("error", "", 0, 0, th != null ? th.toString() : "KSP exception"));
+                        } else if (name.equals("warn") && mArgs != null && mArgs.length >= 1) {
+                            diags.add(new Diag("warning", "", 0, 0, String.valueOf(mArgs[0])));
+                        }
+                        return null;
+                    });
+
+                    Class<?> kspClass = kspCL.loadClass("com.google.devtools.ksp.impl.KotlinSymbolProcessing");
+                    Class<?> kspConfigClass = kspCL.loadClass("com.google.devtools.ksp.processing.KSPConfig");
+                    Object ksp = kspClass.getConstructor(kspConfigClass, List.class, loggerIface)
+                            .newInstance(kspConfig, providers, logger);
+                    Object exitCode = kspClass.getMethod("execute").invoke(ksp);
+                    int code = (int) exitCode.getClass().getMethod("getCode").invoke(exitCode);
+                    return code == 0 && !hasError[0];
+                }
+            } finally {
+                Thread.currentThread().setContextClassLoader(prevTCC);
+            }
+        }
+    }
+
+    private static List<File> toFileList(List<String> paths) {
+        List<File> out = new ArrayList<>(paths.size());
+        for (String p : paths) {
+            if (p != null && !p.isEmpty()) out.add(new File(p));
+        }
+        return out;
+    }
+
+    private static Map<String, String> asStringMap(Object o) {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (o instanceof Map<?, ?> m) {
+            for (var e : m.entrySet()) {
+                out.put(String.valueOf(e.getKey()), e.getValue() == null ? "" : String.valueOf(e.getValue()));
+            }
+        }
+        return out;
+    }
+
+    private static boolean handleVev(Map<String, Object> req, List<Diag> diags) throws Exception {
+        List<String> vevCp = asStringList(req.get("vev_cp"));
+        List<String> vevArgs = asStringList(req.get("args"));
+
+        URLClassLoader vevCL = getOrCreateToolClassLoader("vev:" + String.join(File.pathSeparator, vevCp), vevCp);
+        ClassLoader prevTCC = Thread.currentThread().getContextClassLoader();
+        try {
+            Thread.currentThread().setContextClassLoader(vevCL);
+            Class<?> mainClass = vevCL.loadClass("no.beint.vev.compiler.Main");
+            Method mainMethod = mainClass.getMethod("main", String[].class);
+            mainMethod.invoke(null, (Object) vevArgs.toArray(new String[0]));
+            return true;
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            Throwable c = ite.getCause() != null ? ite.getCause() : ite;
+            diags.add(new Diag("error", "", 0, 0, c.getMessage() != null ? c.getMessage() : c.toString()));
+            return false;
+        } finally {
+            Thread.currentThread().setContextClassLoader(prevTCC);
+        }
+    }
+
+    private static boolean handleJavaExec(Map<String, Object> req, List<Diag> diags) throws Exception {
+        List<String> cp = asStringList(req.get("classpath"));
+        String mainClassName = asString(req.get("main_class"));
+        List<String> execArgs = asStringList(req.get("args"));
+
+        URLClassLoader toolCL = getOrCreateToolClassLoader("exec:" + String.join(File.pathSeparator, cp), cp);
+        ClassLoader prevTCC = Thread.currentThread().getContextClassLoader();
+        try {
+            Thread.currentThread().setContextClassLoader(toolCL);
+            Class<?> mainClass = toolCL.loadClass(mainClassName);
+            Method mainMethod = mainClass.getMethod("main", String[].class);
+            mainMethod.invoke(null, (Object) execArgs.toArray(new String[0]));
+            return true;
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            Throwable c = ite.getCause() != null ? ite.getCause() : ite;
+            diags.add(new Diag("error", "", 0, 0, c.getMessage() != null ? c.getMessage() : c.toString()));
+            return false;
+        } finally {
+            Thread.currentThread().setContextClassLoader(prevTCC);
+        }
+    }
+
+    private static URLClassLoader getOrCreateToolClassLoader(String key, List<String> cp) {
+        return TOOL_CLASSLOADERS.computeIfAbsent(key, k -> {
+            try {
+                return new URLClassLoader(pathsToUrls(cp), ClassLoader.getPlatformClassLoader());
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+    }
+
+    private static URL[] pathsToUrls(List<String> paths) throws Exception {
+        List<URL> urls = new ArrayList<>(paths.size());
+        for (String p : paths) {
+            if (p != null && !p.isEmpty()) {
+                urls.add(Paths.get(p).toUri().toURL());
+            }
+        }
+        return urls.toArray(new URL[0]);
+    }
+
     private static boolean compileJava(
             List<String> javaFiles,
             List<String> classpath,
+            List<String> procClasspath,
             List<String> extraArgs,
             String outDir,
-            String jvmTarget,
             List<Diag> diags
     ) {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) {
-            diags.add(new Diag("error", "", 0, 0, "No system JavaCompiler available (JDK required, not JRE)"));
+            diags.add(new Diag("error", "", 0, 0, "No system JavaCompiler available (JDK 27 required)"));
             return false;
         }
         DiagnosticCollector<JavaFileObject> collector = new DiagnosticCollector<>();
@@ -187,14 +387,30 @@ public class SmieWorker {
             List<String> opts = new ArrayList<>();
             opts.add("-d");
             opts.add(outDir);
-            if (!jvmTarget.isEmpty()) {
-                opts.add("--release");
-                opts.add(jvmTarget);
-            }
+            opts.add("--release");
+            opts.add("27");
             List<String> fullCp = new ArrayList<>(classpath);
             fullCp.add(0, outDir);
-            opts.add("-classpath");
-            opts.add(String.join(File.pathSeparator, fullCp));
+            boolean isModular = false;
+            for (String jf : javaFiles) {
+                if (jf.endsWith("/module-info.java") || jf.endsWith("\\module-info.java") || jf.equals("module-info.java")) {
+                    isModular = true;
+                    break;
+                }
+            }
+            if (isModular) {
+                opts.add("--module-path");
+                opts.add(String.join(File.pathSeparator, fullCp));
+            } else {
+                opts.add("-classpath");
+                opts.add(String.join(File.pathSeparator, fullCp));
+            }
+            if (!procClasspath.isEmpty()) {
+                opts.add("-processorpath");
+                opts.add(String.join(File.pathSeparator, procClasspath));
+            } else {
+                opts.add("-proc:none");
+            }
             opts.addAll(extraArgs);
 
             Boolean success = compiler.getTask(null, fm, collector, opts, null, units).call();
@@ -218,9 +434,10 @@ public class SmieWorker {
         private final URLClassLoader cl;
         private final Object compiler;
         private final Method execMethod;
+        private final Method parseArgsMethod;
         private final Object servicesEmpty;
         private final Class<?> msgCollectorClass;
-        private final Class<?> severityClass;
+        private final Class<?> argsClass;
 
         CompilerSlot(URLClassLoader cl) throws Exception {
             this.cl = cl;
@@ -229,20 +446,23 @@ public class SmieWorker {
             this.msgCollectorClass = cl.loadClass("org.jetbrains.kotlin.cli.common.messages.MessageCollector");
             Class<?> servicesClass = cl.loadClass("org.jetbrains.kotlin.config.Services");
             this.servicesEmpty = servicesClass.getField("EMPTY").get(null);
-            Class<?> argsClass = cl.loadClass("org.jetbrains.kotlin.cli.common.arguments.K2JVMCompilerArguments");
-            this.severityClass = cl.loadClass("org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity");
-            Class<?> commonArgsClass = cl.loadClass("org.jetbrains.kotlin.cli.common.arguments.CommonToolArguments");
+            this.argsClass = cl.loadClass("org.jetbrains.kotlin.cli.common.arguments.K2JVMCompilerArguments");
+
             Method foundExec = null;
+            Method foundParse = null;
             for (Method m : k2Class.getMethods()) {
                 if (m.getName().equals("exec") && m.getParameterCount() == 3 && m.getParameterTypes()[0].equals(msgCollectorClass)) {
                     foundExec = m;
-                    break;
+                }
+                if (m.getName().equals("parseArguments") && m.getParameterCount() == 2) {
+                    foundParse = m;
                 }
             }
-            if (foundExec == null) {
-                throw new NoSuchMethodException("K2JVMCompiler.exec(MessageCollector, Services, CommonToolArguments)");
+            if (foundExec == null || foundParse == null) {
+                throw new NoSuchMethodException("K2JVMCompiler exec/parseArguments not found");
             }
             this.execMethod = foundExec;
+            this.parseArgsMethod = foundParse;
         }
 
         boolean compileKotlin(
@@ -260,10 +480,8 @@ public class SmieWorker {
             args.add(outDir);
             args.add("-no-stdlib");
             args.add("-no-reflect");
-            if (!jvmTarget.isEmpty()) {
-                args.add("-jvm-target");
-                args.add(jvmTarget);
-            }
+            args.add("-jvm-target");
+            args.add(jvmTarget);
             if (!moduleName.isEmpty()) {
                 args.add("-module-name");
                 args.add(moduleName);
@@ -274,35 +492,24 @@ public class SmieWorker {
             }
             args.addAll(extraArgs);
             args.addAll(ktFiles);
-            args.addAll(javaFiles); // kotlinc inspects .java files for Kotlin<->Java interop
+            args.addAll(javaFiles);
 
-            Class<?> argsClass = cl.loadClass("org.jetbrains.kotlin.cli.common.arguments.K2JVMCompilerArguments");
             Object k2Args = argsClass.getDeclaredConstructor().newInstance();
-            Method parseArgs = null;
-            for (Method m : compiler.getClass().getMethods()) {
-                if (m.getName().equals("parseArguments") && m.getParameterCount() == 2) {
-                    parseArgs = m;
-                    break;
-                }
-            }
-            parseArgs.invoke(compiler, args.toArray(new String[0]), k2Args);
+            parseArgsMethod.invoke(compiler, args.toArray(new String[0]), k2Args);
 
             final boolean[] hasError = {false};
-            Object collector = java.lang.reflect.Proxy.newProxyInstance(
+            Object collector = Proxy.newProxyInstance(
                     cl,
                     new Class<?>[]{msgCollectorClass},
                     (proxy, method, mArgs) -> {
                         String mName = method.getName();
-                        if (mName.equals("hasErrors")) {
-                            return hasError[0];
-                        }
+                        if (mName.equals("hasErrors")) return hasError[0];
                         if (mName.equals("clear")) {
                             hasError[0] = false;
                             return null;
                         }
                         if (mName.equals("report") && mArgs != null && mArgs.length >= 2) {
-                            Object sev = mArgs[0];
-                            String sevStr = sev.toString().toLowerCase();
+                            String sevStr = String.valueOf(mArgs[0]).toLowerCase();
                             if (sevStr.equals("error") || sevStr.equals("exception")) {
                                 hasError[0] = true;
                                 sevStr = "error";
@@ -392,7 +599,6 @@ public class SmieWorker {
         return sb.toString();
     }
 
-    // Minimal recursive-descent JSON parser for worker requests
     private static Map<String, Object> parseJsonObject(String s) {
         int[] p = {0};
         return readObj(s, p);
@@ -417,14 +623,14 @@ public class SmieWorker {
     private static Map<String, Object> readObj(String s, int[] p) {
         Map<String, Object> m = new LinkedHashMap<>();
         skipWs(s, p);
-        p[0]++; // '{'
+        p[0]++;
         skipWs(s, p);
         if (p[0] < s.length() && s.charAt(p[0]) == '}') { p[0]++; return m; }
         while (p[0] < s.length()) {
             skipWs(s, p);
             String k = readStr(s, p);
             skipWs(s, p);
-            p[0]++; // ':'
+            p[0]++;
             Object v = readVal(s, p);
             m.put(k, v);
             skipWs(s, p);
@@ -437,7 +643,7 @@ public class SmieWorker {
 
     private static List<Object> readArr(String s, int[] p) {
         List<Object> list = new ArrayList<>();
-        p[0]++; // '['
+        p[0]++;
         skipWs(s, p);
         if (p[0] < s.length() && s.charAt(p[0]) == ']') { p[0]++; return list; }
         while (p[0] < s.length()) {
@@ -452,7 +658,7 @@ public class SmieWorker {
 
     private static String readStr(String s, int[] p) {
         skipWs(s, p);
-        p[0]++; // '"'
+        p[0]++;
         StringBuilder sb = new StringBuilder();
         while (p[0] < s.length()) {
             char c = s.charAt(p[0]++);

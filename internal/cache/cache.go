@@ -122,7 +122,7 @@ func (s *Store) TestPassPath(key string) string {
 	return filepath.Join(s.Dir, key[:2], key, "test.ok")
 }
 
-// GetJar checks if key is in the cache, copies it to destJar, and returns its ABI hash.
+// GetJar checks if key is in the cache, copies it to destJar (skipped if destJar already has this key), and returns its ABI hash.
 func (s *Store) GetJar(key, destJar string) (abiHash string, hit bool) {
 	cachedJar := s.JarPath(key)
 	if _, err := os.Stat(cachedJar); err != nil {
@@ -136,9 +136,16 @@ func (s *Store) GetJar(key, destJar string) (abiHash string, hit bool) {
 	if err := json.Unmarshal(metaBytes, &meta); err != nil {
 		return "", false
 	}
+	keyStamp := destJar + ".key"
+	if cur, err := os.ReadFile(keyStamp); err == nil && string(cur) == key {
+		if _, err := os.Stat(destJar); err == nil {
+			return meta.ABISHA256, true
+		}
+	}
 	if err := copyFile(cachedJar, destJar); err != nil {
 		return "", false
 	}
+	_ = os.WriteFile(keyStamp, []byte(key), 0o644)
 	return meta.ABISHA256, true
 }
 
@@ -151,6 +158,7 @@ func (s *Store) PutJar(key, moduleID, srcJar, abiHash string, components map[str
 	if err := copyFile(srcJar, s.JarPath(key)); err != nil {
 		return err
 	}
+	_ = os.WriteFile(srcJar+".key", []byte(key), 0o644)
 	meta := EntryMeta{
 		Key:        key,
 		ModuleID:   moduleID,
@@ -188,6 +196,84 @@ func (s *Store) GetTestPass(key string) ([]byte, bool) {
 		return nil, false
 	}
 	return b, true
+}
+
+// DirPath returns the CAS directory path for cached generated trees (Vev, KSP2, generators).
+func (s *Store) DirPath(key string) string {
+	return filepath.Join(s.Dir, key[:2], key, "tree")
+}
+
+// GetDir restores a cached directory tree into destDir via APFS CoW / hardlinks (zero-I/O skip if stamp matches).
+func (s *Store) GetDir(key, destDir string) bool {
+	keyStamp := destDir + ".key"
+	if cur, err := os.ReadFile(keyStamp); err == nil && string(cur) == key {
+		if info, err := os.Stat(destDir); err == nil && info.IsDir() {
+			return true
+		}
+	}
+	srcDir := s.DirPath(key)
+	marker := filepath.Join(s.Dir, key[:2], key, "tree.ok")
+	if _, err := os.Stat(marker); err != nil {
+		return false
+	}
+	_ = os.RemoveAll(destDir)
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return false
+	}
+	err := filepath.WalkDir(srcDir, func(path string, de os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil || rel == "." {
+			return err
+		}
+		dst := filepath.Join(destDir, rel)
+		if de.IsDir() {
+			return os.MkdirAll(dst, 0o755)
+		}
+		return copyFile(path, dst)
+	})
+	if err != nil {
+		return false
+	}
+	_ = os.WriteFile(keyStamp, []byte(key), 0o644)
+	return true
+}
+
+// PutDir stores srcDir into the CAS cache atomically via APFS CoW / hardlinks.
+func (s *Store) PutDir(key, srcDir string) error {
+	base := filepath.Join(s.Dir, key[:2], key)
+	treeDir := filepath.Join(base, "tree")
+	tmpDir := fmt.Sprintf("%s.tmp.%d", treeDir, time.Now().UnixNano())
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		return err
+	}
+	err := filepath.WalkDir(srcDir, func(path string, de os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil || rel == "." {
+			return err
+		}
+		dst := filepath.Join(tmpDir, rel)
+		if de.IsDir() {
+			return os.MkdirAll(dst, 0o755)
+		}
+		return copyFile(path, dst)
+	})
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return err
+	}
+	_ = os.RemoveAll(treeDir)
+	if err := os.Rename(tmpDir, treeDir); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return err
+	}
+	_ = os.WriteFile(srcDir+".key", []byte(key), 0o644)
+	return os.WriteFile(filepath.Join(base, "tree.ok"), []byte("ok"), 0o644)
 }
 
 func hashFile(path string) (string, error) {

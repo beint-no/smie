@@ -148,8 +148,8 @@ func RunTests(proj *config.Project, opts TestOptions) (*TestSuiteResult, error) 
 
 			mStart := time.Now()
 			m := tm.mod
-			cpJars, abiInputs, mavenHashes := graph.ComputeClasspath(
-				proj, m, buildRes.Modules, &mu, buildRes.Artifacts, buildRes.Closures, true,
+			cpJars, _, abiInputs, mavenHashes := graph.ComputeClasspath(
+				proj, m, buildRes.Modules, &mu, buildRes.Artifacts, buildRes.Closures, "test",
 			)
 
 			// Include test cache key (depends on main JAR + test sources + test classpath + filter)
@@ -199,7 +199,6 @@ func RunTests(proj *config.Project, opts TestOptions) (*TestSuiteResult, error) 
 				KotlinArgs: m.KotlinArgs,
 				JavacArgs:  m.JavacArgs,
 				OutDir:     testClassesDir,
-				JVMTarget:  proj.JVM,
 				ModuleName: safeID + "_test",
 			})
 			if err != nil {
@@ -243,19 +242,29 @@ func RunTests(proj *config.Project, opts TestOptions) (*TestSuiteResult, error) 
 			runCp := append([]string{testClassesDir}, cpJars...)
 			jArgs := []string{
 				"-Xmx1g",
+				"--enable-preview",
+				"--enable-native-access=ALL-UNNAMED",
+				"--illegal-native-access=deny",
+			}
+			jArgs = append(jArgs, m.TestJVMArgs...)
+			jArgs = append(jArgs,
 				"-jar", junitJar,
 				"execute",
 				"--class-path", strings.Join(runCp, string(os.PathListSeparator)),
 				"--scan-class-path", testClassesDir,
 				"--reports-dir", reportsDir,
 				"--details", "none",
-			}
+			)
 			if opts.Filter != "" {
 				jArgs = append(jArgs, "--include-classname", opts.Filter)
 			}
 
 			cmd := exec.Command("java", jArgs...)
-			cmd.Dir = m.Dir
+			if m.TestWorkingDir == "root" {
+				cmd.Dir = proj.RootDir
+			} else {
+				cmd.Dir = m.Dir
+			}
 			out, runErr := cmd.CombinedOutput()
 
 			passed, failed, skipped, failures := parseJUnitReports(m.ID, reportsDir)
@@ -340,7 +349,7 @@ func RunMain(proj *config.Project, moduleID string, extraArgs []string) error {
 	}
 
 	var mu sync.Mutex
-	cpJars, _, _ := graph.ComputeClasspath(proj, m, buildRes.Modules, &mu, buildRes.Artifacts, buildRes.Closures, true)
+	cpJars, _, _, _ := graph.ComputeClasspath(proj, m, buildRes.Modules, &mu, buildRes.Artifacts, buildRes.Closures, "runtime")
 	if res := buildRes.Modules[moduleID]; res != nil && res.JarPath != "" {
 		cpJars = append([]string{res.JarPath}, cpJars...)
 	}

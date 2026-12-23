@@ -1,6 +1,6 @@
 .PHONY: build test install clean
 
-VERSION ?= 2.0.0
+VERSION ?= 1.0.0
 LDFLAGS := -s -w -X github.com/beint-no/smie/internal/cli.Version=$(VERSION)
 
 build:
