@@ -1,97 +1,128 @@
-# smie
+# Smie
 
-**`smie`** (Norwegian: *smithy / forge*) is an extremely fast, strictly isolated, opinionated, agent-friendly build tool for **Kotlin and JDK 27** projects.
+A build tool for Kotlin and Java applications on JDK 27. It replaces Gradle in ReAI, Utin and Eteo.
 
-Built from first principles in Go with a shared, lock-free, stateless JDK 27 compiler/KSP2/Vev/Pgway worker, `smie` replaces Gradle (and `build-logic/`) end-to-end across multi-module Spring Boot monorepos (`reai`, `utin`, `eteo`) and JPMS/JVM libraries (`skald-pdf`, `glimt`, `pgway`, `riss`, `thim`, `vev`).
+Smie knows our stack (Kotlin, KSP, Vev, Thim, Riss, Pgway, Spring Boot), so an application needs no plugins and no build
+logic. Each module has a `smie.toml` with its dependencies and little else.
 
-## Production Benchmarks (`v1.2.0`, macOS arm64, JDK 27, Kotlin 2.5.20-Beta1, `build-logic/` deleted)
-
-### `reai` (216 modules, 5,001 `.kt` files, 106 Vev SQL, 20 Riss KSP2, 5 Thim KSP2, embedded GraphQL, MCP Catalog, Pgway + SchemaLinter, 102 verification gates)
-
-| Scenario | Gradle 9.9.4 (warm daemon) | Smie `v1.2.0` | Speedup |
-| :--- | :--- | :--- | :--- |
-| **Cold full rebuild (zero cache)** | 95,809 ms | **57,695 ms – 61,843 ms** (critical-path scheduler) | **1.55×–1.66× faster** |
-| **No-op up-to-date `build` (216 modules)** | 5,747 ms | **91–133 ms** | **43×–63× faster** |
-| **1-module impl edit (`:no-orgnr`, ABI avoidance)** | 4,838 ms | **272 ms** (`built: 1, cached: 215`) | **17.8× faster** |
-| **Layered `smie dist` (Docker/`jlink`-ready, zero `BootJar`)** | ~5,747 ms + Docker `extract` | **186 ms** (cached `spring.components` + parallel CoW) | **30×+ faster** |
-| **`smie dev-launch web-app` (for `dev-tools/app.py`)** | ~5–10 s | **119 ms** | **>40× faster** |
-| **Full `smie check` (all 102 gates: Vev query/table/call-graph, Pgway SchemaLinter, all 4 Thim checks, conventions, module-deps, AgentsAPI)** | tens of seconds | **1,296 ms** (cold Thim) / **126 ms** (warm cached) | **>100× cached** |
-
-### `utin` (`social-media-and-ads-platform`, 30 modules, 24 verification gates)
-
-| Scenario | Smie `v1.2.0` |
-| :--- | :--- |
-| **Warm no-op `smie dist`** | **55 ms** |
-| **Full `smie check` (24 gates: Vev query/table/call-graph, Pgway + SchemaLinter, all 4 Thim checks, conventions, module-deps, AgentsAPI)** | **183 ms** (cold) / **28 ms** (warm cached) |
-| **Live layered `java -jar application.jar`** | Verified Spring Boot 4.2.1 startup on JDK 27 |
-
-### `eteo` (19 modules, 13 Vev SQL, 3 Thim KSP2, 4 Riss KSP2, Quiz YAML→JSON, Pgway + SchemaLinter, 21 verification gates)
-
-| Scenario | Gradle 9.9.4 (warm daemon) | Smie `v1.2.0` | Speedup |
-| :--- | :--- | :--- | :--- |
-| **Cold full rebuild + package (zero cache)** | 37,035 ms | **5,107 ms** | **7.25× faster** |
-| **Warm no-op `smie dist`** | 1,604 ms | **53 ms** | **30× faster** |
-| **Full `smie check` (21 gates incl. all 4 Thim checks)** | tens of seconds | **366 ms** cold / **341 ms** warm | — |
-| **Live composite `--override no.beint.vev=../vev`** | requires Maven publish | **3,827 ms** (in-place local checkout substitution) | — |
-
-### Verified Library Builds & Publishing
-- `skald-pdf` (18 JPMS modules + 77/77 `skald-core` JUnit tests)
-- `glimt` (12 JPMS modules, `66 ms`)
-- `pgway` (`core`, `spring`, `test-support`)
-- `riss` (`model`, `runtime`, `compiler`, `spring`, `mcp`)
-- `thim` (`runtime`, `compiler`, `spring`)
-- `vev` (`cluster`, `runtime`, `compiler` + 31/31 `runtime` JUnit tests + `smie bundle` Maven Central ZIP)
-
-## First-Principles Architecture
-
-- **JDK 27 Only, Zero Legacy**: Directly uses JDK 27 `java.lang.classfile.ClassFile`, virtual threads, and `UnixDomainSocketAddress`.
-- **Portable, Cryptographically Verified `smie.lock` (v2)**: Workspace-wide invariant lockfile with zero machine-local paths (portable across macOS, AX42 Linux, and CI) and SHA-256 verification on download and via `smie doctor --verify-checksums`.
-- **Strict `smie.toml` Validation**: Rejects typos and unknown keys immediately via `MetaData.Undecoded()`.
-- **Sound Compile ABI vs Sound Test Caching**: Pure-Go `.class` ABI hashing skips downstream recompiles on impl-only edits while catching `const val` and Kotlin `inline fun` (`$i$f$`) changes; `smie test` soundly hashes full transitive runtime dependency cache keys so upstream impl edits always re-run downstream tests.
-- **One Shared Stateless Worker + Critical-Path Scheduler + 4-Slot Parallel KSP2 Pool**: One C2-JIT-warmed JVM over `/tmp/smie-<uid>-<hash>.sock` serves all parallel worktrees with auto-reconnect, priority-queue critical-path scheduling, immutable CAS classpath JARs, and 4 parallel isolated KSP2 slots.
-- **APFS CoW `clonefile` CAS + Flat Binary `StatCache` + `smie cache gc`**: Zero-copy APFS `clonefile` restores JARs/trees with 0 extra disk bytes across worktrees; flat binary `.smie/statcache.bin` loads 6,000+ file hashes in `< 0.5 ms`; bounded cache eviction via `smie cache gc`.
-- **Zero-Extraction Layered `smie dist` & `smie dev-launch`**: Parallel CoW layers (`dependencies/lib`, `modules/lib`, `application/application.jar`) + cached `META-INF/spring.components` ready for Docker `COPY`, `jdeps`, `jlink`, and direct `java -jar application.jar`.
-- **100% Built-In Verification & Codegen (Zero `build-logic/`)**: Embedded pure-JDK-27 GraphQL codegen, Vev query/table/8-rule call-graph verification, in-process Pgway replay + full 4-rule `SchemaLinter`, all 4 Thim static-asset checks (`thim-message-usage`, `thim-icon-usage`, `thim-css-usage`, `thim-id-references`), all 12 build conventions, unused module dependency gate (`module-deps`), AgentsAPI link verifier (`agents-api-links`), and image resource checks—all CAS-cached.
-- **Composite Local Source Overrides (`smie.local.toml` / `--override`) & Publishing**: Test local edits to `vev`/`thim`/`riss`/`pgway` inside `reai`/`eteo`/`utin` instantly without Maven Central publishing, or ship Maven Central Portal bundles with `smie publish --local` / `smie bundle --sign`.
-
-## Quick Start
+## Use
 
 ```sh
-# Import an existing Gradle project (reai, utin, eteo, or libraries)
-smie import-gradle .
-
-# Build all modules (structured JSON for agents)
-smie build --json
-
-# Build + assemble fast Docker/jlink-ready layered distribution
-smie dist
-
-# Prepare instant dev launch files (for dev-tools/app.py)
-smie dev-launch web-app
-
-# Run all verification gates (Vev, Pgway + SchemaLinter, conventions, module-deps, AgentsAPI)
-smie check
-
-# Run JUnit 5 tests (soundly cached per module)
-smie test
-
-# Substitute a local library checkout without publishing to Maven Central
-smie build --override no.beint.vev=../vev
-
-# Diagnostics & cache management
-smie explain no-orgnr
-smie doctor --verify-checksums
-smie worker status
-smie cache stats
-smie cache gc --max-gb 10
-
-# Publish library modules locally or bundle for Maven Central Portal
-smie publish --local
-smie bundle --sign
+smie import-gradle      # create smie.toml files and list what could not be converted
+smie build              # compile and package
+smie check              # build, then run every check and every test
+smie test core          # tests of one module
+smie run web-app        # start an application with its [dev] settings
+smie dist               # layers for a container image in .smie/dist/<module>/
+smie lock               # update smie.lock after changing dependencies
+smie explain core       # why a module was rebuilt
 ```
 
-## Installation
+Every command takes `--json`. Use `--locked` in CI and deployments: it fails when `smie.lock` is out of date.
 
-```sh
-make install
+## Install
+
+Download a binary and `SHA256SUMS` from the [latest release](https://github.com/beint-no/smie/releases/latest), or run
+`make install` in a checkout. Smie needs JDK 27, and PostgreSQL 19 for modules that use Vev or Pgway.
+
+## Configuration
+
+```toml
+# smie.toml in the workspace
+[workspace]
+name = "shop"
+group = "com.example"
+kotlin = "2.5.20-Beta1"
+spring_boot = "4.2.1"
+modules = ["core", "web-app"]
+
+[dependencies]
+slf4j = "org.slf4j:slf4j-api:2.0.17"
+
+[defaults]            # applies to every module
+kotlin_args = ["-Werror"]
 ```
+
+```toml
+# web-app/smie.toml
+type = "spring-boot"
+main = "com.example.AppKt"
+deps = [":core", "slf4j"]
+
+[dev]                 # only for `smie run` and `smie dev-launch`, never packaged
+deps = ["org.springframework.boot:spring-boot-devtools"]
+jvm_args = ["-Xmx1g"]
+[dev.env]
+KEY_FILE = "$ROOT/dev-credentials/key.p12"
+KEY_PEM = "@$ROOT/dev-credentials/key.pem"   # the content of the file
+```
+
+Unknown keys are errors. `api_deps`, `compile_only`, `runtime_only`, `test_deps` and `test_runtime_only` work as in Gradle.
+
+To try a local library checkout in an application, use `--override no.beint.vev=../vev`, or an `[overrides]` table in
+`smie.local.toml`, which Git should ignore.
+
+## Container image
+
+`smie dist` writes three folders that change at different rates. Copy them in this order into one directory:
+
+```dockerfile
+COPY .smie/dist/web-app/dependencies/ /app/
+COPY .smie/dist/web-app/modules/ /app/
+COPY .smie/dist/web-app/application/ /app/
+CMD ["java", "-jar", "/app/application.jar"]
+```
+
+## How it works
+
+- One compiler process serves every worktree on the machine and stops when idle.
+- Outputs are stored once in `~/.smie/cache`, by the hash of everything that went into them. Worktrees share them as
+  copy-on-write clones on macOS and as hard links on Linux.
+- A module is recompiled only when its own input changes or when something it can see in a dependency changes. Edits
+  inside function bodies stop at the module. Inline functions, constants and enums count as visible.
+- After the first edit of a large module in a checkout, only the Kotlin files an edit affects are compiled again. An edit
+  inside a function body does not run Thim and Riss again, because they only look at declarations.
+- `smie dist` uses neither shortcut: what you deploy is always generated and compiled from scratch.
+- Dependency versions are resolved the way Gradle does it, and `smie.lock` pins every file by SHA-256, including the
+  compiler and all tools.
+- Checks run against a shared PostgreSQL 19 in `~/.smie/pg19`, separate from any database you use.
+
+## What `smie check` covers
+
+Vev call graph, unused queries and unused tables; Pgway migrations and schema lint; Thim CSS, icons, messages and `#id`
+references; build conventions; unused module dependencies; AgentsAPI links; image resources; all JUnit tests.
+
+A check that finds nothing to look at fails.
+
+## What Smie does not do
+
+- Android apps.
+- Gradle plugins, and tests that start Gradle.
+- JMH benchmarks, native library bundles and other custom build steps in our libraries.
+
+These stay on Gradle. `smie import-gradle` lists them for a project.
+
+## Speed
+
+`bench/compare.py` times both tools on two checkouts of the same application.
+
+Seconds on an 18-core Mac in December 2026, with both tools warmed up:
+
+| | ReAI, Gradle | ReAI, Smie | Eteo, Gradle | Eteo, Smie |
+|---|---:|---:|---:|---:|
+| Start the app after an edit in a function in `web-app` | 9.9 | 3.1 | 1.6 | 0.7 |
+| The same in a central module | 3.7 | 0.3 | | |
+| Start the app after adding a function to a central module | 14.4 | 11.7 | | |
+| Nothing changed | 3.3 | 0.1 | 0.5 | 0.04 |
+| `check` with nothing changed | 3.3 | 0.2 | 0.5 | 0.4 |
+| A new worktree of a commit built before | 23.4 | 0.9 | | |
+| Everything, without a cache | 66 | 51 | 19.6 | 3.5 |
+| Package for deployment after an edit in `web-app` | 14.7 | 23.3 | 6.3 | 1.3 |
+
+Gradle is faster in the last row for ReAI because it packages incrementally compiled classes. The first edit of `web-app`
+in a checkout takes Smie about 18 seconds.
+
+## Work on Smie
+
+`make test` runs the tests. To release, set `Version` in `internal/cli/cli.go`, merge, and push a tag `v<version>`. The
+release workflow runs only the tests that need no downloads, so run `make test` first.
