@@ -141,6 +141,10 @@ func (p *Pool) start() error {
 	args := []string{
 		"-Xmx" + workerHeap,
 		"-XX:+UseParallelGC",
+		// The compiler, KSP and the checks need far more than the default 240 MB for compiled code. When it is full the JVM
+		// throws code away and runs interpreted.
+		"-XX:ReservedCodeCacheSize=1g",
+		"-XX:MetaspaceSize=1g",
 		"--sun-misc-unsafe-memory-access=allow",
 		"-Dsmie.compiler.cp=" + strings.Join(p.compilerCp, string(os.PathListSeparator)),
 	}

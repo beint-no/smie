@@ -430,11 +430,15 @@ func buildSingleModule(
 	ktSrcDirs = append(ktSrcDirs, genKtDirs...)
 	javaSrcDirs = append(javaSrcDirs, genJavaDirs...)
 
+	// What ships is always compiled from scratch. Packaged applications use neither incremental compilation nor
+	// generated code from sources that merely declare the same.
+	scratch := opts.PackageDist || opts.PackageBoot
+
 	// Step C: KSP2 (Thim + Riss + generic [ksp])
 	routeJars, routeKey := routeSources(proj, m, results, mu)
 	kspOut, kspDiags, err := RunModuleKSP(
 		proj, m, ktSrcDirs, javaSrcDirs, cpJars, routeJars, routeKey,
-		abiInputs, mavenKey, deps, store, sc, pool, opts.NoCache,
+		abiInputs, mavenKey, deps, store, sc, pool, opts.NoCache, scratch,
 	)
 	if err != nil {
 		return failMod(err.Error(), kspDiags)
@@ -542,9 +546,8 @@ func buildSingleModule(
 		return failMod(err.Error(), nil)
 	}
 
-	// What ships is always compiled from scratch: packaged applications ignore modules that were compiled incrementally.
 	keys := []string{key}
-	if !opts.PackageDist && !opts.PackageBoot {
+	if !scratch {
 		keys = append(keys, cache.Key("incremental", key))
 	}
 	_, statErr := os.Stat(outJar)

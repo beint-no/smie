@@ -22,8 +22,8 @@ jobs:
           java-version: "27"
       - name: Check that the tag matches the source
         run: grep -q "Version  *= \"${GITHUB_REF_NAME#v}\"" internal/cli/cli.go
-      - name: Test
-        run: go test ./...
+      - name: Test what needs no downloads (pull requests run everything)
+        run: go test -short ./...
       - name: Build
         run: |
           mkdir -p dist

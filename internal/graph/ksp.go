@@ -37,7 +37,7 @@ func RunModuleKSP(
 	store *cache.Store,
 	sc *cache.StatCache,
 	pool *worker.Pool,
-	noCache bool,
+	noCache, scratch bool,
 ) (*KSPOutput, []worker.Diagnostic, error) {
 	hasThim := m.Thim != nil && m.Thim.Enabled
 	hasRiss := m.Riss != nil && m.Riss.Enabled
@@ -238,6 +238,21 @@ func RunModuleKSP(
 		return &KSPOutput{KotlinDir: outKt, JavaDir: outJava, ResourceDir: outRes}, nil, nil
 	}
 
+	// Thim and Riss look at declarations only, so an edit inside a function body can reuse what they generated before.
+	// Other processors might read the source text. What ships is always generated from exactly its own sources.
+	sameDeclarations := ""
+	if !hasGeneric {
+		if sameDeclarations, err = declarationsKey(sc, components, proj.RootDir, allSrcFiles); err != nil {
+			return nil, nil, err
+		}
+		if earlier, ok := store.GetResult(sameDeclarations); ok && !noCache && !scratch {
+			if store.GetDir(string(earlier), kspBase) {
+				syncRissSpec(proj, safeMod, outRes, hasRiss)
+				return &KSPOutput{KotlinDir: outKt, JavaDir: outJava, ResourceDir: outRes}, nil, nil
+			}
+		}
+	}
+
 	// 4. Generate into a fresh directory, then move the result into place
 	tmp, err := TempDir(proj, "ksp")
 	if err != nil {
@@ -291,6 +306,12 @@ func RunModuleKSP(
 	}
 	if err := store.Publish(cacheKey, outDir, kspBase, noCache); err != nil {
 		return nil, nil, err
+	}
+	if sameDeclarations != "" {
+		store.Drop(sameDeclarations) // it may name an entry that is gone
+		if err := store.PutResult(sameDeclarations, []byte(cacheKey)); err != nil {
+			return nil, nil, err
+		}
 	}
 	syncRissSpec(proj, safeMod, outRes, hasRiss)
 	return &KSPOutput{KotlinDir: outKt, JavaDir: outJava, ResourceDir: outRes}, resp.Diagnostics, nil

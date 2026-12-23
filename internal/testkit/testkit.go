@@ -10,8 +10,12 @@ import (
 )
 
 // Home gives a test its own SMIE_HOME. Downloads and compiled tools are shared between tests, since they never change.
+// Tests that need it download from Maven Central, so -short skips them.
 func Home(t *testing.T) string {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("needs Maven Central")
+	}
 	home := t.TempDir()
 	t.Setenv("SMIE_HOME", home)
 	shared, err := os.UserCacheDir()
