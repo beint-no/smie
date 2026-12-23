@@ -124,6 +124,78 @@ class WelcomeService {
 	}
 }
 
+func TestABISoundnessConstValAndInlineFun(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("SMIE_HOME", filepath.Join(tmp, "smie_home"))
+
+	writeFile(t, filepath.Join(tmp, "smie.toml"), `[workspace]
+name = "abi-soundness"
+kotlin = "2.5.20-Beta1"
+modules = ["lib", "caller"]
+`)
+	writeFile(t, filepath.Join(tmp, "lib", "src", "main", "kotlin", "Lib.kt"), `package abi
+object Lib {
+    const val MAGIC: Int = 10
+    inline fun tag(x: String): String = "v1:$x"
+    fun normal(x: Int): Int = x + 1
+}
+`)
+	writeFile(t, filepath.Join(tmp, "caller", "smie.toml"), `deps = [":lib"]
+`)
+	writeFile(t, filepath.Join(tmp, "caller", "src", "main", "kotlin", "Caller.kt"), `package caller
+import abi.Lib
+fun run(): String = "${Lib.MAGIC}-${Lib.tag("ok")}-${Lib.normal(1)}"
+`)
+
+	proj, err := config.Load(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := Build(proj, BuildOptions{Jobs: 2})
+	if err != nil || !res.OK || res.Built != 2 {
+		t.Fatalf("Initial build failed: %+v err=%v", res, err)
+	}
+
+	// 1. Normal function body edit -> caller MUST be cached!
+	writeFile(t, filepath.Join(tmp, "lib", "src", "main", "kotlin", "Lib.kt"), `package abi
+object Lib {
+    const val MAGIC: Int = 10
+    inline fun tag(x: String): String = "v1:$x"
+    fun normal(x: Int): Int = x + 999
+}
+`)
+	res, err = Build(proj, BuildOptions{Jobs: 2})
+	if err != nil || !res.OK || res.Built != 1 || res.Cached != 1 {
+		t.Fatalf("Normal impl edit should cache caller: built=%d cached=%d", res.Built, res.Cached)
+	}
+
+	// 2. const val edit -> caller MUST rebuild!
+	writeFile(t, filepath.Join(tmp, "lib", "src", "main", "kotlin", "Lib.kt"), `package abi
+object Lib {
+    const val MAGIC: Int = 42
+    inline fun tag(x: String): String = "v1:$x"
+    fun normal(x: Int): Int = x + 999
+}
+`)
+	res, err = Build(proj, BuildOptions{Jobs: 2})
+	if err != nil || !res.OK || res.Built != 2 {
+		t.Fatalf("const val edit MUST invalidate caller: built=%d cached=%d", res.Built, res.Cached)
+	}
+
+	// 3. inline fun body edit -> caller MUST rebuild!
+	writeFile(t, filepath.Join(tmp, "lib", "src", "main", "kotlin", "Lib.kt"), `package abi
+object Lib {
+    const val MAGIC: Int = 42
+    inline fun tag(x: String): String = "v2:$x"
+    fun normal(x: Int): Int = x + 999
+}
+`)
+	res, err = Build(proj, BuildOptions{Jobs: 2})
+	if err != nil || !res.OK || res.Built != 2 {
+		t.Fatalf("inline fun body edit MUST invalidate caller: built=%d cached=%d", res.Built, res.Cached)
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

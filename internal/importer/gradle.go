@@ -323,7 +323,7 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 		}
 	}
 
-	// Workspace-level checks (e.g. eteo image-resource-check)
+	// Workspace-level checks (e.g. eteo image-resource-check, reai build conventions)
 	if strings.Contains(rootBuildText, `id("image-resource-check")`) {
 		sb.WriteString("\n[[checks]]\n")
 		sb.WriteString("name = \"image-resources\"\n")
@@ -331,6 +331,13 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 		sb.WriteString("[checks.config]\n")
 		sb.WriteString("static_root = \"web-app/src/main/resources/static\"\n")
 		sb.WriteString("quiz_data_root = \"quiz/src/main/resources/quiz_data\"\n")
+	}
+	if isReaiConventions {
+		sb.WriteString("\n[[checks]]\n")
+		sb.WriteString("name = \"build-conventions\"\n")
+		sb.WriteString("kind = \"conventions\"\n")
+		sb.WriteString("[checks.config]\n")
+		sb.WriteString("require_controller_authorization = \"true\"\n")
 	}
 
 	if err := os.WriteFile(rootSmie, []byte(sb.String()), 0o644); err != nil {

@@ -33,9 +33,11 @@ func Run(args []string) int {
 
 	switch sub {
 	case "build", "b":
-		return cmdBuild(rest, false)
+		return cmdBuild(rest, false, false)
+	case "dist":
+		return cmdBuild(rest, false, true)
 	case "boot-jar", "package":
-		return cmdBuild(rest, true)
+		return cmdBuild(rest, true, false)
 	case "check", "c":
 		return cmdCheck(rest)
 	case "test", "t":
@@ -76,9 +78,10 @@ Usage:
   smie <command> [options] [targets...]
 
 Commands:
-  build, b        Compile modules and package JARs (use --boot for Spring Boot BootJar)
+  build, b        Compile modules and package JARs (use --dist or --boot)
+  dist            Build and assemble fast layered distribution (Docker/jlink-ready, ~30ms)
   boot-jar        Build modules and package executable Spring Boot BootJar(s)
-  check, c        Build and run verification checks (Vev, image resources, custom checks)
+  check, c        Build and run verification checks (Vev, Pgway, conventions, image resources)
   test, t         Compile and run JUnit 5 tests (cached per module)
   run, r          Build and run a module's main class
   graph           Print the module dependency graph
@@ -132,7 +135,7 @@ func reorderFlags(args []string, valueFlags map[string]bool) []string {
 	return append(flags, pos...)
 }
 
-func cmdBuild(args []string, forceBoot bool) int {
+func cmdBuild(args []string, forceBoot, forceDist bool) int {
 	args = reorderFlags(args, map[string]bool{"j": true, "jobs": true, "base": true})
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
 	jsonOut := fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "JSON output")
@@ -142,6 +145,7 @@ func cmdBuild(args []string, forceBoot bool) int {
 	noDaemon := fs.Bool("no-daemon", false, "disable shared stateless compiler worker")
 	refresh := fs.Bool("refresh", false, "refresh smie.lock")
 	boot := fs.Bool("boot", forceBoot, "package Spring Boot BootJar")
+	dist := fs.Bool("dist", forceDist, "assemble layered distribution (Docker/jlink-ready)")
 	affected := fs.Bool("affected", false, "only build git-affected modules")
 	baseRef := fs.String("base", "HEAD", "git base ref for --affected")
 	if err := fs.Parse(args); err != nil {
@@ -179,6 +183,7 @@ func cmdBuild(args []string, forceBoot bool) int {
 		NoCache:     *noCache,
 		RefreshLock: *refresh,
 		PackageBoot: *boot || forceBoot,
+		PackageDist: *dist || forceDist,
 	})
 	if err != nil {
 		return fail(*jsonOut, err)
@@ -197,8 +202,13 @@ func cmdBuild(args []string, forceBoot bool) int {
 				if mr.Error != "" && len(mr.Diagnostics) == 0 {
 					fmt.Fprintf(os.Stderr, "  %s\n", mr.Error)
 				}
-			} else if mr.BootJarPath != "" {
-				fmt.Printf("BOOT %s -> %s\n", id, mr.BootJarPath)
+			} else {
+				if mr.BootJarPath != "" {
+					fmt.Printf("BOOT %s -> %s\n", id, mr.BootJarPath)
+				}
+				if mr.DistDir != "" {
+					fmt.Printf("DIST %s -> %s\n", id, mr.DistDir)
+				}
 			}
 		}
 		status := "OK"

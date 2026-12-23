@@ -196,6 +196,174 @@ func PackageBootJar(
 	return os.Rename(tmp, outJar)
 }
 
+// PackageLayeredDist creates a fast, zero-extraction layered JVM distribution
+// (dependencies/lib/, modules/lib/, application/application.jar with MANIFEST Class-Path)
+// ready for Docker COPY layers, jdeps, jlink, and direct `java -jar application.jar`.
+func PackageLayeredDist(
+	distDir string,
+	appTitle string,
+	appVersion string,
+	mainClass string,
+	springComponentsFile string,
+	appJar string,
+	projectLibJars []string,
+	externalLibJars []string,
+	copyFn func(src, dst string) error,
+) error {
+	depsLibDir := filepath.Join(distDir, "dependencies", "lib")
+	modsLibDir := filepath.Join(distDir, "modules", "lib")
+	appDir := filepath.Join(distDir, "application")
+
+	_ = os.RemoveAll(distDir)
+	for _, d := range []string{depsLibDir, modsLibDir, appDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return err
+		}
+	}
+
+	usedNames := make(map[string]int)
+	var cpEntries []string
+
+	placeLib := func(srcPath, targetDir string) error {
+		if srcPath == "" || srcPath == appJar {
+			return nil
+		}
+		base := filepath.Base(srcPath)
+		if count := usedNames[base]; count > 0 {
+			ext := filepath.Ext(base)
+			base = fmt.Sprintf("%s-%d%s", strings.TrimSuffix(base, ext), count, ext)
+		}
+		usedNames[filepath.Base(srcPath)]++
+		if err := copyFn(srcPath, filepath.Join(targetDir, base)); err != nil {
+			return err
+		}
+		cpEntries = append(cpEntries, "lib/"+base)
+		return nil
+	}
+
+	sortedProj := append([]string{}, projectLibJars...)
+	sort.Strings(sortedProj)
+	for _, j := range sortedProj {
+		if err := placeLib(j, modsLibDir); err != nil {
+			return err
+		}
+	}
+
+	sortedExt := append([]string{}, externalLibJars...)
+	sort.Strings(sortedExt)
+	for _, j := range sortedExt {
+		if err := placeLib(j, depsLibDir); err != nil {
+			return err
+		}
+	}
+
+	// Build thin application/application.jar with standard JVM MANIFEST Class-Path
+	outJar := filepath.Join(appDir, "application.jar")
+	f, err := os.Create(outJar)
+	if err != nil {
+		return err
+	}
+	zw := zip.NewWriter(f)
+	fixedTime := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	seen := make(map[string]bool)
+
+	var mf strings.Builder
+	mf.WriteString("Manifest-Version: 1.0\r\n")
+	mf.WriteString("Main-Class: " + mainClass + "\r\n")
+	mf.WriteString("Enable-Native-Access: ALL-UNNAMED\r\n")
+	mf.WriteString("Implementation-Title: " + appTitle + "\r\n")
+	mf.WriteString("Implementation-Version: " + appVersion + "\r\n")
+	if len(cpEntries) > 0 {
+		writeWrappedManifestHeader(&mf, "Class-Path", strings.Join(cpEntries, " "))
+	}
+	mf.WriteString("\r\n")
+
+	seen["META-INF/MANIFEST.MF"] = true
+	w, err := zw.CreateHeader(&zip.FileHeader{Name: "META-INF/MANIFEST.MF", Method: zip.Deflate, Modified: fixedTime})
+	if err != nil {
+		zw.Close()
+		f.Close()
+		return err
+	}
+	if _, err := w.Write([]byte(mf.String())); err != nil {
+		zw.Close()
+		f.Close()
+		return err
+	}
+
+	if appJar != "" {
+		zr, err := zip.OpenReader(appJar)
+		if err != nil {
+			zw.Close()
+			f.Close()
+			return err
+		}
+		for _, zf := range zr.File {
+			if zf.FileInfo().IsDir() || zf.Name == "META-INF/MANIFEST.MF" {
+				continue
+			}
+			if seen[zf.Name] {
+				continue
+			}
+			seen[zf.Name] = true
+			rc, err := zf.Open()
+			if err != nil {
+				zr.Close()
+				zw.Close()
+				f.Close()
+				return err
+			}
+			ew, err := zw.CreateHeader(&zip.FileHeader{Name: zf.Name, Method: zip.Store, Modified: fixedTime})
+			if err != nil {
+				rc.Close()
+				zr.Close()
+				zw.Close()
+				f.Close()
+				return err
+			}
+			_, copyErr := io.Copy(ew, rc)
+			rc.Close()
+			if copyErr != nil {
+				zr.Close()
+				zw.Close()
+				f.Close()
+				return copyErr
+			}
+		}
+		zr.Close()
+	}
+
+	if springComponentsFile != "" {
+		if data, err := os.ReadFile(springComponentsFile); err == nil {
+			const scName = "META-INF/spring.components"
+			if !seen[scName] {
+				seen[scName] = true
+				ew, err := zw.CreateHeader(&zip.FileHeader{Name: scName, Method: zip.Deflate, Modified: fixedTime})
+				if err == nil {
+					_, _ = ew.Write(data)
+				}
+			}
+		}
+	}
+
+	if err := zw.Close(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func writeWrappedManifestHeader(sb *strings.Builder, name, value string) {
+	line := name + ": " + value
+	for len(line) > 70 {
+		sb.WriteString(line[:70])
+		sb.WriteString("\r\n ")
+		line = line[70:]
+	}
+	sb.WriteString(line)
+	sb.WriteString("\r\n")
+}
+
 func embedSpringBootLoader(zw *zip.Writer, loaderToolsJar string, seen map[string]bool, fixedTime time.Time) error {
 	outer, err := zip.OpenReader(loaderToolsJar)
 	if err != nil {

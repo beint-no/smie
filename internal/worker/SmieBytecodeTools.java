@@ -528,4 +528,166 @@ public final class SmieBytecodeTools {
             }
         }
     }
+
+    // ===== 4. Bytecode build conventions check (SecurityFilterChain @Order, @Value, controller auth) =====
+    private static final String BEAN_DESC = "Lorg/springframework/context/annotation/Bean;";
+    private static final String ORDER_DESC = "Lorg/springframework/core/annotation/Order;";
+    private static final String VALUE_DESC = "Lorg/springframework/beans/factory/annotation/Value;";
+    private static final String FILTER_CHAIN_RETURN = ")Lorg/springframework/security/web/SecurityFilterChain;";
+    private static final String CONTROLLER_DESC = "Lorg/springframework/stereotype/Controller;";
+    private static final String REST_CONTROLLER_DESC = "Lorg/springframework/web/bind/annotation/RestController;";
+    private static final Set<String> AUTH_ANNS = Set.of(
+            "Lorg/springframework/security/access/prepost/PreAuthorize;",
+            "Lorg/springframework/security/access/prepost/PostAuthorize;",
+            "Lorg/springframework/security/access/annotation/Secured;",
+            "Ljakarta/annotation/security/RolesAllowed;",
+            "Lno/reai/sec/PublicEndpoint;",
+            "Lno/reai/sec/AuthenticatedUserEndpoint;",
+            "Lno/reai/sec/CustomAuthorization;"
+    );
+
+    private record CtrlMethod(String className, String methodName, Set<String> classAnns, Set<String> methodAnns) {}
+
+    public static String verifyBytecodeConventions(List<String> jarPaths, boolean requireAuth) throws IOException {
+        Map<Integer, List<String>> chainsByOrder = new ConcurrentHashMap<>();
+        Map<String, Set<String>> metaAnns = new ConcurrentHashMap<>();
+        List<String> violations = Collections.synchronizedList(new ArrayList<>());
+        List<CtrlMethod> ctrlMethods = Collections.synchronizedList(new ArrayList<>());
+
+        ClassFile cf = ClassFile.of(
+                ClassFile.DebugElementsOption.DROP_DEBUG,
+                ClassFile.LineNumbersOption.DROP_LINE_NUMBERS,
+                ClassFile.StackMapsOption.DROP_STACK_MAPS
+        );
+
+        try {
+            jarPaths.parallelStream().map(File::new).filter(File::exists).forEach(f -> {
+                try {
+                    if (f.isFile() && f.getName().endsWith(".jar")) {
+                        try (var jar = new JarFile(f)) {
+                            var entries = jar.stream().filter(e -> !e.isDirectory() && e.getName().endsWith(".class")).toList();
+                            for (var e : entries) {
+                                try (var in = jar.getInputStream(e)) {
+                                    inspectConventionClass(cf.parse(in.readAllBytes()), requireAuth, chainsByOrder, metaAnns, violations, ctrlMethods);
+                                }
+                            }
+                        }
+                    }
+                } catch (IOException ex) {
+                    throw new UncheckedIOException(ex);
+                }
+            });
+        } catch (UncheckedIOException ex) {
+            throw ex.getCause();
+        }
+
+        // Duplicate SecurityFilterChain @Order check
+        for (var e : new TreeMap<>(chainsByOrder).entrySet()) {
+            if (e.getValue().size() > 1) {
+                var sorted = new ArrayList<>(e.getValue());
+                Collections.sort(sorted);
+                violations.add("[security-filter-chain-order] duplicate @Order(" + e.getKey() + "): " + String.join(", ", sorted));
+            }
+        }
+
+        // Resolve transitive meta-annotated authorization annotations
+        if (requireAuth && !ctrlMethods.isEmpty()) {
+            Set<String> resolvedAuth = new HashSet<>(AUTH_ANNS);
+            Map<String, Set<String>> rev = new HashMap<>();
+            for (var e : metaAnns.entrySet()) {
+                for (var m : e.getValue()) rev.computeIfAbsent(m, ignored -> new HashSet<>()).add(e.getKey());
+            }
+            Deque<String> q = new ArrayDeque<>(resolvedAuth);
+            while (!q.isEmpty()) {
+                var cur = q.removeFirst();
+                var deps = rev.get(cur);
+                if (deps == null) continue;
+                for (var d : deps) if (resolvedAuth.add(d)) q.addLast(d);
+            }
+            for (var cm : ctrlMethods) {
+                boolean hasAuth = false;
+                for (var a : cm.classAnns()) if (resolvedAuth.contains(a)) { hasAuth = true; break; }
+                if (!hasAuth) {
+                    for (var a : cm.methodAnns()) if (resolvedAuth.contains(a)) { hasAuth = true; break; }
+                }
+                if (!hasAuth) {
+                    violations.add("[controller-authorization] " + cm.className() + "." + cm.methodName() + " is missing authorization annotation");
+                }
+            }
+        }
+
+        if (violations.isEmpty()) return null;
+        Collections.sort(violations);
+        return "Build convention violations (" + violations.size() + "):\n  - " + String.join("\n  - ", violations);
+    }
+
+    private static void inspectConventionClass(
+            ClassModel model,
+            boolean requireAuth,
+            Map<Integer, List<String>> chainsByOrder,
+            Map<String, Set<String>> metaAnns,
+            List<String> violations,
+            List<CtrlMethod> ctrlMethods
+    ) {
+        String className = model.thisClass().asInternalName().replace('/', '.');
+        for (var method : model.methods()) {
+            if (!method.methodTypeSymbol().descriptorString().endsWith(FILTER_CHAIN_RETURN)) continue;
+            var rva = method.findAttribute(Attributes.runtimeVisibleAnnotations()).orElse(null);
+            if (rva == null) continue;
+            boolean isBean = false;
+            Integer order = null;
+            for (var ann : rva.annotations()) {
+                String desc = ann.classSymbol().descriptorString();
+                if (BEAN_DESC.equals(desc)) isBean = true;
+                else if (ORDER_DESC.equals(desc)) {
+                    for (var el : ann.elements()) {
+                        if ("value".equals(el.name().stringValue()) && el.value() instanceof AnnotationValue.OfInt iv) {
+                            order = iv.intValue();
+                        }
+                    }
+                }
+            }
+            if (!isBean) continue;
+            String beanName = className + "." + method.methodName().stringValue();
+            if (order == null) violations.add("[security-filter-chain-order] " + beanName + " is missing @Order");
+            else chainsByOrder.computeIfAbsent(order, ignored -> Collections.synchronizedList(new ArrayList<>())).add(beanName);
+        }
+
+        for (var field : model.fields()) {
+            if ((field.flags().flagsMask() & ClassFile.ACC_FINAL) == 0) continue;
+            var rva = field.findAttribute(Attributes.runtimeVisibleAnnotations()).orElse(null);
+            if (rva == null) continue;
+            for (var ann : rva.annotations()) {
+                if (VALUE_DESC.equals(ann.classSymbol().descriptorString())) {
+                    violations.add("[no-plain-value-property] " + className + "." + field.fieldName().stringValue()
+                            + ": @Value targets final backing field; use @param:Value");
+                }
+            }
+        }
+
+        if (!requireAuth) return;
+        var classRva = model.findAttribute(Attributes.runtimeVisibleAnnotations()).orElse(null);
+        if (classRva == null) return;
+        Set<String> classAnns = new HashSet<>();
+        for (var a : classRva.annotations()) classAnns.add(a.classSymbol().descriptorString());
+        if ((model.flags().flagsMask() & ClassFile.ACC_ANNOTATION) != 0) {
+            metaAnns.put("L" + model.thisClass().asInternalName() + ";", classAnns);
+        }
+        if (!classAnns.contains(CONTROLLER_DESC) && !classAnns.contains(REST_CONTROLLER_DESC)) return;
+
+        for (var mm : model.methods()) {
+            var mRva = mm.findAttribute(Attributes.runtimeVisibleAnnotations()).orElse(null);
+            if (mRva == null) continue;
+            boolean isMapping = false;
+            Set<String> mAnns = new HashSet<>();
+            for (var a : mRva.annotations()) {
+                String d = a.classSymbol().descriptorString();
+                mAnns.add(d);
+                if (MAPPING_ANNOTATIONS.containsKey(d)) isMapping = true;
+            }
+            if (isMapping) {
+                ctrlMethods.add(new CtrlMethod(className, mm.methodName().stringValue(), classAnns, mAnns));
+            }
+        }
+    }
 }

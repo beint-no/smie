@@ -46,6 +46,7 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int) (*Check
 	pool := worker.NewPool(proj.Kotlin, proj.Repositories, jobs)
 	defer pool.Close()
 
+	store := cache.NewStore()
 	sc := cache.LoadStatCache(proj.RootDir)
 	defer sc.Save()
 
@@ -113,6 +114,25 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int) (*Check
 		}
 	}
 
+	// 2b. Pgway migration verification (CAS-cached per pgVer + migrationsHash)
+	for _, id := range buildRes.ModuleOrder {
+		m := proj.Modules[id]
+		if m.Pgway != nil && m.Pgway.Enabled && proj.Pgway != "" {
+			wg.Add(1)
+			go func(mod *config.Module) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				t0 := time.Now()
+				if err := runPgwayVerify(proj, mod, store, sc); err != nil {
+					addResult(CheckItemResult{Name: "pgway-migrations", Module: mod.ID, Status: "failed", Error: err.Error(), DurationMs: time.Since(t0).Milliseconds()})
+				} else {
+					addResult(CheckItemResult{Name: "pgway-migrations", Module: mod.ID, Status: "passed", DurationMs: time.Since(t0).Milliseconds()})
+				}
+			}(m)
+		}
+	}
+
 	// 3. Workspace-level [[checks]]
 	for _, chk := range proj.Checks {
 		wg.Add(1)
@@ -125,6 +145,8 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int) (*Check
 			switch c.Kind {
 			case "image-resources":
 				err = checkImageResources(proj, c)
+			case "conventions":
+				err = runConventionsCheck(proj, buildRes, c, pool)
 			case "exec":
 				err = runExecCheck(proj.RootDir, c)
 			default:

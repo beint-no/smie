@@ -25,6 +25,7 @@ type BuildOptions struct {
 	NoCache     bool
 	IncludeTest bool
 	PackageBoot bool
+	PackageDist bool
 }
 
 type ModuleResult struct {
@@ -34,7 +35,9 @@ type ModuleResult struct {
 	CacheKey        string              `json:"cache_key,omitempty"`
 	ABISHA256       string              `json:"abi_sha256,omitempty"`
 	JarPath         string              `json:"jar_path,omitempty"`
+	CachedJarPath   string              `json:"-"` // immutable content-addressed path for SmieWorker classpath!
 	BootJarPath     string              `json:"boot_jar_path,omitempty"`
+	DistDir         string              `json:"dist_dir,omitempty"`
 	VevManifestPath string              `json:"vev_manifest_path,omitempty"`
 	Diagnostics     []worker.Diagnostic `json:"diagnostics,omitempty"`
 	Error           string              `json:"error,omitempty"`
@@ -257,18 +260,30 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 	close(readyCh)
 	wg.Wait()
 
-	// Package Spring Boot BootJar(s) if requested or built as spring-boot app
-	if !failedAny && opts.PackageBoot {
+	// Package Spring Boot BootJar(s) or layered dist if requested
+	if !failedAny && (opts.PackageBoot || opts.PackageDist) {
 		for _, id := range targetOrder {
 			m := proj.Modules[id]
-			if m.Type == "spring-boot" {
-				bootJar, err := packageSpringBootApp(proj, m, results, &mu, artifacts, closures, pool)
-				if err != nil {
-					results[id].Status = "failed"
-					results[id].Error = err.Error()
-					failedAny = true
-				} else {
-					results[id].BootJarPath = bootJar
+			if m.Type == "spring-boot" || (opts.PackageDist && m.Type == "app") {
+				if opts.PackageBoot && m.Type == "spring-boot" {
+					bootJar, err := packageSpringBootApp(proj, m, results, &mu, artifacts, closures, pool)
+					if err != nil {
+						results[id].Status = "failed"
+						results[id].Error = err.Error()
+						failedAny = true
+					} else {
+						results[id].BootJarPath = bootJar
+					}
+				}
+				if opts.PackageDist {
+					distDir, err := packageLayeredDistApp(proj, m, results, &mu, artifacts, closures, pool)
+					if err != nil {
+						results[id].Status = "failed"
+						results[id].Error = err.Error()
+						failedAny = true
+					} else {
+						results[id].DistDir = distDir
+					}
 				}
 			}
 		}
@@ -493,6 +508,7 @@ func buildSingleModule(
 				CacheKey:        key,
 				ABISHA256:       abiHash,
 				JarPath:         outJar,
+				CachedJarPath:   store.JarPath(key),
 				VevManifestPath: vevManifest,
 				DurationMs:      time.Since(mStart).Milliseconds(),
 			}
@@ -540,7 +556,10 @@ func buildSingleModule(
 	if err != nil {
 		abiHash = key
 	}
-	_ = store.PutJar(key, m.ID, outJar, abiHash, components)
+	cachedJar := outJar
+	if err := store.PutJar(key, m.ID, outJar, abiHash, components); err == nil {
+		cachedJar = store.JarPath(key)
+	}
 
 	return &ModuleResult{
 		ID:              m.ID,
@@ -548,6 +567,7 @@ func buildSingleModule(
 		CacheKey:        key,
 		ABISHA256:       abiHash,
 		JarPath:         outJar,
+		CachedJarPath:   cachedJar,
 		VevManifestPath: vevManifest,
 		DurationMs:      time.Since(mStart).Milliseconds(),
 	}
@@ -614,6 +634,68 @@ func packageSpringBootApp(
 	// Also write dev-launch files (compatible with reai/dev-tools/app.py)
 	writeDevLaunch(proj, m, appRes.JarPath, springIdxPath, runtimeJars)
 	return bootJarPath, nil
+}
+
+func packageLayeredDistApp(
+	proj *config.Project,
+	m *config.Module,
+	results map[string]*ModuleResult,
+	mu *sync.Mutex,
+	artifacts map[string]*maven.ResolvedArtifact,
+	closures map[string][]string,
+	pool *worker.Pool,
+) (string, error) {
+	appRes := results[m.ID]
+	if appRes == nil || appRes.JarPath == "" {
+		return "", fmt.Errorf("app %s has no compiled JAR", m.ID)
+	}
+	if m.Main == "" {
+		return "", fmt.Errorf("app %s has no main class configured", m.ID)
+	}
+
+	runtimeJars, projJars, _, _ := ComputeClasspath(proj, m, results, mu, artifacts, closures, "runtime")
+	projSet := make(map[string]bool, len(projJars)+1)
+	projSet[appRes.JarPath] = true
+	for _, pj := range projJars {
+		projSet[pj] = true
+	}
+	var externalJars []string
+	for _, rj := range runtimeJars {
+		if !projSet[rj] {
+			externalJars = append(externalJars, rj)
+		}
+	}
+
+	springIdxPath := ""
+	if m.Type == "spring-boot" && (m.SpringBoot == nil || config.BoolVal(m.SpringBoot.SpringComponentsIndex, true)) {
+		allProjectJars := append([]string{appRes.JarPath}, projJars...)
+		springIdxPath = filepath.Join(proj.RootDir, ".smie", "spring-index", safeName(m.ID), "META-INF", "spring.components")
+		resp, err := pool.GenerateSpringIndex(allProjectJars, springIdxPath)
+		if err != nil {
+			return "", fmt.Errorf("generate spring.components: %w", err)
+		}
+		if !resp.OK {
+			return "", fmt.Errorf("generate spring.components: %s", formatRespError(resp))
+		}
+	}
+
+	distDir := filepath.Join(proj.RootDir, ".smie", "dist", safeName(m.ID))
+	if err := worker.PackageLayeredDist(
+		distDir,
+		m.ID,
+		proj.Version,
+		m.Main,
+		springIdxPath,
+		appRes.JarPath,
+		projJars,
+		externalJars,
+		cache.CowCopy,
+	); err != nil {
+		return "", err
+	}
+
+	writeDevLaunch(proj, m, appRes.JarPath, springIdxPath, runtimeJars)
+	return distDir, nil
 }
 
 func writeDevLaunch(proj *config.Project, m *config.Module, appJar, springIdxPath string, runtimeJars []string) {
@@ -751,11 +833,17 @@ func ComputeClasspath(
 		res := results[pid]
 		mu.Unlock()
 		if res != nil && res.JarPath != "" {
-			if !seenJars[res.JarPath] {
-				seenJars[res.JarPath] = true
-				jars = append(jars, res.JarPath)
+			// For compile/KSP classpaths, pass the immutable content-addressed CAS JAR path so
+			// K2JVMCompiler's FastJarFileSystem can never see stale overwritten JARs and shares mmap caches across worktrees!
+			cpPath := res.JarPath
+			if mode != "runtime" && res.CachedJarPath != "" {
+				cpPath = res.CachedJarPath
+			}
+			if !seenJars[cpPath] {
+				seenJars[cpPath] = true
+				jars = append(jars, cpPath)
 				if pid != m.ID {
-					projectDepJars = append(projectDepJars, res.JarPath)
+					projectDepJars = append(projectDepJars, cpPath)
 				}
 			}
 			abiParts = append(abiParts, pid+"="+res.ABISHA256)

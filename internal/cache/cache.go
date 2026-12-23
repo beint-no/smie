@@ -289,6 +289,11 @@ func hashFile(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// CowCopy copies src to dst using APFS clonefile on macOS (or hardlinks on Linux), with io.Copy fallback.
+func CowCopy(src, dst string) error {
+	return copyFile(src, dst)
+}
+
 func copyFile(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err

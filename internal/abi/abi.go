@@ -248,7 +248,7 @@ func hashClassABI(w io.Writer, data []byte) error {
 		attrCount := int(binary.BigEndian.Uint16(data[pos+6 : pos+8]))
 		pos += 8
 
-		var sig string
+		var sig, inlineCodeHash string
 		for a := 0; a < attrCount; a++ {
 			if pos+6 > len(data) {
 				return io.ErrUnexpectedEOF
@@ -259,14 +259,17 @@ func hashClassABI(w io.Writer, data []byte) error {
 			if pos+aLen > len(data) {
 				return io.ErrUnexpectedEOF
 			}
-			// Explicitly skip "Code", "LineNumberTable", etc.
 			if aName == "Signature" && aLen == 2 {
 				sig = cpName(binary.BigEndian.Uint16(data[pos : pos+2]))
+			} else if aName == "Code" && mAccess&accPrivate == 0 {
+				if ih, isInline := hashIfKotlinInlineCode(data[pos:pos+aLen], cp); isInline {
+					inlineCodeHash = ih
+				}
 			}
 			pos += aLen
 		}
 		if mAccess&accPrivate == 0 {
-			methods = append(methods, mName+":"+mDesc+":"+sig)
+			methods = append(methods, mName+":"+mDesc+":"+sig+":"+inlineCodeHash)
 		}
 	}
 	sort.Strings(methods)
@@ -416,4 +419,72 @@ func writeU16(w io.Writer, v uint16) {
 func writeStr(w io.Writer, s string) {
 	w.Write([]byte(s))
 	w.Write([]byte{0})
+}
+
+// hashIfKotlinInlineCode inspects a JVM Code attribute's LocalVariableTable for Kotlin's
+// "$i$f$" inline-function marker. If present, it hashes the bytecode and resolved constant
+// pool literals so any edit to an inline function body invalidates downstream callers.
+func hashIfKotlinInlineCode(codeAttr []byte, cp []cpEntry) (string, bool) {
+	if len(codeAttr) < 8 {
+		return "", false
+	}
+	codeLen := int(binary.BigEndian.Uint32(codeAttr[4:8]))
+	pos := 8 + codeLen
+	if pos+2 > len(codeAttr) {
+		return "", false
+	}
+	excCount := int(binary.BigEndian.Uint16(codeAttr[pos : pos+2]))
+	pos += 2 + excCount*8
+	if pos+2 > len(codeAttr) {
+		return "", false
+	}
+	subAttrCount := int(binary.BigEndian.Uint16(codeAttr[pos : pos+2]))
+	pos += 2
+
+	isInline := false
+	for i := 0; i < subAttrCount; i++ {
+		if pos+6 > len(codeAttr) {
+			break
+		}
+		nameIdx := binary.BigEndian.Uint16(codeAttr[pos : pos+2])
+		aLen := int(binary.BigEndian.Uint32(codeAttr[pos+2 : pos+6]))
+		pos += 6
+		if pos+aLen > len(codeAttr) {
+			break
+		}
+		if int(nameIdx) < len(cp) && cp[nameIdx].utf8 == "LocalVariableTable" && aLen >= 2 {
+			lvt := codeAttr[pos : pos+aLen]
+			n := int(binary.BigEndian.Uint16(lvt[0:2]))
+			lp := 2
+			for j := 0; j < n && lp+10 <= len(lvt); j++ {
+				varNameIdx := binary.BigEndian.Uint16(lvt[lp+4 : lp+6])
+				if int(varNameIdx) < len(cp) && strings.HasPrefix(cp[varNameIdx].utf8, "$i$f$") {
+					isInline = true
+					break
+				}
+				lp += 10
+			}
+		}
+		pos += aLen
+		if isInline {
+			break
+		}
+	}
+	if !isInline {
+		return "", false
+	}
+
+	h := sha256.New()
+	h.Write(codeAttr[8 : 8+codeLen])
+	// Also hash constant pool literal entries so string/numeric literal edits inside inline bodies invalidate callers
+	for _, e := range cp {
+		switch e.tag {
+		case 1:
+			h.Write([]byte(e.utf8))
+			h.Write([]byte{0})
+		case 3, 4, 5, 6:
+			h.Write(e.raw)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), true
 }

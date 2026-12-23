@@ -17,7 +17,36 @@ import java.util.concurrent.*;
 public class SmieWorker {
     private static URL[] compilerURLs;
     private static final ConcurrentHashMap<String, URLClassLoader> TOOL_CLASSLOADERS = new ConcurrentHashMap<>();
-    private static final Object KSP_LOCK = new Object();
+    private static final ConcurrentHashMap<String, KspSlotPool> KSP_POOLS = new ConcurrentHashMap<>();
+
+    private static final class KspSlotPool {
+        private final URL[] urls;
+        private final int maxSlots;
+        private final ArrayBlockingQueue<URLClassLoader> available;
+        private int created;
+
+        KspSlotPool(URL[] urls, int maxSlots) {
+            this.urls = urls;
+            this.maxSlots = maxSlots;
+            this.available = new ArrayBlockingQueue<>(maxSlots);
+        }
+
+        URLClassLoader acquire() throws InterruptedException {
+            URLClassLoader cl = available.poll();
+            if (cl != null) return cl;
+            synchronized (this) {
+                if (created < maxSlots) {
+                    created++;
+                    return new URLClassLoader(urls, ClassLoader.getPlatformClassLoader());
+                }
+            }
+            return available.take();
+        }
+
+        void release(URLClassLoader cl) {
+            available.offer(cl);
+        }
+    }
 
     public static void main(String[] args) throws Exception {
         String cpProp = System.getProperty("smie.compiler.cp", "");
@@ -154,6 +183,11 @@ public class SmieWorker {
                             );
                             ok = err == null;
                         }
+                        case "verify_conventions" -> {
+                            boolean reqAuth = "true".equalsIgnoreCase(asString(req.get("require_auth")));
+                            err = SmieBytecodeTools.verifyBytecodeConventions(asStringList(req.get("inputs")), reqAuth);
+                            ok = err == null;
+                        }
                         case "java_exec" -> ok = handleJavaExec(req, diags);
                         default -> {
                             ok = false;
@@ -210,80 +244,88 @@ public class SmieWorker {
         List<String> kspRuntimeCp = asStringList(req.get("ksp_runtime_cp"));
         List<String> procCp = asStringList(req.get("processor_cp"));
 
-        URLClassLoader kspCL = getOrCreateToolClassLoader("ksp:" + String.join(File.pathSeparator, kspRuntimeCp), kspRuntimeCp);
-
-        synchronized (KSP_LOCK) {
-            ClassLoader prevTCC = Thread.currentThread().getContextClassLoader();
+        String poolKey = String.join(File.pathSeparator, kspRuntimeCp);
+        KspSlotPool slotPool = KSP_POOLS.computeIfAbsent(poolKey, k -> {
             try {
-                Thread.currentThread().setContextClassLoader(kspCL);
-
-                Class<?> builderClass = kspCL.loadClass("com.google.devtools.ksp.processing.KSPJvmConfig$Builder");
-                Object b = builderClass.getDeclaredConstructor().newInstance();
-
-                builderClass.getMethod("setModuleName", String.class).invoke(b, asString(req.get("module_name")));
-                builderClass.getMethod("setSourceRoots", List.class).invoke(b, toFileList(asStringList(req.get("source_roots"))));
-                builderClass.getMethod("setJavaSourceRoots", List.class).invoke(b, toFileList(asStringList(req.get("java_source_roots"))));
-                builderClass.getMethod("setLibraries", List.class).invoke(b, toFileList(asStringList(req.get("libraries"))));
-                builderClass.getMethod("setProcessorOptions", Map.class).invoke(b, asStringMap(req.get("processor_options")));
-                builderClass.getMethod("setProjectBaseDir", File.class).invoke(b, new File(asString(req.get("project_base_dir"))));
-                builderClass.getMethod("setOutputBaseDir", File.class).invoke(b, new File(asString(req.get("output_base_dir"))));
-                builderClass.getMethod("setCachesDir", File.class).invoke(b, new File(asString(req.get("caches_dir"))));
-                builderClass.getMethod("setClassOutputDir", File.class).invoke(b, new File(asString(req.get("class_output_dir"))));
-                builderClass.getMethod("setKotlinOutputDir", File.class).invoke(b, new File(asString(req.get("kotlin_output_dir"))));
-                builderClass.getMethod("setJavaOutputDir", File.class).invoke(b, new File(asString(req.get("java_output_dir"))));
-                builderClass.getMethod("setResourceOutputDir", File.class).invoke(b, new File(asString(req.get("resource_output_dir"))));
-                builderClass.getMethod("setJdkHome", File.class).invoke(b, new File(asString(req.get("jdk_home"))));
-                builderClass.getMethod("setJvmTarget", String.class).invoke(b, "27");
-                builderClass.getMethod("setLanguageVersion", String.class).invoke(b, asString(req.get("language_version")));
-                builderClass.getMethod("setApiVersion", String.class).invoke(b, asString(req.get("api_version")));
-
-                Object kspConfig = builderClass.getMethod("build").invoke(b);
-
-                URL[] procUrls = pathsToUrls(procCp);
-                try (URLClassLoader procCL = new URLClassLoader(procUrls, kspCL)) {
-                    Class<?> providerIface = kspCL.loadClass("com.google.devtools.ksp.processing.SymbolProcessorProvider");
-                    List<Object> providers = new ArrayList<>();
-                    for (Object p : ServiceLoader.load(providerIface, procCL)) {
-                        providers.add(p);
-                    }
-                    if (providers.isEmpty()) {
-                        diags.add(new Diag("error", "", 0, 0, "No KSP SymbolProcessorProvider found in processor classpath: " + procCp));
-                        return false;
-                    }
-
-                    Class<?> loggerIface = kspCL.loadClass("com.google.devtools.ksp.processing.KSPLogger");
-                    final boolean[] hasError = {false};
-                    Object logger = Proxy.newProxyInstance(kspCL, new Class<?>[]{loggerIface}, (proxy, method, mArgs) -> {
-                        String name = method.getName();
-                        if (name.equals("error") && mArgs != null && mArgs.length >= 1) {
-                            String msg = String.valueOf(mArgs[0]);
-                            // KSP2 2.3.x Analysis API emits a non-fatal syntax notice for Kotlin 2.5 unnamed local variables (`val _ = ...`)
-                            if (msg.contains("UnnamedLocalVariables")) {
-                                return null;
-                            }
-                            hasError[0] = true;
-                            diags.add(new Diag("error", "", 0, 0, msg));
-                        } else if (name.equals("exception") && mArgs != null && mArgs.length >= 1) {
-                            hasError[0] = true;
-                            Throwable th = (Throwable) mArgs[0];
-                            diags.add(new Diag("error", "", 0, 0, th != null ? th.toString() : "KSP exception"));
-                        } else if (name.equals("warn") && mArgs != null && mArgs.length >= 1) {
-                            diags.add(new Diag("warning", "", 0, 0, String.valueOf(mArgs[0])));
-                        }
-                        return null;
-                    });
-
-                    Class<?> kspClass = kspCL.loadClass("com.google.devtools.ksp.impl.KotlinSymbolProcessing");
-                    Class<?> kspConfigClass = kspCL.loadClass("com.google.devtools.ksp.processing.KSPConfig");
-                    Object ksp = kspClass.getConstructor(kspConfigClass, List.class, loggerIface)
-                            .newInstance(kspConfig, providers, logger);
-                    Object exitCode = kspClass.getMethod("execute").invoke(ksp);
-                    int code = (int) exitCode.getClass().getMethod("getCode").invoke(exitCode);
-                    return code == 0 && !hasError[0];
-                }
-            } finally {
-                Thread.currentThread().setContextClassLoader(prevTCC);
+                int slots = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
+                return new KspSlotPool(pathsToUrls(kspRuntimeCp), slots);
+            } catch (Exception e) {
+                throw new RuntimeException(e);
             }
+        });
+
+        URLClassLoader kspCL = slotPool.acquire();
+        ClassLoader prevTCC = Thread.currentThread().getContextClassLoader();
+        try {
+            Thread.currentThread().setContextClassLoader(kspCL);
+
+            Class<?> builderClass = kspCL.loadClass("com.google.devtools.ksp.processing.KSPJvmConfig$Builder");
+            Object b = builderClass.getDeclaredConstructor().newInstance();
+
+            builderClass.getMethod("setModuleName", String.class).invoke(b, asString(req.get("module_name")));
+            builderClass.getMethod("setSourceRoots", List.class).invoke(b, toFileList(asStringList(req.get("source_roots"))));
+            builderClass.getMethod("setJavaSourceRoots", List.class).invoke(b, toFileList(asStringList(req.get("java_source_roots"))));
+            builderClass.getMethod("setLibraries", List.class).invoke(b, toFileList(asStringList(req.get("libraries"))));
+            builderClass.getMethod("setProcessorOptions", Map.class).invoke(b, asStringMap(req.get("processor_options")));
+            builderClass.getMethod("setProjectBaseDir", File.class).invoke(b, new File(asString(req.get("project_base_dir"))));
+            builderClass.getMethod("setOutputBaseDir", File.class).invoke(b, new File(asString(req.get("output_base_dir"))));
+            builderClass.getMethod("setCachesDir", File.class).invoke(b, new File(asString(req.get("caches_dir"))));
+            builderClass.getMethod("setClassOutputDir", File.class).invoke(b, new File(asString(req.get("class_output_dir"))));
+            builderClass.getMethod("setKotlinOutputDir", File.class).invoke(b, new File(asString(req.get("kotlin_output_dir"))));
+            builderClass.getMethod("setJavaOutputDir", File.class).invoke(b, new File(asString(req.get("java_output_dir"))));
+            builderClass.getMethod("setResourceOutputDir", File.class).invoke(b, new File(asString(req.get("resource_output_dir"))));
+            builderClass.getMethod("setJdkHome", File.class).invoke(b, new File(asString(req.get("jdk_home"))));
+            builderClass.getMethod("setJvmTarget", String.class).invoke(b, "27");
+            builderClass.getMethod("setLanguageVersion", String.class).invoke(b, asString(req.get("language_version")));
+            builderClass.getMethod("setApiVersion", String.class).invoke(b, asString(req.get("api_version")));
+
+            Object kspConfig = builderClass.getMethod("build").invoke(b);
+
+            URL[] procUrls = pathsToUrls(procCp);
+            try (URLClassLoader procCL = new URLClassLoader(procUrls, kspCL)) {
+                Class<?> providerIface = kspCL.loadClass("com.google.devtools.ksp.processing.SymbolProcessorProvider");
+                List<Object> providers = new ArrayList<>();
+                for (Object p : ServiceLoader.load(providerIface, procCL)) {
+                    providers.add(p);
+                }
+                if (providers.isEmpty()) {
+                    diags.add(new Diag("error", "", 0, 0, "No KSP SymbolProcessorProvider found in processor classpath: " + procCp));
+                    return false;
+                }
+
+                Class<?> loggerIface = kspCL.loadClass("com.google.devtools.ksp.processing.KSPLogger");
+                final boolean[] hasError = {false};
+                Object logger = Proxy.newProxyInstance(kspCL, new Class<?>[]{loggerIface}, (proxy, method, mArgs) -> {
+                    String name = method.getName();
+                    if (name.equals("error") && mArgs != null && mArgs.length >= 1) {
+                        String msg = String.valueOf(mArgs[0]);
+                        // KSP2 2.3.x Analysis API emits a non-fatal syntax notice for Kotlin 2.5 unnamed local variables (`val _ = ...`)
+                        if (msg.contains("UnnamedLocalVariables")) {
+                            return null;
+                        }
+                        hasError[0] = true;
+                        diags.add(new Diag("error", "", 0, 0, msg));
+                    } else if (name.equals("exception") && mArgs != null && mArgs.length >= 1) {
+                        hasError[0] = true;
+                        Throwable th = (Throwable) mArgs[0];
+                        diags.add(new Diag("error", "", 0, 0, th != null ? th.toString() : "KSP exception"));
+                    } else if (name.equals("warn") && mArgs != null && mArgs.length >= 1) {
+                        diags.add(new Diag("warning", "", 0, 0, String.valueOf(mArgs[0])));
+                    }
+                    return null;
+                });
+
+                Class<?> kspClass = kspCL.loadClass("com.google.devtools.ksp.impl.KotlinSymbolProcessing");
+                Class<?> kspConfigClass = kspCL.loadClass("com.google.devtools.ksp.processing.KSPConfig");
+                Object ksp = kspClass.getConstructor(kspConfigClass, List.class, loggerIface)
+                        .newInstance(kspConfig, providers, logger);
+                Object exitCode = kspClass.getMethod("execute").invoke(ksp);
+                int code = (int) exitCode.getClass().getMethod("getCode").invoke(exitCode);
+                return code == 0 && !hasError[0];
+            }
+        } finally {
+            Thread.currentThread().setContextClassLoader(prevTCC);
+            slotPool.release(kspCL);
         }
     }
 

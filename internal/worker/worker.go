@@ -379,6 +379,14 @@ func (p *Pool) VerifyVevUsage(inputs []string, queriesDir, pkg, cls, projDir str
 	})
 }
 
+func (p *Pool) VerifyBytecodeConventions(inputs []string, requireAuth bool) (Response, error) {
+	return p.call(map[string]any{
+		"op":           "verify_conventions",
+		"inputs":       nonNil(inputs),
+		"require_auth": fmt.Sprint(requireAuth),
+	})
+}
+
 func (p *Pool) JavaExec(classpath []string, mainClass string, args []string) (Response, error) {
 	return p.call(map[string]any{
 		"op":         "java_exec",
