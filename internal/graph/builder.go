@@ -76,6 +76,12 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 		for _, c := range m.MavenAPIDeps {
 			rootSet[c] = true
 		}
+		for _, c := range m.CompileOnlyMaven {
+			rootSet[c] = true
+		}
+		for _, c := range m.RuntimeOnlyMaven {
+			rootSet[c] = true
+		}
 		if opts.IncludeTest {
 			for _, c := range m.TestMavenDeps {
 				rootSet[c] = true
@@ -369,6 +375,9 @@ func ComputeClasspath(
 
 	addMavenRoot := func(coord string) {
 		for _, ga := range closures[coord] {
+			if m.Exclude[ga] {
+				continue
+			}
 			if art, ok := artifacts[ga]; ok && art.Path != "" {
 				if !seenJars[art.Path] {
 					seenJars[art.Path] = true
@@ -384,7 +393,14 @@ func ComputeClasspath(
 	for _, c := range m.MavenDeps {
 		addMavenRoot(c)
 	}
-	if forTest {
+	if !forTest {
+		for _, c := range m.CompileOnlyMaven {
+			addMavenRoot(c)
+		}
+	} else {
+		for _, c := range m.RuntimeOnlyMaven {
+			addMavenRoot(c)
+		}
 		for _, c := range m.TestMavenDeps {
 			addMavenRoot(c)
 		}

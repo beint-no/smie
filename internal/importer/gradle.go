@@ -15,9 +15,10 @@ import (
 var (
 	reInclude     = regexp.MustCompile(`include\(([^)]+)\)`)
 	reQuoted      = regexp.MustCompile(`"([^"]+)"`)
+	reJavaLang    = regexp.MustCompile(`JavaLanguageVersion\.of\(\s*(\d+)\s*\)`)
 	reProjDep     = regexp.MustCompile(`(implementation|api|testImplementation|testApi)\(\s*project\(\s*"([^"]+)"\s*\)\s*\)`)
-	reLibDep      = regexp.MustCompile(`(implementation|api|testImplementation|testApi)\(\s*libs\.([a-zA-Z0-9_.]+)\s*\)`)
-	reStrDep      = regexp.MustCompile(`(implementation|api|testImplementation|testApi)\(\s*"([^"]+)"\s*\)`)
+	reLibDep      = regexp.MustCompile(`(implementation|api|testImplementation|testApi|compileOnly|runtimeOnly)\(\s*libs\.([a-zA-Z0-9_.]+)\s*\)`)
+	reStrDep      = regexp.MustCompile(`(implementation|api|testImplementation|testApi|compileOnly|runtimeOnly)\(\s*"([^"]+)"\s*\)`)
 )
 
 type libsCatalog struct {
@@ -85,6 +86,13 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 		}
 	}
 
+	// Detect JVM version from root build.gradle.kts if present
+	if rootGradle, err := os.ReadFile(filepath.Join(absDir, "build.gradle.kts")); err == nil {
+		if m := reJavaLang.FindSubmatch(rootGradle); len(m) == 2 {
+			jvmVer = string(m[1])
+		}
+	}
+
 	// Parse settings.gradle.kts
 	settingsPath := filepath.Join(absDir, "settings.gradle.kts")
 	var modules []string
@@ -148,7 +156,7 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 		}
 		gText := string(gBytes)
 
-		var deps, apiDeps, testDeps []string
+		var deps, apiDeps, compileOnlyDeps, runtimeOnlyDeps, testDeps []string
 		for _, m := range reProjDep.FindAllStringSubmatch(gText, -1) {
 			kind := m[1]
 			target := ":" + strings.TrimPrefix(m[2], ":")
@@ -167,6 +175,10 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 			switch kind {
 			case "api":
 				apiDeps = append(apiDeps, alias)
+			case "compileOnly":
+				compileOnlyDeps = append(compileOnlyDeps, alias)
+			case "runtimeOnly":
+				runtimeOnlyDeps = append(runtimeOnlyDeps, alias)
 			case "testImplementation", "testApi":
 				testDeps = append(testDeps, alias)
 			default:
@@ -179,6 +191,10 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 			switch kind {
 			case "api":
 				apiDeps = append(apiDeps, coord)
+			case "compileOnly":
+				compileOnlyDeps = append(compileOnlyDeps, coord)
+			case "runtimeOnly":
+				runtimeOnlyDeps = append(runtimeOnlyDeps, coord)
 			case "testImplementation", "testApi":
 				testDeps = append(testDeps, coord)
 			default:
@@ -192,6 +208,12 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 		}
 		if len(apiDeps) > 0 {
 			writeTomlList(&msb, "api_deps", apiDeps)
+		}
+		if len(compileOnlyDeps) > 0 {
+			writeTomlList(&msb, "compile_only", compileOnlyDeps)
+		}
+		if len(runtimeOnlyDeps) > 0 {
+			writeTomlList(&msb, "runtime_only", runtimeOnlyDeps)
 		}
 		if len(testDeps) > 0 {
 			writeTomlList(&msb, "test_deps", testDeps)

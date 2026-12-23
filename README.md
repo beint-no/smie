@@ -14,11 +14,11 @@ Built in Go with an ephemeral build-scoped JVM compiler worker, `smie` eliminate
 
 ## Benchmark (15-module Kotlin project, macOS arm64, JDK 27, Kotlin 2.5.20-Beta1)
 
-| Scenario | Gradle 9.9.4 | Smie 1.0.0 |
+| Scenario | Gradle 9.9.4 | Smie 2.0.0 |
 | :--- | :--- | :--- |
-| **Cold build (15 modules)** | 3,639 ms (warm daemon) / 5,591 ms (`--no-daemon`) | **1,742 ms** (daemonless) |
-| **No-op up-to-date build** | 384 ms (warm daemon) | **12 ms** (daemonless) |
-| **Impl-only edit (root module)** | 353 ms (warm daemon) | **1,135 ms** (daemonless) |
+| **Cold build (15 modules)** | 3,485 ms (warm daemon) / 5,664 ms (`--no-daemon`) | **709 ms** (4.9x–8.0x faster) |
+| **No-op up-to-date build** | 412 ms (warm daemon) | **11 ms** (37x faster) |
+| **Impl-only edit (root module)** | 338 ms (warm daemon) | **89 ms** (3.8x faster) |
 
 ## Quick Start
 

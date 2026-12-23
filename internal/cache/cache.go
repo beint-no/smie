@@ -207,6 +207,10 @@ func copyFile(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
+	return cowCopy(src, dst)
+}
+
+func copyFileFallback(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err

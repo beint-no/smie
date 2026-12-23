@@ -30,7 +30,10 @@ type WorkspaceConfig struct {
 	Main             string   `toml:"main"`
 	Deps             []string `toml:"deps"`
 	APIDeps          []string `toml:"api_deps"`
+	CompileOnlyDeps  []string `toml:"compile_only"`
+	RuntimeOnlyDeps  []string `toml:"runtime_only"`
 	TestDeps         []string `toml:"test_deps"`
+	Exclude          []string `toml:"exclude"`
 	Plugins          []string `toml:"plugins"`
 	KotlinArgs       []string `toml:"kotlin_args"`
 	JavacArgs        []string `toml:"javac_args"`
@@ -63,7 +66,10 @@ type ModuleConfig struct {
 	Main             string   `toml:"main"`
 	Deps             []string `toml:"deps"`
 	APIDeps          []string `toml:"api_deps"`
+	CompileOnlyDeps  []string `toml:"compile_only"`
+	RuntimeOnlyDeps  []string `toml:"runtime_only"`
 	TestDeps         []string `toml:"test_deps"`
+	Exclude          []string `toml:"exclude"`
 	Plugins          []string `toml:"plugins"`
 	KotlinArgs       []string `toml:"kotlin_args"`
 	JavacArgs        []string `toml:"javac_args"`
@@ -80,12 +86,15 @@ type Module struct {
 	RelDir           string   // path relative to workspace root
 	Type             string   // "library" or "app"
 	Main             string
-	ProjectDeps      []string // internal module IDs (without leading ':')
-	ProjectAPIDeps   []string // internal module IDs exported transitively
-	MavenDeps        []string // resolved group:artifact[:version]
-	MavenAPIDeps     []string // exported Maven coords
-	TestProjectDeps  []string
-	TestMavenDeps    []string
+	ProjectDeps       []string // internal module IDs (without leading ':')
+	ProjectAPIDeps    []string // internal module IDs exported transitively
+	MavenDeps         []string // resolved group:artifact[:version]
+	MavenAPIDeps      []string // exported Maven coords
+	CompileOnlyMaven  []string
+	RuntimeOnlyMaven  []string
+	TestProjectDeps   []string
+	TestMavenDeps     []string
+	Exclude           map[string]bool
 	Plugins          []string
 	KotlinArgs       []string
 	JavacArgs        []string
@@ -328,6 +337,10 @@ func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig) (
 		ResourceDirs:     resDirs,
 		TestSrcDirs:      testSrcDirs,
 		TestResourceDirs: testResDirs,
+		Exclude:          make(map[string]bool),
+	}
+	for _, ex := range mc.Exclude {
+		m.Exclude[ex] = true
 	}
 
 	classifyDep := func(raw string, projOut, mavenOut *[]string) error {
@@ -362,6 +375,18 @@ func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig) (
 			m.MavenDeps = appendUnique(m.MavenDeps, d)
 		} else if resolved, ok := ws.Dependencies[d]; ok {
 			m.MavenDeps = appendUnique(m.MavenDeps, resolved)
+		}
+	}
+	for _, d := range mc.CompileOnlyDeps {
+		var dummy []string
+		if err := classifyDep(d, &dummy, &m.CompileOnlyMaven); err != nil {
+			return nil, err
+		}
+	}
+	for _, d := range mc.RuntimeOnlyDeps {
+		var dummy []string
+		if err := classifyDep(d, &dummy, &m.RuntimeOnlyMaven); err != nil {
+			return nil, err
 		}
 	}
 	allTestDeps := append([]string{}, ws.Defaults.TestDeps...)

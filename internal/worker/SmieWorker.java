@@ -2,8 +2,13 @@ import javax.tools.*;
 import java.io.*;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.net.StandardProtocolFamily;
+import java.net.UnixDomainSocketAddress;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.nio.channels.Channels;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
@@ -43,6 +48,73 @@ public class SmieWorker {
         });
 
         BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        String socketPath = System.getProperty("smie.socket", "");
+        if (!socketPath.isEmpty()) {
+            serveUnixSocket(socketPath, pool, slotLocal);
+            pool.shutdown();
+            return;
+        }
+        handleStream(reader, System.out, pool, slotLocal);
+        pool.shutdown();
+    }
+
+    private static void serveUnixSocket(String socketPath, ExecutorService pool, ThreadLocal<CompilerSlot> slotLocal) throws Exception {
+        Path sock = Paths.get(socketPath);
+        Files.createDirectories(sock.getParent());
+        Files.deleteIfExists(sock);
+        long idleMs = Long.parseLong(System.getProperty("smie.idle.ms", "900000"));
+        long[] lastActive = {System.currentTimeMillis()};
+
+        try (ServerSocketChannel server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
+            server.bind(UnixDomainSocketAddress.of(sock));
+            // Idle watchdog thread
+            Thread watchdog = new Thread(() -> {
+                while (true) {
+                    try {
+                        Thread.sleep(15000);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    if (System.currentTimeMillis() - lastActive[0] > idleMs) {
+                        try {
+                            Files.deleteIfExists(sock);
+                            server.close();
+                        } catch (Exception ignored) {
+                        }
+                        System.exit(0);
+                    }
+                }
+            }, "smie-idle-watchdog");
+            watchdog.setDaemon(true);
+            watchdog.start();
+
+            while (true) {
+                SocketChannel client;
+                try {
+                    client = server.accept();
+                } catch (Exception e) {
+                    break;
+                }
+                lastActive[0] = System.currentTimeMillis();
+                Thread connThread = new Thread(() -> {
+                    try (SocketChannel c = client) {
+                        BufferedReader r = new BufferedReader(new InputStreamReader(Channels.newInputStream(c), StandardCharsets.UTF_8));
+                        PrintStream out = new PrintStream(Channels.newOutputStream(c), true, StandardCharsets.UTF_8);
+                        handleStream(r, out, pool, slotLocal);
+                        lastActive[0] = System.currentTimeMillis();
+                    } catch (Exception ignored) {
+                    }
+                }, "smie-conn");
+                connThread.setDaemon(true);
+                connThread.start();
+            }
+        } finally {
+            Files.deleteIfExists(sock);
+        }
+    }
+
+    private static void handleStream(BufferedReader reader, PrintStream out, ExecutorService pool, ThreadLocal<CompilerSlot> slotLocal) throws IOException {
+        final Object outLock = new Object();
         List<Future<?>> futures = new ArrayList<>();
         String line;
         while ((line = reader.readLine()) != null) {
@@ -79,11 +151,11 @@ public class SmieWorker {
                         ok = compileJava(javaFiles, classpath, javaArgs, outDir, jvmTarget, diags);
                     }
 
-                    emitResponse(id, ok, diags, null);
+                    emitResponse(out, outLock, id, ok, diags, null);
                 } catch (Throwable t) {
                     StringWriter sw = new StringWriter();
                     t.printStackTrace(new PrintWriter(sw));
-                    emitResponse(id, false, Collections.emptyList(), sw.toString());
+                    emitResponse(out, outLock, id, false, Collections.emptyList(), sw.toString());
                 }
             }));
         }
@@ -94,7 +166,6 @@ public class SmieWorker {
             } catch (Exception ignored) {
             }
         }
-        pool.shutdown();
     }
 
     private static boolean compileJava(
@@ -278,7 +349,7 @@ public class SmieWorker {
         }
     }
 
-    private static void emitResponse(String id, boolean ok, List<Diag> diags, String error) {
+    private static void emitResponse(PrintStream out, Object lock, String id, boolean ok, List<Diag> diags, String error) {
         StringBuilder sb = new StringBuilder();
         sb.append("{\"id\":\"").append(esc(id)).append("\",\"ok\":").append(ok);
         if (error != null) {
@@ -295,9 +366,9 @@ public class SmieWorker {
             sb.append(",\"message\":\"").append(esc(d.message)).append("\"}");
         }
         sb.append("]}");
-        synchronized (STDOUT_LOCK) {
-            System.out.println(sb.toString());
-            System.out.flush();
+        synchronized (lock) {
+            out.println(sb.toString());
+            out.flush();
         }
     }
 

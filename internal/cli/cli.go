@@ -17,7 +17,7 @@ import (
 	"github.com/beint-no/smie/internal/runner"
 )
 
-var Version = "1.0.0"
+var Version = "2.0.0"
 
 func Run(args []string) int {
 	if len(args) == 0 {

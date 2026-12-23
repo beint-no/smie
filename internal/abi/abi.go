@@ -201,7 +201,7 @@ func hashClassABI(w io.Writer, data []byte) error {
 		attrCount := int(binary.BigEndian.Uint16(data[pos+6 : pos+8]))
 		pos += 8
 
-		var sig string
+		var sig, constVal string
 		for a := 0; a < attrCount; a++ {
 			if pos+6 > len(data) {
 				return io.ErrUnexpectedEOF
@@ -214,11 +214,16 @@ func hashClassABI(w io.Writer, data []byte) error {
 			}
 			if aName == "Signature" && aLen == 2 {
 				sig = cpName(binary.BigEndian.Uint16(data[pos : pos+2]))
+			} else if aName == "ConstantValue" && aLen == 2 {
+				idx := binary.BigEndian.Uint16(data[pos : pos+2])
+				if int(idx) < len(cp) {
+					constVal = cp[idx].utf8 + hex.EncodeToString(cp[idx].raw)
+				}
 			}
 			pos += aLen
 		}
 		if fAccess&accPrivate == 0 {
-			fields = append(fields, fName+":"+fDesc+":"+sig)
+			fields = append(fields, fName+":"+fDesc+":"+sig+":"+constVal)
 		}
 	}
 	sort.Strings(fields)

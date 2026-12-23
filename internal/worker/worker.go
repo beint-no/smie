@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/beint-no/smie/internal/maven"
@@ -62,6 +64,7 @@ type Pool struct {
 	mu      sync.Mutex
 	started bool
 	cmd     *exec.Cmd
+	conn    net.Conn
 	stdin   io.WriteCloser
 	pending map[string]chan CompileResponse
 	seq     atomic.Int64
@@ -107,20 +110,31 @@ func (p *Pool) ensureStarted() error {
 	sort.Strings(cpPaths)
 
 	javaBin := findJavaTool("java")
-	args := []string{
-		"-Xmx2g",
+	baseArgs := []string{
+		"-Xmx1536m",
 		"-XX:+UseParallelGC",
 		"-XX:TieredStopAtLevel=1",
 	}
 	if supportsUnsafeAllow(javaBin) {
-		args = append(args, "--sun-misc-unsafe-memory-access=allow")
+		baseArgs = append(baseArgs, "--sun-misc-unsafe-memory-access=allow")
 	}
-	args = append(args, "-Dsmie.compiler.cp="+strings.Join(cpPaths, string(os.PathListSeparator)))
+	baseArgs = append(baseArgs, "-Dsmie.compiler.cp="+strings.Join(cpPaths, string(os.PathListSeparator)))
 	if p.jobs > 0 {
-		args = append(args, "-Dsmie.jobs="+strconv.Itoa(p.jobs))
+		baseArgs = append(baseArgs, "-Dsmie.jobs="+strconv.Itoa(p.jobs))
 	}
-	args = append(args, "-cp", workerDir, "SmieWorker")
 
+	// Try shared stateless Unix-socket worker unless SMIE_NO_DAEMON=1
+	if os.Getenv("SMIE_NO_DAEMON") != "1" {
+		sockPath := SocketPath(p.kotlinVersion)
+		if conn, ok := connectOrStartSocketWorker(javaBin, baseArgs, workerDir, sockPath); ok {
+			p.conn = conn
+			p.stdin = conn
+			go p.readLoop(conn)
+			return nil
+		}
+	}
+
+	args := append(append([]string{}, baseArgs...), "-cp", workerDir, "SmieWorker")
 	cmd := exec.Command(javaBin, args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -144,6 +158,50 @@ func (p *Pool) ensureStarted() error {
 
 	go p.readLoop(stdout)
 	return nil
+}
+
+func SocketPath(kotlinVer string) string {
+	h := sha256.Sum256([]byte(maven.SmieHome() + ":" + kotlinVer))
+	return fmt.Sprintf("/tmp/smie-%d-%s.sock", os.Getuid(), hex.EncodeToString(h[:6]))
+}
+
+func connectOrStartSocketWorker(javaBin string, baseArgs []string, workerDir, sockPath string) (net.Conn, bool) {
+	if conn, err := net.DialTimeout("unix", sockPath, 150*time.Millisecond); err == nil {
+		return conn, true
+	}
+
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
+		return nil, false
+	}
+	args := append([]string{}, baseArgs...)
+	args = append(args, "-Dsmie.socket="+sockPath, "-cp", workerDir, "SmieWorker")
+	cmd := exec.Command(javaBin, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	devNull, _ := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if devNull != nil {
+		cmd.Stdin = devNull
+		cmd.Stdout = devNull
+		cmd.Stderr = devNull
+	}
+	if err := cmd.Start(); err != nil {
+		if devNull != nil {
+			devNull.Close()
+		}
+		return nil, false
+	}
+	if devNull != nil {
+		devNull.Close()
+	}
+	_ = cmd.Process.Release()
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if conn, err := net.DialTimeout("unix", sockPath, 100*time.Millisecond); err == nil {
+			return conn, true
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return nil, false
 }
 
 func (p *Pool) readLoop(r io.Reader) {
@@ -200,14 +258,22 @@ func (p *Pool) Compile(req CompileRequest) (CompileResponse, error) {
 
 func (p *Pool) Close() error {
 	p.mu.Lock()
-	if !p.started || p.cmd == nil {
+	if !p.started {
 		p.mu.Unlock()
 		return nil
 	}
+	conn := p.conn
 	stdin := p.stdin
 	cmd := p.cmd
 	p.mu.Unlock()
 
+	if conn != nil {
+		_, _ = conn.Write([]byte("{\"op\":\"shutdown\"}\n"))
+		return conn.Close()
+	}
+	if cmd == nil {
+		return nil
+	}
 	_, _ = stdin.Write([]byte("{\"op\":\"shutdown\"}\n"))
 	_ = stdin.Close()
 	return cmd.Wait()
@@ -282,7 +348,7 @@ func PackageJar(outJar, classesDir string, resourceDirs []string, mainClass stri
 	seen["META-INF/MANIFEST.MF"] = true
 	hdr := &zip.FileHeader{
 		Name:     "META-INF/MANIFEST.MF",
-		Method:   zip.Deflate,
+		Method:   zip.Store,
 		Modified: fixedTime,
 	}
 	mw, err := zw.CreateHeader(hdr)
@@ -326,7 +392,7 @@ func PackageJar(outJar, classesDir string, resourceDirs []string, mainClass stri
 			seen[zipName] = true
 			fh := &zip.FileHeader{
 				Name:     zipName,
-				Method:   zip.Deflate,
+				Method:   zip.Store,
 				Modified: fixedTime,
 			}
 			w, err := zw.CreateHeader(fh)
