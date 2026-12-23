@@ -12,7 +12,6 @@ import (
 
 	"github.com/beint-no/smie/internal/cache"
 	"github.com/beint-no/smie/internal/config"
-	"github.com/beint-no/smie/internal/maven"
 	"github.com/beint-no/smie/internal/worker"
 )
 
@@ -33,7 +32,7 @@ func RunModuleKSP(
 	routeKey string,
 	abiInputs string,
 	mavenKey string,
-	deps *maven.Resolution,
+	tool Tool,
 	store *cache.Store,
 	sc *cache.StatCache,
 	pool *worker.Pool,
@@ -53,11 +52,11 @@ func RunModuleKSP(
 	outRes := filepath.Join(kspBase, "resources")
 
 	// 1. Collect processor JARs & KSP2 runtime JARs
-	kspRuntimeCp, kspRuntimeHash, err := toolClasspath(deps, kspTool(proj))
+	kspRuntimeCp, kspRuntimeHash, err := tool(kspTool(proj))
 	if err != nil {
 		return nil, nil, err
 	}
-	procCp, procHash, err := toolClasspath(deps, processorTool(proj, m))
+	procCp, procHash, err := tool(processorTool(proj, m))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -188,6 +187,22 @@ func RunModuleKSP(
 		for k, v := range m.KSP.Args {
 			procOpts[k] = v
 		}
+		for _, in := range m.KSP.Inputs {
+			path := proj.Path(m, in)
+			info, err := os.Stat(path)
+			if err != nil {
+				return nil, nil, fmt.Errorf("module %s: ksp input: %w", m.ID, err)
+			}
+			hash := sc.HashFile
+			if info.IsDir() {
+				hash, watchedDirs = sc.HashDir, append(watchedDirs, path)
+			} else {
+				watchedFiles = append(watchedFiles, path)
+			}
+			if extraInputHashes["ksp:"+in], err = hash(path); err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 
 	// 3. Collect all source files for KSP2 cache key
@@ -274,6 +289,11 @@ func RunModuleKSP(
 		existingKtRoots = []string{filepath.Join(tmp, "empty")}
 	}
 
+	if hasGeneric { // only now, so that the cache key does not depend on where the checkout is
+		for k := range m.KSP.Args {
+			procOpts[k] = strings.NewReplacer("$ROOT", proj.RootDir, "$MODULE", m.Dir).Replace(procOpts[k])
+		}
+	}
 	langVer := kotlinLangVersion(proj.Kotlin)
 	resp, err := pool.RunKSP(worker.KSPRequest{
 		KSPRuntimeCp:      kspRuntimeCp,

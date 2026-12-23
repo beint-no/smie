@@ -2,6 +2,7 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"encoding/xml"
@@ -28,6 +29,8 @@ const testTimeout = 30 * time.Minute
 type TestOptions struct {
 	Targets []string
 	Filter  string
+	Main    string   // run this main class from the test sources instead of the tests
+	Args    []string // its arguments
 	Jobs    int
 	NoCache bool
 	Lock    maven.LockMode
@@ -188,6 +191,10 @@ func RunTests(proj *config.Project, opts TestOptions) (*TestSuiteResult, error) 
 	return suite, nil
 }
 
+func (s *suiteRun) tool(roots []string) ([]string, string, error) {
+	return graph.ToolPath(s.proj, s.build.Modules, &s.modulesM, s.build.Deps, roots)
+}
+
 func (s *suiteRun) module(tm testModule, res *ModuleTestResult) error {
 	// In "test" mode the keys of project dependencies cover their full content, not only what is visible to a
 	// compiler, so an edit inside a method body runs the tests that may exercise it.
@@ -195,13 +202,36 @@ func (s *suiteRun) module(tm testModule, res *ModuleTestResult) error {
 	if err != nil {
 		return err
 	}
-	compiler, err := graph.ModuleCompilerInputs(s.proj, tm.Module, s.build.Deps)
+	compiler, err := graph.ModuleCompilerInputs(s.proj, tm.Module, s.build.Deps, s.tool)
 	if err != nil {
 		return err
 	}
 	files := append(append(append([]string{}, tm.kotlin...), tm.java...), tm.resources...)
+	runs, err := json.Marshal(tm.TestRuns)
+	if err != nil {
+		return err
+	}
+	inputs := ""
+	for _, in := range tm.TestInputs {
+		path := s.proj.Path(tm.Module, in)
+		info, err := os.Stat(path)
+		if err != nil {
+			return fmt.Errorf("test input: %w", err)
+		}
+		hash := s.hashes.HashFile
+		if info.IsDir() {
+			hash = s.hashes.HashDir
+		}
+		sum, err := hash(path)
+		if err != nil {
+			return err
+		}
+		inputs += in + "=" + sum + "\n"
+	}
 	key, err := s.hashes.ComputeKeyFast(map[string]string{
 		"step":         "test",
+		"runs":         string(runs),
+		"inputs":       inputs,
 		"module":       tm.ID,
 		"projects":     projectKey,
 		"maven":        mavenKey,
@@ -217,7 +247,7 @@ func (s *suiteRun) module(tm testModule, res *ModuleTestResult) error {
 	if err != nil {
 		return err
 	}
-	if !s.opts.NoCache {
+	if !s.opts.NoCache && s.opts.Main == "" {
 		if raw, hit := s.store.GetResult(key); hit {
 			var sum testSummary
 			if json.Unmarshal(raw, &sum) == nil {
@@ -264,6 +294,15 @@ func (s *suiteRun) module(tm testModule, res *ModuleTestResult) error {
 		}
 	}
 
+	if s.opts.Main != "" {
+		args := append([]string{"--enable-preview", "--enable-native-access=ALL-UNNAMED"}, tm.TestJVMArgs...)
+		args = append(args, "-cp", strings.Join(append([]string{classes}, jars...), string(os.PathListSeparator)), s.opts.Main)
+		cmd := exec.Command(s.jdk.Tool("java"), append(args, s.opts.Args...)...)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr, cmd.Dir = os.Stdin, os.Stdout, os.Stderr, s.workingDir(tm)
+		res.Status = "passed"
+		return cmd.Run()
+	}
+
 	reports := filepath.Join(s.proj.RootDir, ".smie", "test-reports", strings.ReplaceAll(tm.ID, ":", "__"))
 	if err := errors.Join(os.RemoveAll(reports), os.MkdirAll(reports, 0o755)); err != nil {
 		return err
@@ -271,52 +310,33 @@ func (s *suiteRun) module(tm testModule, res *ModuleTestResult) error {
 	// Everything is on the application class path, as in production and under Gradle. JUnit's launcher comes last, so
 	// the versions the module itself asks for win.
 	cp := append(append([]string{classes}, jars...), junitJar)
-	args := []string{"-Xmx1g", "--enable-preview", "--enable-native-access=ALL-UNNAMED", "--illegal-native-access=deny"}
-	args = append(args, tm.TestJVMArgs...)
-	args = append(args,
-		"-cp", strings.Join(cp, string(os.PathListSeparator)),
-		"org.junit.platform.console.ConsoleLauncher", "execute",
-		"--scan-class-path", classes,
-		"--reports-dir", reports,
-		"--details", "none", "--disable-banner", "--disable-ansi-colors",
-	)
-	if s.opts.Filter != "" {
-		args = append(args, "--include-classname", s.opts.Filter)
-	} else {
-		args = append(args, "--include-classname", ".*") // the default only finds classes named *Test
+	own := config.TestRun{}
+	for _, r := range tm.TestRuns {
+		if r.Main == "" {
+			own.Name += "|" + r.Classes // the default run leaves these to their own
+		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, s.jdk.Tool("java"), args...)
-	cmd.Dir = tm.Dir
-	if tm.TestWorkingDir == "root" {
-		cmd.Dir = s.proj.RootDir
-	}
-	res.OutputFile = filepath.Join(reports, "output.txt")
-	output, err := os.Create(res.OutputFile)
-	if err != nil {
-		return err
-	}
-	cmd.Stdout, cmd.Stderr = output, output
-	runErr := errors.Join(cmd.Run(), output.Close())
-
-	if err := readReports(tm.ID, reports, res); err != nil {
-		return err
+	for i, r := range append([]config.TestRun{own}, tm.TestRuns...) {
+		dir := reports
+		if i > 0 {
+			if r.Main != "" && s.opts.Filter != "" {
+				continue
+			}
+			dir = filepath.Join(reports, r.Name)
+		}
+		if err := s.run(tm, r, i == 0, classes, cp, dir, res); err != nil {
+			return err
+		}
 	}
 	switch {
-	case ctx.Err() != nil:
-		return fmt.Errorf("the tests did not finish within %s, see %s", testTimeout, res.OutputFile)
 	case res.Failed > 0:
 		res.Status = "failed"
 		return nil
-	case runErr != nil && s.opts.Filter != "" && res.Passed+res.Skipped == 0:
-		res.Status = "passed" // no class in this module matches the filter
-		return nil
-	case runErr != nil:
-		out, _ := os.ReadFile(res.OutputFile)
-		return fmt.Errorf("%w\n%s", runErr, tail(string(out), 40))
 	case res.Passed+res.Skipped == 0 && s.opts.Filter == "":
 		return errors.New("there are test sources, but JUnit found no tests in them")
+	case res.Passed+res.Skipped == 0:
+		res.Status = "passed" // no class in this module matches the filter
+		return nil
 	}
 	res.Status = "passed"
 	if err := s.hashes.CheckUnchanged(files); err != nil {
@@ -332,6 +352,78 @@ func (s *suiteRun) module(tm testModule, res *ModuleTestResult) error {
 	return s.store.PutResult(key, raw)
 }
 
+func (s *suiteRun) workingDir(tm testModule) string {
+	if tm.TestWorkingDir == "root" {
+		return s.proj.RootDir
+	}
+	return tm.Dir
+}
+
+// run starts one JVM with tests and adds their results to res.
+func (s *suiteRun) run(tm testModule, r config.TestRun, first bool, classes string, cp []string, reports string, res *ModuleTestResult) error {
+	if err := os.MkdirAll(reports, 0o755); err != nil {
+		return err
+	}
+	args := []string{"-Xmx1g", "--enable-preview", "--enable-native-access=ALL-UNNAMED", "--illegal-native-access=deny"}
+	args = append(append(args, tm.TestJVMArgs...), r.JVMArgs...)
+	args = append(args, "-cp", strings.Join(cp, string(os.PathListSeparator)))
+	if r.Main != "" {
+		args = append(args, r.Main)
+	} else {
+		include := ".*" // the default only finds classes named *Test
+		if s.opts.Filter != "" {
+			include = s.opts.Filter
+		}
+		args = append(args,
+			"org.junit.platform.console.ConsoleLauncher", "execute",
+			"--scan-class-path", classes,
+			"--reports-dir", reports,
+			"--details", "none", "--disable-banner", "--disable-ansi-colors",
+		)
+		if !first {
+			include = "(?=(?:" + include + ")$)(?:" + r.Classes + ")"
+		} else if others := strings.TrimPrefix(r.Name, "|"); others != "" {
+			args = append(args, "--exclude-classname", others)
+		}
+		args = append(args, "--include-classname", include)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, s.jdk.Tool("java"), args...)
+	cmd.Dir = s.workingDir(tm)
+	cmd.Env = os.Environ()
+	for k, v := range r.Env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	res.OutputFile = filepath.Join(reports, "output.txt")
+	output, err := os.Create(res.OutputFile)
+	if err != nil {
+		return err
+	}
+	cmd.Stdout, cmd.Stderr = output, output
+	runErr := errors.Join(cmd.Run(), output.Close())
+
+	before := *res
+	if r.Main == "" {
+		if err := readReports(tm.ID, reports, res); err != nil {
+			return err
+		}
+	} else if runErr == nil {
+		res.Passed++
+	}
+	found := res.Passed+res.Skipped+res.Failed > before.Passed+before.Skipped+before.Failed
+	switch {
+	case ctx.Err() != nil:
+		return fmt.Errorf("the tests did not finish within %s, see %s", testTimeout, res.OutputFile)
+	case runErr == nil || res.Failed > before.Failed:
+		return nil
+	case r.Main == "" && !found && (s.opts.Filter != "" || first && len(tm.TestRuns) > 0):
+		return nil // JUnit fails when it finds nothing
+	}
+	out, _ := os.ReadFile(res.OutputFile)
+	return fmt.Errorf("%w\n%s", runErr, tail(string(out), 40))
+}
+
 func tail(s string, lines int) string {
 	all := strings.Split(strings.TrimSpace(s), "\n")
 	return strings.Join(all[max(0, len(all)-lines):], "\n")
@@ -339,7 +431,7 @@ func tail(s string, lines int) string {
 
 // RunMain builds a module and replaces this process with its main class, using the same class path, JVM arguments and
 // environment as dev-launch. Signals and the exit code therefore belong to the application.
-func RunMain(proj *config.Project, moduleID string, args []string, jobs int) error {
+func RunMain(proj *config.Project, moduleID, mainClass string, args []string, jobs int) error {
 	moduleID = strings.TrimPrefix(moduleID, ":")
 	if moduleID == "" {
 		var runnable []string
@@ -357,7 +449,8 @@ func RunMain(proj *config.Project, moduleID string, args []string, jobs int) err
 	if !ok {
 		return fmt.Errorf("unknown module %q", moduleID)
 	}
-	if m.Main == "" {
+	m.LaunchMain = cmp.Or(mainClass, m.LaunchMain)
+	if m.LaunchMain == "" {
 		return fmt.Errorf("module %q has no main class in smie.toml", moduleID)
 	}
 	build, err := graph.Build(proj, graph.BuildOptions{Targets: []string{moduleID}, Jobs: jobs, WriteDevLaunch: true})

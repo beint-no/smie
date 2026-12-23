@@ -1,6 +1,7 @@
 # Smie
 
-A build tool for Kotlin and Java applications on JDK 27. It replaces Gradle in ReAI, Utin and Eteo.
+A build tool for Kotlin and Java applications and libraries on JDK 27. It replaces Gradle: Eteo is built with it, and
+ReAI, Utin and our libraries are next.
 
 Smie knows our stack (Kotlin, KSP, Vev, Thim, Riss, Pgway, Spring Boot), so an application needs no plugins and no build
 logic. Each module has a `smie.toml` with its dependencies and little else.
@@ -17,6 +18,8 @@ smie run web-app        # start an application with its [dev] settings
 smie dist               # layers for a container image in .smie/dist/<module>/
 smie lock               # update smie.lock after changing dependencies
 smie explain core       # why a module was rebuilt
+smie outdated           # newer versions of what smie.toml names
+smie idea               # IntelliJ IDEA project files; run it again after changing smie.toml
 ```
 
 Every command takes `--json`. Use `--locked` in CI and deployments: it fails when `smie.lock` is out of date.
@@ -59,9 +62,54 @@ KEY_PEM = "@$ROOT/dev-credentials/key.pem"   # the content of the file
 ```
 
 Unknown keys are errors. `api_deps`, `compile_only`, `runtime_only`, `test_deps` and `test_runtime_only` work as in Gradle.
+Kotlin's own libraries need no version; they follow the compiler.
+
+Modules can also say how they differ from the usual layout:
+
+```toml
+annotation_processors = [":processor"]       # a module of this workspace, or a coordinate. [ksp] and generators too
+test_inputs = ["../fixtures"]                # files outside the module that its tests read
+
+[resource_paths]                             # put files at another path in the JAR
+"../native/dist/macos" = "com/example/natives/macos"
+
+[[test_runs]]                                # tests that need a JVM of their own
+name = "without-library"
+classes = ".*MissingLibraryTest"
+env = { LIBRARY = "/missing" }
+
+[[test_runs]]
+name = "smoke"
+main = "com.example.SmokeTest"               # a main class instead of JUnit
+```
+
+A JMH benchmark is a module with `main = "org.openjdk.jmh.Main"` and JMH's annotation processor. Start it with
+`smie run benchmarks -- -f 1`.
 
 To try a local library checkout in an application, use `--override no.beint.vev=../vev`, or an `[overrides]` table in
 `smie.local.toml`, which Git should ignore.
+
+## Libraries
+
+```toml
+# smie.toml in the workspace
+[publish]
+modules = ["core", "spring"]
+name = "Shop"
+description = "A shop"
+url = "https://github.com/example/shop"
+```
+
+A module overrides `name` and `description`, and adds `licenses` and `source_paths`, in its own `[publish]`.
+
+- `smie bundle` runs every check and test and packs JARs, sources, Javadoc and POMs into `.smie/bundle/`.
+- `smie publish` does the same, signs with GnuPG and releases on Maven Central. It needs a clean checkout with the tag
+  `v<version>`, and `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD`, `SIGNING_KEY` and `SIGNING_KEY_PASSWORD` in the
+  environment. A release cannot be taken back.
+- `smie publish --local` installs in `~/.m2/repository`, for projects that build with Maven or Gradle.
+
+Smie publishes no Gradle module metadata. A library with one artifact per platform is used by naming the artifact, such as
+`no.beint.glimt:jpeg-macos-arm64`.
 
 ## Container image
 
@@ -98,10 +146,9 @@ A check that finds nothing to look at fails.
 ## What Smie does not do
 
 - Android apps.
-- Gradle plugins, and tests that start Gradle.
-- JMH benchmarks, native library bundles and other custom build steps in our libraries.
+- Gradle plugins, and tests that start Gradle. Vev, Thim, Riss and Pgway can drop theirs once no application uses them.
 
-These stay on Gradle. `smie import-gradle` lists them for a project.
+These stay on Gradle. `smie import-gradle` lists what it could not convert.
 
 ## Speed
 

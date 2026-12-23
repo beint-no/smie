@@ -20,7 +20,7 @@ func TestJarsHaveDirectoryEntries(t *testing.T) {
 		}
 	}
 	jar := filepath.Join(dir, "x.jar")
-	if err := PackageJar(jar, nil, []string{res}, nil, nil, ""); err != nil {
+	if err := PackageJar(jar, nil, []string{res}, nil, nil, JarOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	zr, err := zip.OpenReader(jar)

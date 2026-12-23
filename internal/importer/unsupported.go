@@ -12,6 +12,14 @@ var (
 	reTaskCall   = regexp.MustCompile(`(?m)^\s*(?:val\s+\w+\s*=\s*|val\s+\w+\s+by\s+)?(tasks\.(?:register|named|withType)(?:<[^>]*>)?\([^)]*\)|tasks\.\w+(?:\s*\{|\.)|sourceSets[.{ ]|configurations\.\w+\(|jmh\s*\{|mavenPublishing\s*\{)`)
 )
 
+var reSetCall = regexp.MustCompile(`(?m)^\s*(\w+)\.(?:set|addAll|put|putAll)\(`)
+
+// The settings of Vev's tasks the importer reads.
+var vevSettings = map[string]bool{
+	"packageName": true, "className": true, "migrations": true, "ignoredTables": true, "schemas": true,
+	"packagePrefixes": true, "tenantBinders": true, "classes": true, "manifests": true, "report": true,
+}
+
 // Plugins whose work Smie does itself.
 var knownPlugins = map[string]bool{
 	"java": true, "java-library": true, "base": true, "jvm": true, "plugin.spring": true,
@@ -94,6 +102,16 @@ func unsupported(file, text string) []string {
 			case reProjDep.MatchString(line), reLibDep.MatchString(line), reStrDep.MatchString(line), reAddDep.MatchString(line):
 			default:
 				add("dependency %s", line)
+			}
+		}
+	}
+
+	for _, task := range []string{"generateVev", "verifyVevTableUsage", "verifyVevCallGraph", "verifyVevUsage"} {
+		for _, block := range []string{extractBlock(text, task), extractNamedTaskBlock(text, task)} {
+			for _, m := range reSetCall.FindAllStringSubmatch(block, -1) {
+				if !vevSettings[m[1]] {
+					add("%s setting %s", task, m[1])
+				}
 			}
 		}
 	}

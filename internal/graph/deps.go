@@ -1,10 +1,14 @@
 package graph
 
 import (
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/beint-no/smie/internal/config"
+	"github.com/beint-no/smie/internal/generators"
 	"github.com/beint-no/smie/internal/maven"
 )
 
@@ -81,7 +85,8 @@ func stdlib(proj *config.Project) string {
 func WorkspaceRequest(proj *config.Project) maven.Request {
 	req := maven.Request{Main: []string{stdlib(proj)}, BOMs: proj.BOMs}
 	tool := func(roots []string) {
-		if len(roots) > 0 {
+		// The dependencies of processors and generators in this workspace are resolved with their modules.
+		if roots = slices.DeleteFunc(slices.Clone(roots), isModule); len(roots) > 0 {
 			req.Tools = append(req.Tools, roots)
 		}
 	}
@@ -121,6 +126,26 @@ func WorkspaceRequest(proj *config.Project) maven.Request {
 	return req
 }
 
+// NamedVersions returns every dependency smie.toml gives a version, including the tools.
+func NamedVersions(proj *config.Project) []maven.Coord {
+	req := WorkspaceRequest(proj)
+	seen := map[string]bool{}
+	var out []maven.Coord
+	for _, list := range append([][]string{req.Main, req.Test, req.BOMs}, req.Tools...) {
+		for _, raw := range list {
+			c, err := maven.ParseCoord(raw)
+			follows := c.Group == "org.junit.platform" // the version of JUnit itself
+			if err != nil || c.Version == "" || follows || seen[c.GA()+c.Version] {
+				continue
+			}
+			seen[c.GA()+c.Version] = true
+			out = append(out, c)
+		}
+	}
+	slices.SortFunc(out, func(a, b maven.Coord) int { return strings.Compare(a.GA(), b.GA()) })
+	return out
+}
+
 // CompilerClasspath returns the JARs the worker loads the Kotlin compiler from.
 func CompilerClasspath(proj *config.Project, deps *maven.Resolution) ([]string, error) {
 	cp, _, err := toolClasspath(deps, compilerTool(proj))
@@ -134,6 +159,43 @@ func toolClasspath(deps *maven.Resolution, roots []string) ([]string, string, er
 		return nil, "", err
 	}
 	return artifactPaths(arts), artifactsKey(arts), nil
+}
+
+func isModule(ref string) bool { return strings.HasPrefix(ref, ":") }
+
+// Tool returns the class path of a tool and a fingerprint of its contents. Its roots are coordinates and ":module"s.
+type Tool = func(roots []string) ([]string, string, error)
+
+// ToolPath resolves a Tool's roots.
+func ToolPath(proj *config.Project, results map[string]*ModuleResult, mu *sync.Mutex, deps *maven.Resolution, roots []string) ([]string, string, error) {
+	var paths, keys, external []string
+	for _, r := range roots {
+		if !isModule(r) {
+			external = append(external, r)
+			continue
+		}
+		m := proj.Modules[r[1:]]
+		jars, _, projectKey, mavenKey, err := ComputeClasspath(proj, m, results, mu, deps, "runtime")
+		if err != nil {
+			return nil, "", err
+		}
+		mu.Lock()
+		own := results[m.ID]
+		mu.Unlock()
+		if own == nil || own.CachedJarPath == "" {
+			return nil, "", errorf("module %s has no classes", m.ID)
+		}
+		paths = append(append(paths, own.CachedJarPath), jars...)
+		keys = append(keys, m.ID+"="+own.CacheKey, projectKey, mavenKey)
+	}
+	if len(external) > 0 {
+		cp, key, err := toolClasspath(deps, external)
+		if err != nil {
+			return nil, "", err
+		}
+		paths, keys = append(paths, cp...), append(keys, key)
+	}
+	return paths, strings.Join(keys, ";"), nil
 }
 
 func artifactPaths(arts []*maven.Artifact) []string {
@@ -161,7 +223,7 @@ type CompilerInputs struct {
 	PluginKey    string
 }
 
-func ModuleCompilerInputs(proj *config.Project, m *config.Module, deps *maven.Resolution) (CompilerInputs, error) {
+func ModuleCompilerInputs(proj *config.Project, m *config.Module, deps *maven.Resolution, tool Tool) (CompilerInputs, error) {
 	in := CompilerInputs{KotlinArgs: append([]string{}, m.KotlinArgs...)}
 	for _, p := range m.Plugins {
 		coord, ok := PluginArtifactCoord(p, proj.Kotlin)
@@ -180,7 +242,7 @@ func ModuleCompilerInputs(proj *config.Project, m *config.Module, deps *maven.Re
 	}
 	if len(m.AnnotationProcessors) > 0 {
 		var err error
-		if in.ProcessorCp, in.ProcessorKey, err = toolClasspath(deps, m.AnnotationProcessors); err != nil {
+		if in.ProcessorCp, in.ProcessorKey, err = tool(m.AnnotationProcessors); err != nil {
 			return in, err
 		}
 	}
@@ -203,4 +265,24 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// GeneratedDirs returns the directories the last build generated sources and resources of a module into.
+func GeneratedDirs(proj *config.Project, m *config.Module) (sources, resources []string) {
+	smie := filepath.Join(proj.RootDir, ".smie")
+	sources = []string{
+		filepath.Join(smie, "vev", safeName(m.ID), "src"),
+		filepath.Join(smie, "ksp", safeName(m.ID), "kotlin"),
+		filepath.Join(smie, "ksp", safeName(m.ID), "java"),
+	}
+	resources = []string{filepath.Join(smie, "ksp", safeName(m.ID), "resources")}
+	for i, g := range m.Generators {
+		dir := generators.OutputDir(proj, m, g, i)
+		if g.OutputKind == "resources" {
+			resources = append(resources, dir)
+		} else {
+			sources = append(sources, dir)
+		}
+	}
+	return sources, resources
 }

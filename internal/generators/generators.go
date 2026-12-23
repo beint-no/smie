@@ -14,7 +14,6 @@ import (
 
 	"github.com/beint-no/smie/internal/cache"
 	"github.com/beint-no/smie/internal/config"
-	"github.com/beint-no/smie/internal/maven"
 	"github.com/beint-no/smie/internal/worker"
 	"gopkg.in/yaml.v3"
 )
@@ -30,7 +29,7 @@ var embeddedGraphqlDocumentJava string
 func RunAll(
 	proj *config.Project,
 	m *config.Module,
-	deps *maven.Resolution,
+	tool func(roots []string) (classpath []string, key string, err error),
 	store *cache.Store,
 	sc *cache.StatCache,
 	pool *worker.Pool,
@@ -40,21 +39,19 @@ func RunAll(
 		return nil, nil, nil, nil
 	}
 
-	safeMod := strings.ReplaceAll(m.ID, ":", "__")
 	for idx, gen := range m.Generators {
-		genName := gen.Name
-		if genName == "" {
-			genName = fmt.Sprintf("gen_%d_%s", idx, gen.Kind)
-		}
-		outDir := gen.OutputDir
-		if outDir == "" {
-			outDir = filepath.Join(proj.RootDir, ".smie", "generated", safeMod, genName)
-		} else if !filepath.IsAbs(outDir) {
-			outDir = filepath.Join(m.Dir, outDir)
-		}
+		genName := name(gen, idx)
+		outDir := OutputDir(proj, m, gen, idx)
 
 		// Hash all inputs (files or directories)
-		inputHash, err := hashGeneratorInputs(proj, m, gen, deps, sc)
+		var toolCp []string
+		toolKey := ""
+		if len(gen.ClasspathDeps) > 0 {
+			if toolCp, toolKey, err = tool(gen.ToolRoots(proj)); err != nil {
+				return nil, nil, nil, fmt.Errorf("generator %s (%s): %w", genName, m.ID, err)
+			}
+		}
+		inputHash, err := hashGeneratorInputs(proj, m, gen, toolKey, sc)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("generator %s (%s): %w", genName, m.ID, err)
 		}
@@ -84,7 +81,7 @@ func RunAll(
 					return nil, nil, nil, fmt.Errorf("generator %s (%s): %w", genName, m.ID, err)
 				}
 			case "java-exec":
-				if err := runJavaExec(proj, m, gen, tmp, deps, pool); err != nil {
+				if err := runJavaExec(proj, m, gen, tmp, toolCp, pool); err != nil {
 					return nil, nil, nil, fmt.Errorf("generator %s (%s): %w", genName, m.ID, err)
 				}
 			case "exec":
@@ -138,7 +135,7 @@ func hashGeneratorInputs(
 	proj *config.Project,
 	m *config.Module,
 	gen config.GeneratorConfig,
-	deps *maven.Resolution,
+	toolKey string,
 	sc *cache.StatCache,
 ) (string, error) {
 	h := cache.NewKey()
@@ -146,15 +143,7 @@ func hashGeneratorInputs(
 	for _, a := range gen.Args {
 		h.Write([]byte("arg:" + a + "\n"))
 	}
-	if len(gen.ClasspathDeps) > 0 {
-		arts, err := deps.ToolClasspath(gen.ToolRoots(proj)...)
-		if err != nil {
-			return "", err
-		}
-		for _, a := range arts {
-			h.Write([]byte("cp:" + a.Coord.String() + "=" + a.SHA256 + "\n"))
-		}
-	}
+	h.Write([]byte("cp:" + toolKey + "\n"))
 	for _, in := range declaredInputs(gen) {
 		abs := proj.Path(m, in)
 		info, err := os.Stat(abs)
@@ -384,17 +373,9 @@ func runJavaExec(
 	m *config.Module,
 	gen config.GeneratorConfig,
 	outDir string,
-	deps *maven.Resolution,
+	cp []string,
 	pool *worker.Pool,
 ) error {
-	var cp []string
-	arts, err := deps.ToolClasspath(gen.ToolRoots(proj)...)
-	if err != nil {
-		return err
-	}
-	for _, a := range arts {
-		cp = append(cp, a.Path)
-	}
 	args := make([]string, len(gen.Args))
 	for i, a := range gen.Args {
 		args[i] = expandVars(proj, m, outDir, a)
@@ -561,3 +542,21 @@ public class SmieGraphqlMain {
     }
 }
 `
+
+func name(gen config.GeneratorConfig, idx int) string {
+	if gen.Name == "" {
+		return fmt.Sprintf("gen_%d_%s", idx, gen.Kind)
+	}
+	return gen.Name
+}
+
+// OutputDir is where the module's generator with the given index writes.
+func OutputDir(proj *config.Project, m *config.Module, gen config.GeneratorConfig, idx int) string {
+	switch {
+	case gen.OutputDir == "":
+		return filepath.Join(proj.RootDir, ".smie", "generated", strings.ReplaceAll(m.ID, ":", "__"), name(gen, idx))
+	case filepath.IsAbs(gen.OutputDir):
+		return gen.OutputDir
+	}
+	return filepath.Join(m.Dir, gen.OutputDir)
+}

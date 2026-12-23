@@ -51,8 +51,11 @@ type WorkspaceConfig struct {
 	SrcDirs              []string          `toml:"src_dirs"`
 	ResourceDirs         []string          `toml:"resource_dirs"`
 	ResourceExcludes     []string          `toml:"resource_excludes"`
+	ResourcePaths        map[string]string `toml:"resource_paths"` // files or directories to put at another path in the JAR
 	TestSrcDirs          []string          `toml:"test_src_dirs"`
 	TestResourceDirs     []string          `toml:"test_resource_dirs"`
+	TestInputs           []string          `toml:"test_inputs"` // other files and directories the tests read
+	TestRuns             []TestRun         `toml:"test_runs"`
 	Vev                  *VevConfig        `toml:"vev"`
 	Thim                 *ThimConfig       `toml:"thim"`
 	Riss                 *RissConfig       `toml:"riss"`
@@ -180,15 +183,19 @@ type RissConfig struct {
 	LintBaseline             string            `toml:"lint_baseline"`
 }
 
+// PublishConfig says which modules are libraries for others and describes them on Maven Central.
 type PublishConfig struct {
-	Name           string `toml:"name"`
-	Description    string `toml:"description"`
-	URL            string `toml:"url"`
-	License        string `toml:"license"`
-	LicenseURL     string `toml:"license_url"`
-	SCMURL         string `toml:"scm_url"`
-	DeveloperName  string `toml:"developer_name"`
-	DeveloperEmail string `toml:"developer_email"`
+	Modules     []string `toml:"modules"` // in the workspace only
+	Name        string   `toml:"name"`    // the workspace's name is followed by the module's, a module's own name is not
+	Description string   `toml:"description"`
+	URL         string   `toml:"url"` // the GitHub repository; source links and the developer follow from it
+	Developer   string   `toml:"developer"`
+
+	// Licences by name, with the address of their text. The default is Apache-2.0.
+	Licenses map[string]string `toml:"licenses"`
+
+	// Extra files for the module's sources JAR, for example the native code a bundled library was built from.
+	SourcePaths map[string]string `toml:"source_paths"`
 }
 
 type PgwayConfig struct {
@@ -203,8 +210,9 @@ type PgwayConfig struct {
 }
 
 type KSPConfig struct {
-	Processors []string          `toml:"processors"`
-	Args       map[string]string `toml:"args"`
+	Processors []string          `toml:"processors"` // coordinates, or ":module" for a processor in this workspace
+	Args       map[string]string `toml:"args"`       // "$ROOT" is the workspace and "$MODULE" the module directory
+	Inputs     []string          `toml:"inputs"`     // files and directories the processors read besides the sources
 }
 
 type SpringBootConfig struct {
@@ -239,6 +247,15 @@ type GeneratorConfig struct {
 	DependsOnModules []string `toml:"depends_on_modules"`
 }
 
+// TestRun runs some of a module's tests in a JVM of their own, or a main class from the test sources.
+type TestRun struct {
+	Name    string            `toml:"name"`
+	Classes string            `toml:"classes"` // regular expression for the test classes, which then leave the default run
+	Main    string            `toml:"main"`    // a main class that exits with an error code on failure
+	Env     map[string]string `toml:"env"`
+	JVMArgs []string          `toml:"jvm_args"`
+}
+
 type CheckConfig struct {
 	Name   string            `toml:"name"`
 	Kind   string            `toml:"kind"` // "image-resources", "agents-api-links", "conventions", "module-deps", "exec"
@@ -269,8 +286,11 @@ type ModuleConfig struct {
 	SrcDirs              []string          `toml:"src_dirs"`
 	ResourceDirs         []string          `toml:"resource_dirs"`
 	ResourceExcludes     []string          `toml:"resource_excludes"`
+	ResourcePaths        map[string]string `toml:"resource_paths"` // files or directories to put at another path in the JAR
 	TestSrcDirs          []string          `toml:"test_src_dirs"`
 	TestResourceDirs     []string          `toml:"test_resource_dirs"`
+	TestInputs           []string          `toml:"test_inputs"` // other files and directories the tests read
+	TestRuns             []TestRun         `toml:"test_runs"`
 	Vev                  *VevConfig        `toml:"vev"`
 	Thim                 *ThimConfig       `toml:"thim"`
 	Riss                 *RissConfig       `toml:"riss"`
@@ -290,6 +310,7 @@ type Module struct {
 	RelDir               string
 	Type                 string // "library", "app", "spring-boot"
 	Main                 string
+	LaunchMain           string // what dev-launch and run start, when it is not Main
 	KotlinOnly           bool
 	ProjectDeps          []string
 	ProjectAPIDeps       []string
@@ -312,8 +333,12 @@ type Module struct {
 	SrcDirs              []string
 	ResourceDirs         []string
 	ResourceExcludes     []string
+	ResourcePaths        map[string]string
+	Published            bool
 	TestSrcDirs          []string
 	TestResourceDirs     []string
+	TestInputs           []string
+	TestRuns             []TestRun
 	Vev                  *VevConfig
 	Thim                 *ThimConfig
 	Riss                 *RissConfig
@@ -365,6 +390,48 @@ func (g GeneratorConfig) ToolRoots(p *Project) []string {
 	out := make([]string, len(g.ClasspathDeps))
 	for i, d := range g.ClasspathDeps {
 		out[i] = p.Coordinate(d)
+	}
+	return out
+}
+
+// ArtifactID is the name a module is published under.
+func (p *Project) ArtifactID(m *Module) string {
+	if len(p.ModuleOrder) == 1 {
+		return p.Name
+	}
+	return strings.ReplaceAll(m.ID, ":", "-")
+}
+
+// ArtifactTitle is the readable name of a published module.
+func (p *Project) ArtifactTitle(m *Module) string {
+	if m.Publish != nil && m.Publish.Name != "" {
+		return m.Publish.Name
+	}
+	if p.Publish != nil && p.Publish.Name != "" {
+		return p.Publish.Name + " " + p.ArtifactID(m)
+	}
+	return p.ArtifactID(m)
+}
+
+// ToolModules returns the workspace modules that run while this one is built: processors and generators.
+func (m *Module) ToolModules() []string {
+	var out []string
+	add := func(refs []string) {
+		for _, r := range refs {
+			if id, ok := strings.CutPrefix(r, ":"); ok {
+				out = appendUnique(out, id)
+			}
+		}
+	}
+	add(m.AnnotationProcessors)
+	if m.KSP != nil {
+		add(m.KSP.Processors)
+	}
+	for _, g := range m.Generators {
+		add(g.ClasspathDeps)
+		for _, id := range g.DependsOnModules {
+			out = appendUnique(out, strings.TrimPrefix(id, ":"))
+		}
 	}
 	return out
 }
@@ -537,8 +604,11 @@ func Load(rootDir string) (*Project, error) {
 			SrcDirs:              ws.SrcDirs,
 			ResourceDirs:         ws.ResourceDirs,
 			ResourceExcludes:     ws.ResourceExcludes,
+			ResourcePaths:        ws.ResourcePaths,
 			TestSrcDirs:          ws.TestSrcDirs,
 			TestResourceDirs:     ws.TestResourceDirs,
+			TestInputs:           ws.TestInputs,
+			TestRuns:             ws.TestRuns,
 			Vev:                  ws.Vev,
 			Thim:                 ws.Thim,
 			Riss:                 ws.Riss,
@@ -557,6 +627,7 @@ func Load(rootDir string) (*Project, error) {
 		if err != nil {
 			return nil, err
 		}
+		mod.Published = ws.Publish != nil
 		proj.Modules[mod.ID] = mod
 		proj.ModuleOrder = []string{mod.ID}
 		return proj, nil
@@ -634,6 +705,16 @@ func Load(rootDir string) (*Project, error) {
 	}
 	sort.Strings(proj.ModuleOrder)
 
+	if proj.Publish != nil {
+		for _, id := range proj.Publish.Modules {
+			m, ok := proj.Modules[strings.TrimPrefix(id, ":")]
+			if !ok {
+				return nil, fmt.Errorf("[publish] names unknown module %q", id)
+			}
+			m.Published = true
+		}
+	}
+
 	// Validate internal project dependencies
 	for _, id := range proj.ModuleOrder {
 		m := proj.Modules[id]
@@ -655,6 +736,11 @@ func Load(rootDir string) (*Project, error) {
 		for _, dep := range m.RuntimeProjectDeps {
 			if _, ok := proj.Modules[dep]; !ok {
 				return nil, fmt.Errorf("module %q runtime_only references unknown module %q", id, dep)
+			}
+		}
+		for _, dep := range m.ToolModules() {
+			if _, ok := proj.Modules[dep]; !ok {
+				return nil, fmt.Errorf("module %q uses unknown module %q as a tool", id, dep)
 			}
 		}
 		for _, dep := range m.TestProjectDeps {
@@ -744,6 +830,7 @@ func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig, p
 		RelDir:           relDir,
 		Type:             modType,
 		Main:             mainCls,
+		LaunchMain:       mainCls,
 		KotlinOnly:       mc.KotlinOnly,
 		Plugins:          plugins,
 		KotlinArgs:       mergeUnique(ws.Defaults.KotlinArgs, mc.KotlinArgs),
@@ -753,8 +840,11 @@ func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig, p
 		SrcDirs:          srcDirs,
 		ResourceDirs:     resDirs,
 		ResourceExcludes: mc.ResourceExcludes,
+		ResourcePaths:    mc.ResourcePaths,
 		TestSrcDirs:      testSrcDirs,
 		TestResourceDirs: testResDirs,
+		TestInputs:       mc.TestInputs,
+		TestRuns:         mc.TestRuns,
 		Exclude:          make(map[string]bool),
 		RuntimeExclude:   make(map[string]bool),
 		Vev:              mc.Vev,
@@ -782,19 +872,23 @@ func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig, p
 	}
 
 	classifyDep := func(raw string, projOut, mavenOut *[]string) error {
-		if strings.HasPrefix(raw, ":") {
-			depID := strings.TrimPrefix(raw, ":")
-			if projOut != nil {
-				*projOut = appendUnique(*projOut, depID)
+		if depID, ok := strings.CutPrefix(raw, ":"); ok {
+			if projOut == nil {
+				return fmt.Errorf("module %q: %q is a module, which only deps, api_deps, runtime_only, test_deps and annotation_processors accept", id, raw)
 			}
+			*projOut = appendUnique(*projOut, depID)
 			return nil
 		}
-		if strings.Contains(raw, ":") {
-			*mavenOut = appendUnique(*mavenOut, raw)
-			return nil
+		coord, ok := raw, strings.Contains(raw, ":")
+		if !ok {
+			coord, ok = ws.Dependencies[raw]
 		}
-		if resolved, ok := ws.Dependencies[raw]; ok {
-			*mavenOut = appendUnique(*mavenOut, resolved)
+		if ok {
+			// Kotlin's own libraries follow the compiler, also when a BOM manages an older version.
+			if strings.HasPrefix(coord, "org.jetbrains.kotlin:") && strings.Count(coord, ":") == 1 {
+				coord += ":" + proj.Kotlin
+			}
+			*mavenOut = appendUnique(*mavenOut, coord)
 			return nil
 		}
 		return fmt.Errorf("module %q: unknown dependency alias %q (not in [dependencies] and not :module or group:artifact)", id, raw)
@@ -856,7 +950,9 @@ func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig, p
 		}
 	}
 	for _, d := range mc.AnnotationProcessors {
-		if err := classifyDep(d, nil, &m.AnnotationProcessors); err != nil {
+		if strings.HasPrefix(d, ":") {
+			m.AnnotationProcessors = appendUnique(m.AnnotationProcessors, d)
+		} else if err := classifyDep(d, nil, &m.AnnotationProcessors); err != nil {
 			return nil, err
 		}
 	}

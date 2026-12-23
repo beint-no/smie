@@ -9,10 +9,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -510,8 +513,15 @@ func nonNil(s []string) []string {
 	return s
 }
 
+// JarOptions describes a JAR beyond its classes and resources.
+type JarOptions struct {
+	Main, Title, Version string
+	Compress             bool
+	Paths                map[string]string // extra files and directories, and where they go in the JAR
+}
+
 // PackageJar packs classesDir, resourceDirs (honoring exclusions), and extraDirs into an uncompressed deterministic JAR.
-func PackageJar(outJar string, classesDirs []string, resourceDirs []string, resourceExcludes []string, extraResourceDirs []string, mainClass string) error {
+func PackageJar(outJar string, classesDirs []string, resourceDirs []string, resourceExcludes []string, extraResourceDirs []string, opts JarOptions) error {
 	if err := os.MkdirAll(filepath.Dir(outJar), 0o755); err != nil {
 		return err
 	}
@@ -526,8 +536,14 @@ func PackageJar(outJar string, classesDirs []string, resourceDirs []string, reso
 	fixedTime := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 
 	manifest := "Manifest-Version: 1.0\nCreated-By: smie\nEnable-Native-Access: ALL-UNNAMED\n"
-	if mainClass != "" {
-		manifest += "Main-Class: " + mainClass + "\n"
+	for _, attr := range [][2]string{{"Main-Class", opts.Main}, {"Implementation-Title", opts.Title}, {"Implementation-Version", opts.Version}} {
+		if attr[1] != "" {
+			manifest += attr[0] + ": " + attr[1] + "\n"
+		}
+	}
+	method := zip.Store
+	if opts.Compress {
+		method = zip.Deflate
 	}
 	seen["META-INF/MANIFEST.MF"] = true
 	hdr := &zip.FileHeader{
@@ -560,20 +576,25 @@ func PackageJar(outJar string, classesDirs []string, resourceDirs []string, reso
 		return false
 	}
 
-	// addTrees adds the files of several directories in one sorted sequence.
-	addTrees := func(roots []string, checkExcludes bool) error {
+	// addTrees adds the files of several directories, or a single file, in one sorted sequence.
+	addTrees := func(roots []string, checkExcludes bool, prefix string) error {
 		var names []string
 		paths := make(map[string]string)
 		for _, root := range roots {
-			if info, err := os.Stat(root); root == "" || err != nil || !info.IsDir() {
+			info, err := os.Stat(root)
+			if root == "" || err != nil {
 				continue
 			}
-			err := filepath.WalkDir(root, func(p string, de os.DirEntry, err error) error {
+			if !info.IsDir() {
+				names, paths[prefix] = append(names, prefix), root
+				continue
+			}
+			err = filepath.WalkDir(root, func(p string, de os.DirEntry, err error) error {
 				if err != nil || de.IsDir() {
 					return err
 				}
 				rel, err := filepath.Rel(root, p)
-				if name := filepath.ToSlash(rel); err == nil && paths[name] == "" {
+				if name := path.Join(prefix, filepath.ToSlash(rel)); err == nil && paths[name] == "" {
 					paths[name] = p
 					names = append(names, name)
 				}
@@ -595,7 +616,7 @@ func PackageJar(outJar string, classesDirs []string, resourceDirs []string, reso
 			seen[zipName] = true
 			fh := &zip.FileHeader{
 				Name:     zipName,
-				Method:   zip.Store,
+				Method:   method,
 				Modified: fixedTime,
 			}
 			w, err := zw.CreateHeader(fh)
@@ -615,14 +636,22 @@ func PackageJar(outJar string, classesDirs []string, resourceDirs []string, reso
 		return nil
 	}
 
-	if err := addTrees(classesDirs, false); err != nil {
+	if err := addTrees(classesDirs, false, ""); err != nil {
 		zw.Close()
 		f.Close()
 		os.Remove(tmp)
 		return err
 	}
 	for _, rd := range extraResourceDirs {
-		if err := addTrees([]string{rd}, false); err != nil {
+		if err := addTrees([]string{rd}, false, ""); err != nil {
+			zw.Close()
+			f.Close()
+			os.Remove(tmp)
+			return err
+		}
+	}
+	for _, from := range slices.Sorted(maps.Keys(opts.Paths)) {
+		if err := addTrees([]string{from}, false, opts.Paths[from]); err != nil {
 			zw.Close()
 			f.Close()
 			os.Remove(tmp)
@@ -630,7 +659,7 @@ func PackageJar(outJar string, classesDirs []string, resourceDirs []string, reso
 		}
 	}
 	for _, rd := range resourceDirs {
-		if err := addTrees([]string{rd}, true); err != nil {
+		if err := addTrees([]string{rd}, true, ""); err != nil {
 			zw.Close()
 			f.Close()
 			os.Remove(tmp)
