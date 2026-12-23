@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -15,7 +16,7 @@ const (
 	JVMTarget            = "27"
 	DefaultKotlinVersion = "2.5.20-Beta1"
 	DefaultKSPVersion    = "2.3.16"
-	DefaultJUnitVersion  = "1.12.2"
+	DefaultJUnitVersion  = "6.1.3"
 	DefaultMavenRepo     = "https://repo1.maven.org/maven2"
 )
 
@@ -58,6 +59,7 @@ type WorkspaceConfig struct {
 	Pgway                *PgwayConfig      `toml:"pgway"`
 	KSP                  *KSPConfig        `toml:"ksp"`
 	SpringBoot           *SpringBootConfig `toml:"spring_boot"`
+	Dev                  *DevConfig        `toml:"dev"`
 	Generators           []GeneratorConfig `toml:"generators"`
 }
 
@@ -115,25 +117,25 @@ type VevConfig struct {
 }
 
 type ThimConfig struct {
-	Enabled                   bool     `toml:"enabled"`
-	Templates                 string   `toml:"templates"`
-	Messages                  string   `toml:"messages"`
-	DefaultLocale             string   `toml:"default_locale"`
-	SupportedLocales          []string `toml:"supported_locales"`
-	GeneratedPackage          string   `toml:"generated_package"`
-	RegistryName              string   `toml:"registry_name"`
-	ModelPackages             []string `toml:"model_packages"`
-	StrictTemplates           *bool    `toml:"strict_templates"`
-	FailOnUnusedMessages      *bool    `toml:"fail_on_unused_messages"`
-	FailOnUnusedFragments     *bool    `toml:"fail_on_unused_fragments"`
-	ValidateRoutes            *bool    `toml:"validate_routes"`
-	GenerateRoutes            bool     `toml:"generate_routes"`
-	RoutesName                string   `toml:"routes_name"`
-	GenerateMessages          *bool    `toml:"generate_messages"`
-	MessagesName              string   `toml:"messages_name"`
-	TrustedPaths              []string `toml:"trusted_paths"`
-	StrictModels              *bool    `toml:"strict_models"`
-	ForbiddenModelAnnotations []string `toml:"forbidden_model_annotations"`
+	Enabled                    bool     `toml:"enabled"`
+	Templates                  string   `toml:"templates"`
+	Messages                   string   `toml:"messages"`
+	DefaultLocale              string   `toml:"default_locale"`
+	SupportedLocales           []string `toml:"supported_locales"`
+	GeneratedPackage           string   `toml:"generated_package"`
+	RegistryName               string   `toml:"registry_name"`
+	ModelPackages              []string `toml:"model_packages"`
+	StrictTemplates            *bool    `toml:"strict_templates"`
+	FailOnUnusedMessages       *bool    `toml:"fail_on_unused_messages"`
+	FailOnUnusedFragments      *bool    `toml:"fail_on_unused_fragments"`
+	ValidateRoutes             *bool    `toml:"validate_routes"`
+	GenerateRoutes             bool     `toml:"generate_routes"`
+	RoutesName                 string   `toml:"routes_name"`
+	GenerateMessages           *bool    `toml:"generate_messages"`
+	MessagesName               string   `toml:"messages_name"`
+	TrustedPaths               []string `toml:"trusted_paths"`
+	StrictModels               *bool    `toml:"strict_models"`
+	ForbiddenModelAnnotations  []string `toml:"forbidden_model_annotations"`
 	CSS                        string   `toml:"css"`
 	ExternalCSS                []string `toml:"external_css"`
 	CSSUsage                   []string `toml:"css_usage"`
@@ -148,34 +150,34 @@ type ThimConfig struct {
 }
 
 type RissConfig struct {
-	Enabled                    bool              `toml:"enabled"`
-	Catalog                    *bool             `toml:"catalog"`
-	Validation                 *bool             `toml:"validation"`
-	GeneratedPackage           string            `toml:"generated_package"`
-	RegistryName               string            `toml:"registry_name"`
-	ValidatorRegistryName      string            `toml:"validator_registry_name"`
-	SpecName                   string            `toml:"spec_name"`
-	ScanPackages               []string          `toml:"scan_packages"`
-	Paths                      []string          `toml:"paths"`
-	ExcludePaths               []string          `toml:"exclude_paths"`
-	Title                      string            `toml:"title"`
-	Version                    string            `toml:"version"`
-	Strict                     *bool             `toml:"strict"`
-	LintBannedNamesFile        string            `toml:"lint_banned_names_file"`
-	LintBannedNames            map[string]string `toml:"lint_banned_names"`
-	LintBannedNamePatterns     map[string]string `toml:"lint_banned_name_patterns"`
-	LintBannedSchemaSuffixes   []string          `toml:"lint_banned_schema_suffixes"`
-	LintEnumPattern            string            `toml:"lint_enum_pattern"`
-	LintFormatBySuffix         map[string]string `toml:"lint_format_by_suffix"`
-	LintPageSchemaPrefix       string            `toml:"lint_page_schema_prefix"`
-	LintPositiveIDs            bool              `toml:"lint_positive_ids"`
-	LintKebabPaths             bool              `toml:"lint_kebab_paths"`
-	LintRequireSummary         bool              `toml:"lint_require_summary"`
-	LintRequireValidReqBody    bool              `toml:"lint_require_valid_request_body"`
-	LintRequireAuthorization   bool              `toml:"lint_require_authorization"`
-	LintAuthorizationAnns      []string          `toml:"lint_authorization_annotations"`
-	LintPublicPaths            []string          `toml:"lint_public_paths"`
-	LintBaseline               string            `toml:"lint_baseline"`
+	Enabled                  bool              `toml:"enabled"`
+	Catalog                  *bool             `toml:"catalog"`
+	Validation               *bool             `toml:"validation"`
+	GeneratedPackage         string            `toml:"generated_package"`
+	RegistryName             string            `toml:"registry_name"`
+	ValidatorRegistryName    string            `toml:"validator_registry_name"`
+	SpecName                 string            `toml:"spec_name"`
+	ScanPackages             []string          `toml:"scan_packages"`
+	Paths                    []string          `toml:"paths"`
+	ExcludePaths             []string          `toml:"exclude_paths"`
+	Title                    string            `toml:"title"`
+	Version                  string            `toml:"version"`
+	Strict                   *bool             `toml:"strict"`
+	LintBannedNamesFile      string            `toml:"lint_banned_names_file"`
+	LintBannedNames          map[string]string `toml:"lint_banned_names"`
+	LintBannedNamePatterns   map[string]string `toml:"lint_banned_name_patterns"`
+	LintBannedSchemaSuffixes []string          `toml:"lint_banned_schema_suffixes"`
+	LintEnumPattern          string            `toml:"lint_enum_pattern"`
+	LintFormatBySuffix       map[string]string `toml:"lint_format_by_suffix"`
+	LintPageSchemaPrefix     string            `toml:"lint_page_schema_prefix"`
+	LintPositiveIDs          bool              `toml:"lint_positive_ids"`
+	LintKebabPaths           bool              `toml:"lint_kebab_paths"`
+	LintRequireSummary       bool              `toml:"lint_require_summary"`
+	LintRequireValidReqBody  bool              `toml:"lint_require_valid_request_body"`
+	LintRequireAuthorization bool              `toml:"lint_require_authorization"`
+	LintAuthorizationAnns    []string          `toml:"lint_authorization_annotations"`
+	LintPublicPaths          []string          `toml:"lint_public_paths"`
+	LintBaseline             string            `toml:"lint_baseline"`
 }
 
 type PublishConfig struct {
@@ -206,12 +208,20 @@ type KSPConfig struct {
 }
 
 type SpringBootConfig struct {
-	Enabled               bool              `toml:"enabled"`
-	Main                  string            `toml:"main"`
-	SpringComponentsIndex *bool             `toml:"spring_components_index"`
-	DevLaunchEnv          map[string]string `toml:"dev_launch_env"`
-	DevLaunchJVMArgs      []string          `toml:"dev_launch_jvm_args"`
-	RuntimeExcludes       []string          `toml:"runtime_excludes"`
+	Enabled               bool     `toml:"enabled"`
+	Main                  string   `toml:"main"`
+	SpringComponentsIndex *bool    `toml:"spring_components_index"`
+	RuntimeExcludes       []string `toml:"runtime_excludes"`
+}
+
+// DevConfig is what `smie run` and `smie dev-launch` add when they start an application from the worktree. Nothing in it
+// reaches a JAR or a distribution.
+type DevConfig struct {
+	Deps       []string          `toml:"deps"`
+	JVMArgs    []string          `toml:"jvm_args"`
+	Classpath  []string          `toml:"classpath"`   // directories that come first on the class path
+	WorkingDir string            `toml:"working_dir"` // default: the module directory
+	Env        map[string]string `toml:"env"`         // "$ROOT" is the workspace, "@path" is the content of a file
 }
 
 type GeneratorConfig struct {
@@ -267,6 +277,7 @@ type ModuleConfig struct {
 	Pgway                *PgwayConfig      `toml:"pgway"`
 	KSP                  *KSPConfig        `toml:"ksp"`
 	SpringBoot           *SpringBootConfig `toml:"spring_boot"`
+	Dev                  *DevConfig        `toml:"dev"`
 	Publish              *PublishConfig    `toml:"publish"`
 	Generators           []GeneratorConfig `toml:"generators"`
 	Checks               []CheckConfig     `toml:"checks"`
@@ -309,6 +320,8 @@ type Module struct {
 	Pgway                *PgwayConfig
 	KSP                  *KSPConfig
 	SpringBoot           *SpringBootConfig
+	Dev                  *DevConfig
+	DevMaven             []string
 	Publish              *PublishConfig
 	Generators           []GeneratorConfig
 	Checks               []CheckConfig
@@ -337,6 +350,23 @@ type Project struct {
 	Modules      map[string]*Module
 	ModuleOrder  []string
 	Checks       []CheckConfig
+}
+
+// Coordinate resolves an alias from [dependencies]; full coordinates are returned as they are.
+func (p *Project) Coordinate(dep string) string {
+	if c, ok := p.Dependencies[dep]; ok {
+		return c
+	}
+	return dep
+}
+
+// ToolRoots returns the coordinates on a java-exec generator's classpath.
+func (g GeneratorConfig) ToolRoots(p *Project) []string {
+	out := make([]string, len(g.ClasspathDeps))
+	for i, d := range g.ClasspathDeps {
+		out[i] = p.Coordinate(d)
+	}
+	return out
 }
 
 func BoolVal(b *bool, def bool) bool {
@@ -426,7 +456,7 @@ func Load(rootDir string) (*Project, error) {
 	}
 	junitVer := ws.Workspace.JUnit
 	if junitVer == "" {
-		junitVer = DefaultJUnitVersion
+		junitVer = junitVersion(ws.Dependencies, ws.BOMs)
 	}
 	repos := ws.Workspace.Repositories
 	if len(repos) == 0 {
@@ -515,6 +545,7 @@ func Load(rootDir string) (*Project, error) {
 			Pgway:                ws.Pgway,
 			KSP:                  ws.KSP,
 			SpringBoot:           ws.SpringBoot,
+			Dev:                  ws.Dev,
 			Publish:              ws.Publish,
 			Generators:           ws.Generators,
 			Checks:               ws.Checks,
@@ -606,6 +637,11 @@ func Load(rootDir string) (*Project, error) {
 	// Validate internal project dependencies
 	for _, id := range proj.ModuleOrder {
 		m := proj.Modules[id]
+		if m.Type == "spring-boot" {
+			// Spring reads parameter names at run time.
+			m.KotlinArgs = withArg(m.KotlinArgs, "-java-parameters")
+			m.JavacArgs = withArg(m.JavacArgs, "-parameters")
+		}
 		for _, dep := range m.ProjectDeps {
 			if _, ok := proj.Modules[dep]; !ok {
 				return nil, fmt.Errorf("module %q depends on unknown module %q", id, dep)
@@ -727,6 +763,7 @@ func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig, p
 		Pgway:            mc.Pgway,
 		KSP:              mc.KSP,
 		SpringBoot:       mc.SpringBoot,
+		Dev:              mc.Dev,
 		Publish:          mc.Publish,
 		Generators:       mc.Generators,
 		Checks:           mc.Checks,
@@ -831,6 +868,14 @@ func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig, p
 	for _, d := range append(append([]string{}, ws.Defaults.TestRuntimeOnlyDeps...), mc.TestRuntimeOnlyDeps...) {
 		if err := classifyDep(d, nil, &m.TestRuntimeOnlyMaven); err != nil {
 			return nil, err
+		}
+	}
+
+	if m.Dev != nil {
+		for _, d := range m.Dev.Deps {
+			if err := classifyDep(d, nil, &m.DevMaven); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -1015,4 +1060,47 @@ func appendUnique(slice []string, item string) []string {
 		}
 	}
 	return append(slice, item)
+}
+
+// junitVersion returns the version of JUnit the workspace's tests are written against, so the launcher matches it.
+func junitVersion(deps, boms map[string]string) string {
+	for _, m := range []map[string]string{boms, deps} {
+		for _, c := range m {
+			parts := strings.Split(c, ":")
+			if len(parts) != 3 || (parts[0] != "org.junit" && parts[0] != "org.junit.jupiter") {
+				continue
+			}
+			// The platform was numbered 1.x next to Jupiter 5.x. They have shared a version since 6.0.
+			if minor, ok := strings.CutPrefix(parts[2], "5."); ok {
+				return "1." + minor
+			}
+			return parts[2]
+		}
+	}
+	return DefaultJUnitVersion
+}
+
+func withArg(args []string, arg string) []string {
+	if slices.Contains(args, arg) {
+		return args
+	}
+	return append(slices.Clone(args), arg)
+}
+
+// Path returns the absolute form of a path in a module's smie.toml. "$ROOT/" starts at the workspace. Anything else is
+// looked up in the module first and then in the workspace.
+func (p *Project) Path(m *Module, path string) string {
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	if rest, ok := strings.CutPrefix(path, "$ROOT/"); ok {
+		return filepath.Join(p.RootDir, rest)
+	}
+	inModule, inRoot := filepath.Join(m.Dir, path), filepath.Join(p.RootDir, path)
+	if _, err := os.Stat(inModule); err != nil {
+		if _, err := os.Stat(inRoot); err == nil {
+			return inRoot
+		}
+	}
+	return inModule
 }

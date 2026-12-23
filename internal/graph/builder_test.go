@@ -7,11 +7,12 @@ import (
 	"testing"
 
 	"github.com/beint-no/smie/internal/config"
+	"github.com/beint-no/smie/internal/testkit"
 )
 
 func TestMultiModuleBuildAndABIAvoidance(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("SMIE_HOME", filepath.Join(tmp, "smie_home"))
+	testkit.Home(t)
 
 	// Create 3-module workspace: core <- service <- app
 	writeFile(t, filepath.Join(tmp, "smie.toml"), `[workspace]
@@ -126,7 +127,7 @@ class WelcomeService {
 
 func TestABISoundnessConstValAndInlineFun(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("SMIE_HOME", filepath.Join(tmp, "smie_home"))
+	testkit.Home(t)
 
 	writeFile(t, filepath.Join(tmp, "smie.toml"), `[workspace]
 name = "abi-soundness"
@@ -137,6 +138,8 @@ modules = ["lib", "caller"]
 object Lib {
     const val MAGIC: Int = 10
     inline fun tag(x: String): String = "v1:$x"
+}
+object Plain {
     fun normal(x: Int): Int = x + 1
 }
 `)
@@ -144,7 +147,8 @@ object Lib {
 `)
 	writeFile(t, filepath.Join(tmp, "caller", "src", "main", "kotlin", "Caller.kt"), `package caller
 import abi.Lib
-fun run(): String = "${Lib.MAGIC}-${Lib.tag("ok")}-${Lib.normal(1)}"
+import abi.Plain
+fun run(): String = "${Lib.MAGIC}-${Lib.tag("ok")}-${Plain.normal(1)}"
 `)
 
 	proj, err := config.Load(tmp)
@@ -161,6 +165,8 @@ fun run(): String = "${Lib.MAGIC}-${Lib.tag("ok")}-${Lib.normal(1)}"
 object Lib {
     const val MAGIC: Int = 10
     inline fun tag(x: String): String = "v1:$x"
+}
+object Plain {
     fun normal(x: Int): Int = x + 999
 }
 `)
@@ -174,6 +180,8 @@ object Lib {
 object Lib {
     const val MAGIC: Int = 42
     inline fun tag(x: String): String = "v1:$x"
+}
+object Plain {
     fun normal(x: Int): Int = x + 999
 }
 `)
@@ -187,6 +195,8 @@ object Lib {
 object Lib {
     const val MAGIC: Int = 42
     inline fun tag(x: String): String = "v2:$x"
+}
+object Plain {
     fun normal(x: Int): Int = x + 999
 }
 `)
@@ -198,7 +208,7 @@ object Lib {
 
 func TestPortableLockfileAndStrictConfig(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("SMIE_HOME", filepath.Join(tmp, "smie_home"))
+	testkit.Home(t)
 
 	// 1. Strict config rejects typos/unknown keys immediately
 	writeFile(t, filepath.Join(tmp, "smie.toml"), `[workspace]
@@ -210,7 +220,7 @@ unknown_typo_key = "oops"
 		t.Fatalf("expected unknown_typo_key error, got: %v", err)
 	}
 
-	// 2. Valid workspace produces portable v2 smie.lock with NO absolute machine paths
+	// 2. Valid workspace produces portable smie.lock with NO absolute machine paths
 	writeFile(t, filepath.Join(tmp, "smie.toml"), `[workspace]
 name = "lock-ws"
 kotlin = "2.5.20-Beta1"
@@ -234,8 +244,8 @@ modules = ["a", "b"]
 		t.Fatalf("missing smie.lock: %v", err)
 	}
 	lockText := string(lockBytes)
-	if !strings.Contains(lockText, "format_version = 2") {
-		t.Fatalf("expected format_version = 2 in smie.lock:\n%s", lockText)
+	if !strings.Contains(lockText, "format_version = 3") {
+		t.Fatalf("expected format_version = 3 in smie.lock:\n%s", lockText)
 	}
 	if strings.Contains(lockText, "path = ") || strings.Contains(lockText, tmp) {
 		t.Fatalf("smie.lock must NOT contain machine-local absolute paths:\n%s", lockText)
@@ -254,7 +264,7 @@ modules = ["a", "b"]
 
 func TestLocalOverrideSubstitution(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("SMIE_HOME", filepath.Join(tmp, "smie_home"))
+	testkit.Home(t)
 
 	// External library checkout: extlib (publishes module "util" under group "no.test.ext")
 	extDir := filepath.Join(tmp, "extlib")
@@ -318,5 +328,51 @@ func writeFile(t *testing.T, path, content string) {
 	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Every output has to survive being rebuilt over a copy that came from the cache, and an edit that is undone has to
+// bring the old output back.
+func TestEditAndUndo(t *testing.T) {
+	testkit.Home(t)
+	dir := t.TempDir()
+	source := func(name string) map[string]string {
+		return map[string]string{"app/src/main/kotlin/App.kt": "package app\n\nannotation class Marker\n\nclass " + name + "\n\nfun main() = println(\"" + name + "\")\n"}
+	}
+	testkit.Write(t, dir, map[string]string{
+		"smie.toml":                            "[workspace]\nname = \"edit\"\nmodules = [\"app\"]\n",
+		"app/smie.toml":                        "type = \"spring-boot\"\nmain = \"app.AppKt\"\n",
+		"app/src/main/resources/data/one.json": "{}",
+	})
+	build := func() (index, app string) {
+		t.Helper()
+		proj, err := config.Load(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := Build(proj, BuildOptions{Jobs: 2, PackageDist: true, WriteDevLaunch: true})
+		if err != nil || !res.OK {
+			t.Fatalf("build failed: %v %+v", err, res)
+		}
+		read := func(name string) string {
+			b, err := os.ReadFile(filepath.Join(dir, ".smie", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(b)
+		}
+		return read("spring-index/app/META-INF/spring.components"), read("dist/app/application/application.jar")
+	}
+	testkit.Write(t, dir, source("First"))
+	index1, app1 := build()
+	testkit.Write(t, dir, source("Second"))
+	_, app2 := build()
+	if app1 == app2 {
+		t.Error("the distribution did not change with the source")
+	}
+	testkit.Write(t, dir, source("First"))
+	index3, app3 := build()
+	if index3 != index1 || app3 != app1 {
+		t.Error("undoing the edit did not bring the first output back")
 	}
 }

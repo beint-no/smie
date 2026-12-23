@@ -1,20 +1,15 @@
 package checks
 
 import (
-	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
 	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/beint-no/smie/internal/cache"
 	"github.com/beint-no/smie/internal/config"
 	"github.com/beint-no/smie/internal/graph"
-	"github.com/beint-no/smie/internal/maven"
 	"github.com/beint-no/smie/internal/pgcluster"
 	"github.com/beint-no/smie/internal/worker"
 )
@@ -37,18 +32,7 @@ func runPgwayVerify(
 	if m.Pgway == nil || !m.Pgway.Enabled || proj.Pgway == "" {
 		return nil
 	}
-	migDir := m.Pgway.Migrations
-	if !filepath.IsAbs(migDir) {
-		cand := filepath.Join(m.Dir, migDir)
-		if _, err := os.Stat(cand); err == nil {
-			migDir = cand
-		} else {
-			migDir = filepath.Join(proj.RootDir, migDir)
-		}
-	}
-	if info, err := os.Stat(migDir); err != nil || !info.IsDir() {
-		return nil
-	}
+	migDir := proj.Path(m, m.Pgway.Migrations)
 
 	_, pgVer, err := pgcluster.FindPostgres19Bin()
 	if err != nil {
@@ -63,73 +47,30 @@ func runPgwayVerify(
 	lintUnrefUnique := config.BoolVal(m.Pgway.LintUnreferencedCompositeUnique, true)
 	allowedFKs := strings.Join(m.Pgway.AllowedCrossTenantFKs, "\n")
 
-	kh := sha256.New()
+	cp, err := toolPaths(buildRes, graph.PgwayTool(proj))
+	if err != nil {
+		return err
+	}
+
+	kh := cache.NewKey()
 	kh.Write([]byte("pgway-verify:v2\n"))
 	kh.Write([]byte("pg=" + pgVer + "\n"))
-	kh.Write([]byte("pgway=" + proj.Pgway + "\n"))
+	kh.Write([]byte("pgway=" + strings.Join(cp, ";") + "\n"))
 	kh.Write([]byte("schema=" + m.Pgway.Schema + "\n"))
 	kh.Write([]byte("mig=" + migHash + "\n"))
 	kh.Write([]byte(fmt.Sprintf("lint=%v:%v:%s:%s:%v\n", lintRedundant, lintUnrefUnique, m.Pgway.TenantColumn, allowedFKs, m.Pgway.ForbidExplicitNames)))
 	cacheKey := hex.EncodeToString(kh.Sum(nil))
 
-	if !noCache && store.HasTestPass(cacheKey) {
+	if !noCache && store.Passed(cacheKey) {
 		return nil
 	}
 
-	// Reuse workspace-resolved lockfile JARs when available; fall back to resolver if needed
-	var cp []string
-	seen := make(map[string]bool)
-	addRoot := func(coord string) {
-		for _, ga := range buildRes.Closures[coord] {
-			if art, ok := buildRes.Artifacts[ga]; ok && art.Path != "" && !seen[art.Path] {
-				seen[art.Path] = true
-				cp = append(cp, art.Path)
-			}
-		}
-	}
-	addRoot("no.beint.pgway:core:" + proj.Pgway)
-	addRoot("org.postgresql:postgresql:42.7.15")
-	if len(cp) == 0 {
-		res := maven.NewResolver(proj.Repositories)
-		arts, _, err := res.ResolveAll([]string{
-			"no.beint.pgway:core:" + proj.Pgway,
-			"org.postgresql:postgresql:42.7.15",
-		}, proj.BOMs)
-		if err != nil {
-			return fmt.Errorf("resolve pgway:core:%s: %w", proj.Pgway, err)
-		}
-		for _, a := range arts {
-			if a.Path != "" && !seen[a.Path] {
-				seen[a.Path] = true
-				cp = append(cp, a.Path)
-			}
-		}
-	}
-	sort.Strings(cp)
-
-	// Compile SmiePgwayVerifier + SchemaLinter once into ~/.smie/tools/pgway-verifier-<hash>
-	vh := sha256.New()
-	vh.Write([]byte(proj.Pgway))
-	vh.Write([]byte(pgwayVerifierJava))
-	vh.Write([]byte(embeddedSchemaLinterJava))
-	toolVer := hex.EncodeToString(vh.Sum(nil)[:8])
-
-	toolDir := filepath.Join(maven.SmieHome(), "tools", "pgway-verifier-"+toolVer)
-	if _, err := os.Stat(filepath.Join(toolDir, "smie", "pgway", "SmiePgwayVerifier.class")); err != nil {
-		srcDir := filepath.Join(toolDir, "src", "smie", "pgway")
-		if err := os.MkdirAll(srcDir, 0o755); err != nil {
-			return err
-		}
-		f1 := filepath.Join(srcDir, "SchemaLinter.java")
-		f2 := filepath.Join(srcDir, "SmiePgwayVerifier.java")
-		_ = os.WriteFile(f1, []byte(embeddedSchemaLinterJava), 0o644)
-		_ = os.WriteFile(f2, []byte(pgwayVerifierJava), 0o644)
-
-		javac := worker.FindJavaTool("javac")
-		cmd := exec.Command(javac, "--release", "27", "-cp", strings.Join(cp, string(os.PathListSeparator)), "-d", toolDir, f1, f2)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("compile SmiePgwayVerifier: %w\n%s", err, string(out))
-		}
+	toolDir, err := worker.CompileTool("pgway-verifier", map[string]string{
+		"SchemaLinter.java":      embeddedSchemaLinterJava,
+		"SmiePgwayVerifier.java": pgwayVerifierJava,
+	}, cp)
+	if err != nil {
+		return err
 	}
 
 	info, err := pgcluster.EnsureRunning()
@@ -137,7 +78,8 @@ func runPgwayVerify(
 		return err
 	}
 
-	dbName := "pgway_" + cacheKey[:20]
+	dbName := fmt.Sprintf("pgway_%s_%d", cacheKey[:16], os.Getpid())
+	defer pgcluster.DropDatabase(info, dbName)
 	fullCp := append([]string{toolDir}, cp...)
 	resp, err := pool.JavaExec(fullCp, "smie.pgway.SmiePgwayVerifier", []string{
 		migDir,
@@ -165,7 +107,7 @@ func runPgwayVerify(
 		return fmt.Errorf("pgway verify (%s) failed", m.ID)
 	}
 
-	_ = store.PutTestPass(cacheKey, []byte("ok"))
+	_ = store.PutPassed(cacheKey)
 	return nil
 }
 

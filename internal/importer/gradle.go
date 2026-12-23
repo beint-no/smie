@@ -13,25 +13,27 @@ import (
 )
 
 var (
-	reInclude       = regexp.MustCompile(`include\(([^)]+)\)`)
-	reRootProjName  = regexp.MustCompile(`(?m)^\s*rootProject\.name\s*=\s*"([^"]+)"`)
-	reProjectDir    = regexp.MustCompile(`project\(\s*"([^"]+)"\s*\)\.projectDir\s*=\s*file\(\s*"([^"]+)"\s*\)`)
-	reQuoted        = regexp.MustCompile(`"([^"]+)"`)
-	reGroup         = regexp.MustCompile(`(?m)^\s*group\s*=\s*"([^"]+)"`)
-	reVersion       = regexp.MustCompile(`(?m)^\s*version\s*=\s*"([^"]+)"`)
-	reKotlinPlugVer = regexp.MustCompile(`kotlin\("jvm"\)\s+version\s+"([^"]+)"`)
-	reProjDep       = regexp.MustCompile(`(implementation|api|compileOnly|runtimeOnly|testImplementation|testApi|testRuntimeOnly)\(\s*project\(\s*"([^"]+)"\s*\)\s*\)`)
-	reLibDep        = regexp.MustCompile(`(implementation|api|compileOnly|runtimeOnly|testImplementation|testApi|testRuntimeOnly|annotationProcessor)\(\s*libs\.([a-zA-Z0-9_.]+)\s*\)`)
-	reStrDep        = regexp.MustCompile(`(implementation|api|compileOnly|compileOnlyApi|runtimeOnly|testImplementation|testApi|testRuntimeOnly|annotationProcessor)\(\s*"([^"]+)"\s*\)`)
-	reAddDep        = regexp.MustCompile(`add\(\s*"(implementation|api|compileOnly|compileOnlyApi|runtimeOnly|testImplementation|testApi|testRuntimeOnly|annotationProcessor)"\s*,\s*"([^"]+)"\s*\)`)
-	rePlatformDep   = regexp.MustCompile(`platform\(\s*"([^"]+)"\s*\)`)
-	reGradPropExpr  = regexp.MustCompile(`\$\{providers\.gradleProperty\("([^"]+)"\)\.get\(\)\}`)
-	reLocalValStr   = regexp.MustCompile(`(?m)^\s*val\s+([a-zA-Z0-9_]+)\s*=\s*"([^"]+)"`)
-	reModuleDecl    = regexp.MustCompile(`(?m)^\s*(?:open\s+)?module\s+([a-zA-Z0-9_.]+)\s*\{`)
-	reModuleReq     = regexp.MustCompile(`(?m)^\s*requires\s+(?:(transitive|static)\s+)*([a-zA-Z0-9_.]+)\s*;`)
-	reExcludeGM     = regexp.MustCompile(`exclude\(\s*group\s*=\s*"([^"]+)"\s*,\s*module\s*=\s*"([^"]+)"\s*\)`)
-	reExcludeG      = regexp.MustCompile(`exclude\(\s*group\s*=\s*"([^"]+)"\s*\)`)
-	reLineComment   = regexp.MustCompile(`(?m)//.*$`)
+	reInclude        = regexp.MustCompile(`include\(([^)]+)\)`)
+	reRootProjName   = regexp.MustCompile(`(?m)^\s*rootProject\.name\s*=\s*"([^"]+)"`)
+	reProjectDir     = regexp.MustCompile(`project\(\s*"([^"]+)"\s*\)\.projectDir\s*=\s*file\(\s*"([^"]+)"\s*\)`)
+	reQuoted         = regexp.MustCompile(`"([^"]+)"`)
+	reGroup          = regexp.MustCompile(`(?m)^\s*group\s*=\s*"([^"]+)"`)
+	reVersion        = regexp.MustCompile(`(?m)^\s*version\s*=\s*"([^"]+)"`)
+	reVersionProp    = regexp.MustCompile(`(?m)^\s*version\s*=\s*providers\.gradleProperty\("([^"]+)"\)`)
+	reReleaseVersion = regexp.MustCompile(`(?m)^val releaseVersion\s*=.*orElse\("([^"]+)"\)`)
+	reKotlinPlugVer  = regexp.MustCompile(`kotlin\("jvm"\)\s+version\s+"([^"]+)"`)
+	reProjDep        = regexp.MustCompile(`(implementation|api|compileOnly|runtimeOnly|testImplementation|testApi|testRuntimeOnly)\(\s*project\(\s*"([^"]+)"\s*\)\s*\)`)
+	reLibDep         = regexp.MustCompile(`"?(implementation|api|compileOnly|runtimeOnly|testImplementation|testApi|testRuntimeOnly|annotationProcessor|developmentOnly)"?\(\s*libs\.([a-zA-Z0-9_.]+)\s*\)`)
+	reStrDep         = regexp.MustCompile(`"?(implementation|api|compileOnly|compileOnlyApi|runtimeOnly|testImplementation|testApi|testRuntimeOnly|annotationProcessor|developmentOnly)"?\(\s*"([^"]+)"\s*\)`)
+	reAddDep         = regexp.MustCompile(`add\(\s*"(implementation|api|compileOnly|compileOnlyApi|runtimeOnly|testImplementation|testApi|testRuntimeOnly|annotationProcessor)"\s*,\s*"([^"]+)"\s*\)`)
+	rePlatformDep    = regexp.MustCompile(`platform\(\s*"([^"]+)"\s*\)`)
+	reGradPropExpr   = regexp.MustCompile(`\$\{providers\.gradleProperty\("([^"]+)"\)\.get\(\)\}`)
+	reLocalValStr    = regexp.MustCompile(`(?m)^\s*val\s+([a-zA-Z0-9_]+)\s*=\s*"([^"]+)"`)
+	reModuleDecl     = regexp.MustCompile(`(?m)^\s*(?:open\s+)?module\s+([a-zA-Z0-9_.]+)\s*\{`)
+	reModuleReq      = regexp.MustCompile(`(?m)^\s*requires\s+(?:(transitive|static)\s+)*([a-zA-Z0-9_.]+)\s*;`)
+	reExcludeGM      = regexp.MustCompile(`exclude\(\s*group\s*=\s*"([^"]+)"\s*,\s*module\s*=\s*"([^"]+)"\s*\)`)
+	reExcludeG       = regexp.MustCompile(`exclude\(\s*group\s*=\s*"([^"]+)"\s*\)`)
+	reLineComment    = regexp.MustCompile(`(?m)//.*$`)
 )
 
 type libsCatalog struct {
@@ -41,16 +43,17 @@ type libsCatalog struct {
 }
 
 // ImportGradle converts a Gradle Kotlin DSL project (reai, eteo, or libraries) into smie.toml files.
-func ImportGradle(dir string, overwrite bool) (int, error) {
+// It also returns what it found but could not convert.
+func ImportGradle(dir string, overwrite bool) (int, []string, error) {
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 
 	rootSmie := filepath.Join(absDir, "smie.toml")
 	if !overwrite {
 		if _, err := os.Stat(rootSmie); err == nil {
-			return 0, fmt.Errorf("%s already exists (use --force to overwrite)", rootSmie)
+			return 0, nil, fmt.Errorf("%s already exists (use --force to overwrite)", rootSmie)
 		}
 	}
 
@@ -136,6 +139,14 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 		}
 	}
 
+	if fileExists(libsPath) {
+		var cat libsCatalog
+		if _, err := toml.DecodeFile(libsPath, &cat); err == nil {
+			for name, v := range cat.Versions {
+				rootProps["libs.versions."+strings.ReplaceAll(name, "-", ".")+".get()"] = v
+			}
+		}
+	}
 	if m := reKotlinPlugVer.FindStringSubmatch(rootBuildText); len(m) == 2 {
 		kotlinVer = m[1]
 	}
@@ -160,13 +171,25 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 	}
 	if m := reVersion.FindStringSubmatch(rootBuildText); len(m) == 2 {
 		wsVersion = m[1]
+	} else if m := reVersion.FindStringSubmatch(settingsText); len(m) == 2 {
+		wsVersion = m[1]
+	} else if m := reVersionProp.FindStringSubmatch(rootBuildText); len(m) == 2 && rootProps[m[1]] != "" {
+		wsVersion = rootProps[m[1]]
+	} else if m := reReleaseVersion.FindStringSubmatch(rootBuildText); len(m) == 2 {
+		wsVersion = m[1]
+	}
+	if wsGroup == wsName {
+		if m := reGroup.FindStringSubmatch(settingsText); len(m) == 2 {
+			wsGroup = m[1]
+		}
 	}
 
 	// Parse modules and custom projectDir mappings from settings.gradle.kts
+	skipped := unsupported("build.gradle.kts", rootBuildText)
 	var modules []string
 	seenMod := make(map[string]bool)
 	moduleDirs := make(map[string]string)
-	cleanSettings := reLineComment.ReplaceAllString(settingsText, "")
+	cleanSettings := expandLoops(reLineComment.ReplaceAllString(settingsText, ""))
 	for _, m := range reProjectDir.FindAllStringSubmatch(cleanSettings, -1) {
 		modID := strings.TrimPrefix(m[1], ":")
 		moduleDirs[modID] = m[2]
@@ -175,6 +198,7 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 		for _, q := range reQuoted.FindAllStringSubmatch(m[1], -1) {
 			modID := strings.TrimPrefix(q[1], ":")
 			if strings.Contains(modID, "$") {
+				skipped = append(skipped, "settings.gradle.kts: modules with computed names: "+modID)
 				continue
 			}
 			if !seenMod[modID] {
@@ -373,7 +397,7 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 	}
 
 	if err := os.WriteFile(rootSmie, []byte(sb.String()), 0o644); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 
 	// Generate per-module smie.toml
@@ -384,18 +408,29 @@ func ImportGradle(dir string, overwrite bool) (int, error) {
 			relDir = filepath.FromSlash(custom)
 		}
 		modDir := filepath.Join(absDir, relDir)
-		if err := writeModuleToml(absDir, modID, modDir, isReaiConventions, isEteoConventions, rootProps, jpmsModToID); err != nil {
-			return count, err
+		if err := writeModuleToml(absDir, modID, modDir, isReaiConventions, isEteoConventions, rootProps, jpmsModToID, kotlinVer); err != nil {
+			return count, nil, err
 		}
 		if fileExists(filepath.Join(modDir, "smie.toml")) {
 			count++
 		}
+		if b, err := os.ReadFile(filepath.Join(modDir, "build.gradle.kts")); err == nil {
+			props := map[string]string{}
+			for k, v := range rootProps {
+				props[k] = v
+			}
+			for _, vm := range reLocalValStr.FindAllStringSubmatch(string(b), -1) {
+				props[vm[1]] = vm[2]
+			}
+			text := expandLoops(expandKotlinDeps(expandGradleProps(string(b), props), kotlinVer))
+			skipped = append(skipped, unsupported(filepath.ToSlash(filepath.Join(relDir, "build.gradle.kts")), text)...)
+		}
 	}
 
-	return count, nil
+	return count, skipped, nil
 }
 
-func writeModuleToml(rootDir, modID, modDir string, isReai, isEteo bool, rootProps map[string]string, jpmsModToID map[string]string) error {
+func writeModuleToml(rootDir, modID, modDir string, isReai, isEteo bool, rootProps map[string]string, jpmsModToID map[string]string, kotlinVer string) error {
 	gradleFile := filepath.Join(modDir, "build.gradle.kts")
 	gBytes, _ := os.ReadFile(gradleFile)
 	mergedProps := make(map[string]string, len(rootProps))
@@ -405,7 +440,7 @@ func writeModuleToml(rootDir, modID, modDir string, isReai, isEteo bool, rootPro
 	for _, vm := range reLocalValStr.FindAllStringSubmatch(string(gBytes), -1) {
 		mergedProps[vm[1]] = vm[2]
 	}
-	rawText := expandGradleProps(string(gBytes), mergedProps)
+	rawText := expandLoops(expandKotlinDeps(expandGradleProps(string(gBytes), mergedProps), kotlinVer))
 	cleanText := stripConstraintsBlock(reLineComment.ReplaceAllString(rawText, ""))
 
 	// Check module gradle.properties for reai.kotlinOnly=true
@@ -429,6 +464,7 @@ func writeModuleToml(rootDir, modID, modDir string, isReai, isEteo bool, rootPro
 	hasMcpCatalog := strings.Contains(cleanText, `compileMcpCatalog`)
 
 	// Parse dependencies
+	var devDeps []string
 	var deps, apiDeps, compileOnlyDeps, runtimeOnlyDeps, testDeps, testRuntimeOnlyDeps, apDeps []string
 	if hasEteoVev && modID != "db" {
 		deps = appendUnique(deps, ":db")
@@ -448,6 +484,8 @@ func writeModuleToml(rootDir, modID, modDir string, isReai, isEteo bool, rootPro
 			testRuntimeOnlyDeps = appendUnique(testRuntimeOnlyDeps, val)
 		case "annotationProcessor":
 			apDeps = appendUnique(apDeps, val)
+		case "developmentOnly":
+			devDeps = appendUnique(devDeps, val)
 		default:
 			deps = appendUnique(deps, val)
 		}
@@ -537,6 +575,8 @@ func writeModuleToml(rootDir, modID, modDir string, isReai, isEteo bool, rootPro
 			writeTomlList(&msb, "runtime_excludes", runtimeExcludes)
 		}
 	}
+
+	writeDevTable(&msb, cleanText, devDeps)
 
 	// [vev]
 	hasVevChecks := strings.Contains(cleanText, "verifyVevTableUsage") || strings.Contains(cleanText, "verifyVevCallGraph")
@@ -1175,4 +1215,11 @@ func expandGradleProps(s string, props map[string]string) string {
 		s = strings.ReplaceAll(s, "$"+k, v)
 	}
 	return s
+}
+
+var reKotlinDep = regexp.MustCompile(`\(\s*kotlin\(\s*"([^"]+)"\s*\)\s*\)`)
+
+// expandKotlinDeps writes implementation(kotlin("reflect")) as a normal coordinate.
+func expandKotlinDeps(text, version string) string {
+	return reKotlinDep.ReplaceAllString(text, `("org.jetbrains.kotlin:kotlin-$1:`+version+`")`)
 }

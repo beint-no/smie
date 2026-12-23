@@ -2,258 +2,307 @@ package cache
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
+	"hash"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
+	"syscall"
 )
 
-const statCacheMagic = "SMH1"
+const statCacheMagic = "SMH2"
 
-type statEntry struct {
-	Mtime int64
-	Size  int64
-	Hash  [32]byte
+// fileID is everything the file system says about a file's content without reading it. The change time catches edits
+// that restore the modification time, and the inode catches files that were swapped.
+type fileID struct {
+	Mtime, Ctime, Size int64
+	Inode              uint64
 }
 
-// StatCache memoizes file SHA-256 hashes by (mtime_ns, size) in a flat binary file
-// (.smie/statcache.bin) that loads 6,000+ entries in < 0.5 ms.
+type statEntry struct {
+	ID   fileID
+	Hash [32]byte
+}
+
+// StatCache remembers file hashes between builds, so an unchanged file is never read again.
 type StatCache struct {
-	path     string
-	mu       sync.RWMutex
-	entries  map[string]statEntry
-	dirCache map[string]string
-	dirty    bool
+	path string
+
+	mu      sync.RWMutex
+	entries map[string]statEntry
+	used    map[string]bool
+	dirs    map[string]string
+	dirty   bool
 }
 
 func LoadStatCache(workspaceRoot string) *StatCache {
-	p := filepath.Join(workspaceRoot, ".smie", "statcache.bin")
 	sc := &StatCache{
-		path:     p,
-		entries:  make(map[string]statEntry, 4096),
-		dirCache: make(map[string]string, 128),
+		path:    filepath.Join(workspaceRoot, ".smie", "statcache.bin"),
+		entries: map[string]statEntry{},
+		used:    map[string]bool{},
+		dirs:    map[string]string{},
 	}
-	f, err := os.Open(p)
-	if err != nil {
+	data, err := os.ReadFile(sc.path)
+	if err != nil || len(data) < 36 || string(data[:4]) != statCacheMagic {
 		return sc
 	}
-	defer f.Close()
-
-	r := bufio.NewReaderSize(f, 64*1024)
-	var hdr [8]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil || string(hdr[:4]) != statCacheMagic {
-		return sc
+	body := data[36:]
+	if sum := sha256.Sum256(body); !bytes.Equal(sum[:], data[4:36]) {
+		return sc // truncated or damaged: start over
 	}
-	count := binary.LittleEndian.Uint32(hdr[4:8])
-	if count > 1_000_000 {
-		return sc
-	}
-	sc.entries = make(map[string]statEntry, count)
-
-	var lenBuf [2]byte
-	var metaBuf [48]byte // 8 mtime + 8 size + 32 sha256
-	pathBuf := make([]byte, 512)
-	for i := uint32(0); i < count; i++ {
-		if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
-			break
-		}
-		pLen := int(binary.LittleEndian.Uint16(lenBuf[:]))
-		if pLen > len(pathBuf) {
-			pathBuf = make([]byte, pLen)
-		}
-		if _, err := io.ReadFull(r, pathBuf[:pLen]); err != nil {
-			break
-		}
-		if _, err := io.ReadFull(r, metaBuf[:]); err != nil {
-			break
-		}
+	for r := bytes.NewReader(body); r.Len() > 0; {
+		var n uint32
 		var e statEntry
-		e.Mtime = int64(binary.LittleEndian.Uint64(metaBuf[0:8]))
-		e.Size = int64(binary.LittleEndian.Uint64(metaBuf[8:16]))
-		copy(e.Hash[:], metaBuf[16:48])
-		sc.entries[string(pathBuf[:pLen])] = e
+		if binary.Read(r, binary.LittleEndian, &n) != nil || int64(n) > int64(r.Len()) {
+			break
+		}
+		path := make([]byte, n)
+		var fixed [64]byte
+		if _, err := io.ReadFull(r, path); err != nil {
+			break
+		}
+		if _, err := io.ReadFull(r, fixed[:]); err != nil {
+			break
+		}
+		e.ID = fileID{
+			Mtime: int64(binary.LittleEndian.Uint64(fixed[0:])), Ctime: int64(binary.LittleEndian.Uint64(fixed[8:])),
+			Size: int64(binary.LittleEndian.Uint64(fixed[16:])), Inode: binary.LittleEndian.Uint64(fixed[24:]),
+		}
+		copy(e.Hash[:], fixed[32:])
+		sc.entries[string(path)] = e
 	}
 	return sc
 }
 
 func (sc *StatCache) Save() {
-	if sc == nil {
-		return
-	}
-	sc.mu.RLock()
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
 	if !sc.dirty {
-		sc.mu.RUnlock()
 		return
 	}
-	snapshot := make(map[string]statEntry, len(sc.entries))
-	for k, v := range sc.entries {
-		snapshot[k] = v
+	var body bytes.Buffer
+	for p, e := range sc.entries {
+		if !sc.used[p] {
+			if _, err := os.Lstat(p); err != nil {
+				continue
+			}
+		}
+		var fixed [68]byte
+		binary.LittleEndian.PutUint32(fixed[0:], uint32(len(p)))
+		body.Write(fixed[:4])
+		body.WriteString(p)
+		binary.LittleEndian.PutUint64(fixed[0:], uint64(e.ID.Mtime))
+		binary.LittleEndian.PutUint64(fixed[8:], uint64(e.ID.Ctime))
+		binary.LittleEndian.PutUint64(fixed[16:], uint64(e.ID.Size))
+		binary.LittleEndian.PutUint64(fixed[24:], e.ID.Inode)
+		copy(fixed[32:64], e.Hash[:])
+		body.Write(fixed[:64])
 	}
-	sc.mu.RUnlock()
-
 	_ = os.MkdirAll(filepath.Dir(sc.path), 0o755)
-	tmp := sc.path + ".tmp"
-	f, err := os.Create(tmp)
+	tmp, err := os.CreateTemp(filepath.Dir(sc.path), "statcache-*")
 	if err != nil {
 		return
 	}
-	w := bufio.NewWriterSize(f, 64*1024)
-	var hdr [8]byte
-	copy(hdr[:4], statCacheMagic)
-	binary.LittleEndian.PutUint32(hdr[4:8], uint32(len(snapshot)))
-	_, _ = w.Write(hdr[:])
-
-	var lenBuf [2]byte
-	var metaBuf [48]byte
-	for p, e := range snapshot {
-		if len(p) > 65535 {
-			continue
-		}
-		binary.LittleEndian.PutUint16(lenBuf[:], uint16(len(p)))
-		_, _ = w.Write(lenBuf[:])
-		_, _ = w.WriteString(p)
-		binary.LittleEndian.PutUint64(metaBuf[0:8], uint64(e.Mtime))
-		binary.LittleEndian.PutUint64(metaBuf[8:16], uint64(e.Size))
-		copy(metaBuf[16:48], e.Hash[:])
-		_, _ = w.Write(metaBuf[:])
-	}
-	if w.Flush() == nil && f.Close() == nil {
-		_ = os.Rename(tmp, sc.path)
-	} else {
-		f.Close()
-		_ = os.Remove(tmp)
+	defer os.Remove(tmp.Name())
+	w := bufio.NewWriter(tmp)
+	sum := sha256.Sum256(body.Bytes())
+	_, _ = w.WriteString(statCacheMagic)
+	_, _ = w.Write(sum[:])
+	_, _ = w.Write(body.Bytes())
+	if errors.Join(w.Flush(), tmp.Close()) == nil && os.Rename(tmp.Name(), sc.path) == nil {
+		sc.dirty = false
 	}
 }
 
+func identify(path string) (fileID, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileID{}, err
+	}
+	id := fileID{Mtime: info.ModTime().UnixNano(), Size: info.Size()}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		id.Inode, id.Ctime = st.Ino, changeTime(st)
+	}
+	return id, nil
+}
+
 func (sc *StatCache) HashFile(path string) (string, error) {
+	id, err := identify(path)
+	if err != nil {
+		return "", err
+	}
+	sc.mu.RLock()
+	e, ok := sc.entries[path]
+	sc.mu.RUnlock()
+	if !ok || e.ID != id {
+		sum, err := hashFile(path)
+		if err != nil {
+			return "", err
+		}
+		e = statEntry{ID: id, Hash: sum}
+	}
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	sc.used[path] = true
+	if !ok || sc.entries[path] != e {
+		sc.entries[path] = e
+		sc.dirty = true
+	}
+	return hex.EncodeToString(e.Hash[:]), nil
+}
+
+func hashFile(path string) (sum [32]byte, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return sum, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return sum, err
+	}
+	copy(sum[:], h.Sum(nil))
+	return sum, nil
+}
+
+// ErrChanged reports that inputs were edited while they were being compiled. The output then belongs to neither the
+// old nor the new version, so it is neither stored nor used.
+type ErrChanged struct{ Path string }
+
+func (e ErrChanged) Error() string { return e.Path + " changed during the build; run it again" }
+
+// CheckUnchanged returns ErrChanged when a file or a directory hashed with HashDir is no longer what it was.
+func (sc *StatCache) CheckUnchanged(files []string, dirs ...string) error {
+	for _, f := range files {
+		id, err := identify(f)
+		sc.mu.RLock()
+		e, ok := sc.entries[f]
+		sc.mu.RUnlock()
+		if err != nil || !ok || e.ID != id {
+			return ErrChanged{f}
+		}
+	}
+	for _, d := range dirs {
+		sc.mu.RLock()
+		before, ok := sc.dirs[d]
+		sc.mu.RUnlock()
+		now, err := sc.hashDir(d)
+		if err != nil || !ok || now != before {
+			return ErrChanged{d}
+		}
+	}
+	return nil
+}
+
+// HashDir hashes the names and contents of all files under dir, once per build. A missing directory is an error: a check
+// of a directory that is not there would always pass.
+func (sc *StatCache) HashDir(dir string) (string, error) {
+	sc.mu.RLock()
+	sum, ok := sc.dirs[dir]
+	sc.mu.RUnlock()
+	if ok {
+		return sum, nil
+	}
+	sum, err := sc.hashDir(dir)
+	if err != nil {
+		return "", err
+	}
+	sc.mu.Lock()
+	sc.dirs[dir] = sum
+	sc.mu.Unlock()
+	return sum, nil
+}
+
+func (sc *StatCache) hashDir(dir string) (string, error) {
+	if info, err := os.Stat(dir); err != nil {
+		return "", err
+	} else if !info.IsDir() {
+		return "", errors.New(dir + " is not a directory")
+	}
+	files, err := CollectFiles(dir, []string{"."}, nil)
+	if err != nil {
+		return "", err
+	}
+	return sc.ComputeKeyFast(nil, dir, files)
+}
+
+// HashPath hashes a file or a directory, which must exist.
+func (sc *StatCache) HashPath(path string) (string, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return "", err
 	}
-	mtime := info.ModTime().UnixNano()
-	size := info.Size()
-
-	if sc != nil {
-		sc.mu.RLock()
-		e, ok := sc.entries[path]
-		sc.mu.RUnlock()
-		if ok && e.Mtime == mtime && e.Size == size {
-			return hex.EncodeToString(e.Hash[:]), nil
-		}
+	if info.IsDir() {
+		return sc.HashDir(path)
 	}
-
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	h := sha256.New()
-	_, err = io.Copy(h, f)
-	f.Close()
-	if err != nil {
-		return "", err
-	}
-	var sum [32]byte
-	copy(sum[:], h.Sum(nil))
-
-	if sc != nil {
-		sc.mu.Lock()
-		sc.entries[path] = statEntry{Mtime: mtime, Size: size, Hash: sum}
-		sc.dirty = true
-		sc.mu.Unlock()
-	}
-	return hex.EncodeToString(sum[:]), nil
+	return sc.HashFile(path)
 }
 
-// HashDir hashes every regular file under dir (memoized per build in StatCache).
-func (sc *StatCache) HashDir(dir string) (string, error) {
-	if sc != nil {
-		sc.mu.RLock()
-		if cached, ok := sc.dirCache[dir]; ok {
-			sc.mu.RUnlock()
-			return cached, nil
-		}
-		sc.mu.RUnlock()
-	}
-	info, err := os.Stat(dir)
-	if err != nil || !info.IsDir() {
-		return "empty", nil
-	}
-	var files []string
-	err = filepath.WalkDir(dir, func(p string, de os.DirEntry, err error) error {
-		if err != nil || de.IsDir() {
-			return err
-		}
-		files = append(files, p)
-		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-	sort.Strings(files)
-	h := sha256.New()
-	for _, f := range files {
-		rel, _ := filepath.Rel(dir, f)
-		fh, err := sc.HashFile(f)
-		if err != nil {
-			return "", err
-		}
-		h.Write([]byte(filepath.ToSlash(rel)))
-		h.Write([]byte{':'})
-		h.Write([]byte(fh))
-		h.Write([]byte{'\n'})
-	}
-	sum := hex.EncodeToString(h.Sum(nil))
-	if sc != nil {
-		sc.mu.Lock()
-		sc.dirCache[dir] = sum
-		sc.mu.Unlock()
-	}
-	return sum, nil
-}
-
-// ComputeKeyFast computes a deterministic SHA-256 cache key using StatCache.
+// ComputeKeyFast hashes named components and files. File names are relative to baseDir, so worktrees share keys.
 func (sc *StatCache) ComputeKeyFast(components map[string]string, baseDir string, files []string) (string, error) {
 	h := sha256.New()
+	write := func(s string) {
+		var n [8]byte
+		binary.LittleEndian.PutUint64(n[:], uint64(len(s)))
+		h.Write(n[:])
+		io.WriteString(h, s)
+	}
 	keys := make([]string, 0, len(components))
 	for k := range components {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	write(Engine)
 	for _, k := range keys {
-		h.Write([]byte(k))
-		h.Write([]byte{'='})
-		h.Write([]byte(components[k]))
-		h.Write([]byte{'\n'})
+		write(k)
+		write(components[k])
 	}
-
-	type relFile struct {
-		rel string
-		abs string
-	}
-	rfiles := make([]relFile, 0, len(files))
+	type relFile struct{ rel, abs string }
+	list := make([]relFile, 0, len(files))
 	for _, f := range files {
 		rel, err := filepath.Rel(baseDir, f)
 		if err != nil {
-			rel = f
+			return "", err
 		}
-		rfiles = append(rfiles, relFile{rel: filepath.ToSlash(rel), abs: f})
+		list = append(list, relFile{filepath.ToSlash(rel), f})
 	}
-	sort.Slice(rfiles, func(i, j int) bool {
-		return rfiles[i].rel < rfiles[j].rel
-	})
-	for _, rf := range rfiles {
-		fh, err := sc.HashFile(rf.abs)
+	sort.Slice(list, func(i, j int) bool { return list[i].rel < list[j].rel })
+	for _, f := range list {
+		sum, err := sc.HashFile(f.abs)
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", errors.New(f.abs + " disappeared during the build")
+		}
 		if err != nil {
 			return "", err
 		}
-		h.Write([]byte(rf.rel))
-		h.Write([]byte{':'})
-		h.Write([]byte(fh))
-		h.Write([]byte{'\n'})
+		write(f.rel)
+		write(sum)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// Key hashes labelled parts together with the engine.
+func Key(parts ...string) string {
+	h := sha256.New()
+	for _, p := range append([]string{Engine}, parts...) {
+		var n [8]byte
+		binary.LittleEndian.PutUint64(n[:], uint64(len(p)))
+		h.Write(n[:])
+		io.WriteString(h, p)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// NewKey starts a cache key that is built up piece by piece.
+func NewKey() hash.Hash {
+	h := sha256.New()
+	io.WriteString(h, Engine+"\n")
+	return h
 }

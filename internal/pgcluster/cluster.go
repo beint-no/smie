@@ -4,11 +4,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -94,68 +97,43 @@ func EnsureRunning() (Info, error) {
 		return Info{}, err
 	}
 
-	// Coordinate initialization/start across parallel worktrees with flock
-	lockPath := filepath.Join(baseDir, "cluster.lock")
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	unlock, err := maven.LockFile(filepath.Join(baseDir, "cluster.lock"))
 	if err != nil {
 		return Info{}, err
 	}
-	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
-		return Info{}, err
-	}
-	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+	defer unlock()
 
 	dataDir := filepath.Join(baseDir, "data")
 	infoPath := filepath.Join(baseDir, "info.json")
 	pgCtl := filepath.Join(binDir, "pg_ctl")
 
-	// Check if already running and reachable
+	var info Info
 	if data, err := os.ReadFile(infoPath); err == nil {
-		var info Info
-		if json.Unmarshal(data, &info) == nil && info.Port > 0 && info.Version == ver {
-			if isPortOpen(info.Port) {
-				return info, nil
-			}
-		}
+		_ = json.Unmarshal(data, &info)
+	}
+	if info.Password != "" && info.Version == ver && serving(dataDir, info.Port) {
+		return info, nil
 	}
 
-	// Initialize cluster once if needed
-	var password string
-	if data, err := os.ReadFile(infoPath); err == nil {
-		var old Info
-		if json.Unmarshal(data, &old) == nil && old.Password != "" {
-			password = old.Password
+	// The cluster runs without fsync, so it is only trusted after a clean shutdown. Otherwise it is made again, which
+	// takes seconds: it holds nothing but migrated copies of schemas.
+	password := info.Password
+	if password == "" || !shutDownCleanly(binDir, dataDir) {
+		_ = exec.Command(pgCtl, "-D", dataDir, "-m", "immediate", "-w", "stop").Run()
+		if err := errors.Join(os.RemoveAll(dataDir), os.RemoveAll(filepath.Join(baseDir, "migrated")), os.Remove(infoPath)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return Info{}, err
 		}
-	}
-	if _, err := os.Stat(filepath.Join(dataDir, "PG_VERSION")); err != nil {
-		_ = os.RemoveAll(dataDir)
-		_ = os.RemoveAll(filepath.Join(baseDir, "migrated"))
 		password = randomHex(16)
 		pwFile := filepath.Join(baseDir, "pw.tmp")
 		if err := os.WriteFile(pwFile, []byte(password), 0o600); err != nil {
 			return Info{}, err
 		}
-		initdb := filepath.Join(binDir, "initdb")
-		cmd := exec.Command(initdb,
-			"-D", dataDir,
-			"--username=vev",
-			"--auth=scram-sha-256",
-			"--pwfile="+pwFile,
-			"--encoding=UTF8",
-			"--locale=C",
-		)
-		out, err := cmd.CombinedOutput()
+		out, err := exec.Command(filepath.Join(binDir, "initdb"), "-D", dataDir, "--username=vev", "--auth=scram-sha-256",
+			"--pwfile="+pwFile, "--encoding=UTF8", "--locale=C", "--no-sync").CombinedOutput()
 		_ = os.Remove(pwFile)
 		if err != nil {
-			return Info{}, fmt.Errorf("initdb failed: %w\n%s", err, string(out))
+			return Info{}, fmt.Errorf("initdb failed: %w\n%s", err, out)
 		}
-	}
-	if password == "" {
-		// Stale dataDir without info.json — reinitialize cleanly
-		_ = os.RemoveAll(dataDir)
-		_ = os.RemoveAll(filepath.Join(baseDir, "migrated"))
-		return Info{}, fmt.Errorf("corrupt pg19 state; rerun to reinitialize")
 	}
 
 	port, err := pickFreePort()
@@ -174,7 +152,7 @@ func EnsureRunning() (Info, error) {
 		return Info{}, fmt.Errorf("pg_ctl start failed: %w\n%s", err, string(out))
 	}
 
-	info := Info{
+	info = Info{
 		Port:     port,
 		User:     "vev",
 		Password: password,
@@ -182,8 +160,70 @@ func EnsureRunning() (Info, error) {
 		BinDir:   binDir,
 	}
 	raw, _ := json.MarshalIndent(info, "", "  ")
-	_ = os.WriteFile(infoPath, raw, 0o600)
+	if err := os.WriteFile(infoPath, raw, 0o600); err != nil {
+		return Info{}, err
+	}
 	return info, nil
+}
+
+// serving reports whether the postmaster of this data directory is alive and listens on port. A port check alone could
+// find some other program.
+func serving(dataDir string, port int) bool {
+	data, err := os.ReadFile(filepath.Join(dataDir, "postmaster.pid"))
+	if err != nil {
+		return false
+	}
+	lines := strings.Split(string(data), "\n")
+	if len(lines) < 4 || strings.TrimSpace(lines[3]) != strconv.Itoa(port) {
+		return false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(lines[0]))
+	return err == nil && syscall.Kill(pid, 0) == nil && isPortOpen(port)
+}
+
+func shutDownCleanly(binDir, dataDir string) bool {
+	cmd := exec.Command(filepath.Join(binDir, "pg_controldata"), "-D", dataDir)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	for line := range strings.Lines(string(out)) {
+		if k, v, ok := strings.Cut(line, ":"); ok && k == "Database cluster state" {
+			return strings.TrimSpace(v) == "shut down"
+		}
+	}
+	return false
+}
+
+// DropDatabase removes a database. Failing to is harmless: it only takes up space.
+func DropDatabase(info Info, name string) {
+	cmd := exec.Command(filepath.Join(info.BinDir, "dropdb"), "-h", "127.0.0.1", "-p", strconv.Itoa(info.Port), "-U", info.User,
+		"--maintenance-db=postgres", "--if-exists", "--force", name)
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+info.Password)
+	_ = cmd.Run()
+}
+
+// Migrated schemas nobody has used for this long are dropped.
+const keepDatabase = 7 * 24 * time.Hour
+
+func dropUnused(info Info, migDir string) {
+	markers, _ := filepath.Glob(filepath.Join(migDir, "*.ok"))
+	for _, marker := range markers {
+		st, err := os.Stat(marker)
+		if err != nil || time.Since(st.ModTime()) < keepDatabase {
+			continue
+		}
+		name := strings.TrimSuffix(filepath.Base(marker), ".ok")
+		unlock, ok, err := maven.TryLockFile(filepath.Join(migDir, name+".lock"))
+		if err != nil || !ok {
+			continue
+		}
+		if os.Remove(marker) == nil {
+			DropDatabase(info, name)
+		}
+		unlock()
+	}
 }
 
 // Stop stops the shared PostgreSQL 19 cluster if running.
@@ -213,31 +253,35 @@ func WithMigratedDatabase(dbName string, migrateFn func(Info) error) (Info, erro
 		return Info{}, err
 	}
 	marker := filepath.Join(migDir, dbName+".ok")
-	if _, err := os.Stat(marker); err == nil {
+	if used(marker) {
 		return info, nil
 	}
 
-	lockPath := filepath.Join(migDir, dbName+".lock")
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	unlock, err := maven.LockFile(filepath.Join(migDir, dbName+".lock"))
 	if err != nil {
 		return Info{}, err
 	}
-	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
-		return Info{}, err
-	}
-	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+	defer unlock()
 
 	// Double-check after acquiring lock
-	if _, err := os.Stat(marker); err == nil {
+	if used(marker) {
 		return info, nil
 	}
 
 	if err := migrateFn(info); err != nil {
 		return Info{}, err
 	}
-	_ = os.WriteFile(marker, []byte(time.Now().UTC().Format(time.RFC3339)), 0o644)
+	if err := os.WriteFile(marker, nil, 0o644); err != nil {
+		return Info{}, err
+	}
+	dropUnused(info, migDir)
 	return info, nil
+}
+
+// used reports whether a database is ready, and records that it is still in use.
+func used(marker string) bool {
+	now := time.Now()
+	return os.Chtimes(marker, now, now) == nil
 }
 
 func isPortOpen(port int) bool {

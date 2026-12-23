@@ -2,9 +2,9 @@ package graph
 
 import (
 	"bufio"
-	"crypto/sha256"
-	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -29,15 +29,15 @@ func RunModuleKSP(
 	ktSrcDirs []string,
 	javaSrcDirs []string,
 	cpJars []string,
-	projectDepJars []string,
+	routeJars []string,
+	routeKey string,
 	abiInputs string,
-	mavenHashes map[string]string,
-	artifacts map[string]*maven.ResolvedArtifact,
-	closures map[string][]string,
+	mavenKey string,
+	deps *maven.Resolution,
 	store *cache.Store,
 	sc *cache.StatCache,
 	pool *worker.Pool,
-	noCache bool,
+	noCache, scratch bool,
 ) (*KSPOutput, []worker.Diagnostic, error) {
 	hasThim := m.Thim != nil && m.Thim.Enabled
 	hasRiss := m.Riss != nil && m.Riss.Enabled
@@ -51,73 +51,30 @@ func RunModuleKSP(
 	outKt := filepath.Join(kspBase, "kotlin")
 	outJava := filepath.Join(kspBase, "java")
 	outRes := filepath.Join(kspBase, "resources")
-	outClasses := filepath.Join(kspBase, "classes")
-	cachesDir := filepath.Join(proj.RootDir, ".smie", "ksp-caches", safeMod)
 
 	// 1. Collect processor JARs & KSP2 runtime JARs
-	var procRoots []string
-	if hasThim {
-		procRoots = append(procRoots, "no.beint.thim:compiler:"+proj.Thim)
+	kspRuntimeCp, kspRuntimeHash, err := toolClasspath(deps, kspTool(proj))
+	if err != nil {
+		return nil, nil, err
 	}
-	if hasRiss {
-		procRoots = append(procRoots, "no.beint.riss:compiler:"+proj.Riss)
+	procCp, procHash, err := toolClasspath(deps, processorTool(proj, m))
+	if err != nil {
+		return nil, nil, err
 	}
-	if hasGeneric {
-		for _, p := range m.KSP.Processors {
-			if resolved, ok := proj.Dependencies[p]; ok {
-				procRoots = append(procRoots, resolved)
-			} else {
-				procRoots = append(procRoots, p)
-			}
-		}
-	}
-
-	kspRuntimeRoots := []string{
-		"com.google.devtools.ksp:symbol-processing-aa-embeddable:" + proj.KSP,
-		"com.google.devtools.ksp:symbol-processing-common-deps:" + proj.KSP,
-		"com.google.devtools.ksp:symbol-processing-api:" + proj.KSP,
-		"org.jetbrains.kotlin:kotlin-stdlib:" + proj.Kotlin,
-		"org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.11.0",
-	}
-
-	kspRuntimeCp, kspRuntimeHash := collectCpAndHash(kspRuntimeRoots, artifacts, closures)
-	procCp, procHash := collectCpAndHash(procRoots, artifacts, closures)
 
 	// 2. Build processor options + auxiliary inputs
 	procOpts := make(map[string]string)
 	extraInputHashes := make(map[string]string)
+	var watchedDirs, watchedFiles []string
 
 	if hasThim {
 		t := m.Thim
-		templatesDir := resolveRootOrMod(proj, m, t.Templates)
-		messagesDir := resolveRootOrMod(proj, m, t.Messages)
+		templatesDir := proj.Path(m, t.Templates)
+		messagesDir := proj.Path(m, t.Messages)
 
-		// Extract sibling project Spring MVC routes into external-routes.tsv (cached by abiInputs!)
 		extRoutesFile := filepath.Join(proj.RootDir, ".smie", "thim", safeMod, "external-routes.tsv")
-		extRoutesKeyFile := extRoutesFile + ".key"
-		routesKey := abiInputs + "|" + strings.Join(projectDepJars, "|")
-		needExtract := true
-		if !noCache {
-			if prev, err := os.ReadFile(extRoutesKeyFile); err == nil && string(prev) == routesKey {
-				if _, err := os.Stat(extRoutesFile); err == nil {
-					needExtract = false
-				}
-			}
-		}
-		if needExtract {
-			if len(projectDepJars) > 0 {
-				resp, err := pool.ExtractThimRoutes(projectDepJars, extRoutesFile)
-				if err != nil {
-					return nil, nil, fmt.Errorf("thim extract routes (%s): %w", m.ID, err)
-				}
-				if !resp.OK {
-					return nil, resp.Diagnostics, fmt.Errorf("thim extract routes (%s): %s", m.ID, formatRespError(resp))
-				}
-			} else {
-				_ = os.MkdirAll(filepath.Dir(extRoutesFile), 0o755)
-				_ = os.WriteFile(extRoutesFile, []byte("thim-external-routes\t1\n"), 0o644)
-			}
-			_ = os.WriteFile(extRoutesKeyFile, []byte(routesKey), 0o644)
+		if err := extractRoutes(pool, store, routeJars, routeKey, extRoutesFile, noCache); err != nil {
+			return nil, nil, fmt.Errorf("module %s: %w", m.ID, err)
 		}
 
 		relMsg, _ := filepath.Rel(proj.RootDir, messagesDir)
@@ -144,12 +101,18 @@ func RunModuleKSP(
 		procOpts["thim.forbiddenModelAnnotations"] = strings.Join(t.ForbiddenModelAnnotations, ",")
 		procOpts["thim.externalRoutes"] = extRoutesFile
 
-		th, _ := sc.HashDir(templatesDir)
-		mh, _ := sc.HashDir(messagesDir)
-		rh, _ := sc.HashFile(extRoutesFile)
-		extraInputHashes["thim.templates"] = th
-		extraInputHashes["thim.messages"] = mh
-		extraInputHashes["thim.externalRoutes"] = rh
+		for name, path := range map[string]string{"thim.templates": templatesDir, "thim.messages": messagesDir} {
+			if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+				continue // a module may have only one of them
+			}
+			watchedDirs = append(watchedDirs, path)
+			if extraInputHashes[name], err = sc.HashDir(path); err != nil {
+				return nil, nil, err
+			}
+		}
+		if extraInputHashes["thim.externalRoutes"], err = sc.HashFile(extRoutesFile); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	if hasRiss {
@@ -171,19 +134,27 @@ func RunModuleKSP(
 				bannedNames[k] = v
 			}
 			if r.LintBannedNamesFile != "" {
-				bf := resolveRootOrMod(proj, m, r.LintBannedNamesFile)
-				for k, v := range loadJavaProperties(bf) {
+				bf := proj.Path(m, r.LintBannedNamesFile)
+				names, err := loadJavaProperties(bf)
+				if err != nil {
+					return nil, nil, fmt.Errorf("module %s: %w", m.ID, err)
+				}
+				for k, v := range names {
 					bannedNames[k] = strings.ReplaceAll(v, ",", " or ")
 				}
-				bh, _ := sc.HashFile(bf)
-				extraInputHashes["riss.bannedFile"] = bh
+				if extraInputHashes["riss.bannedFile"], err = sc.HashFile(bf); err != nil {
+					return nil, nil, err
+				}
+				watchedFiles = append(watchedFiles, bf)
 			}
 
 			baselinePath := ""
 			if r.LintBaseline != "" {
-				baselinePath = resolveRootOrMod(proj, m, r.LintBaseline)
-				blh, _ := sc.HashFile(baselinePath)
-				extraInputHashes["riss.baseline"] = blh
+				baselinePath = proj.Path(m, r.LintBaseline)
+				if extraInputHashes["riss.baseline"], err = sc.HashFile(baselinePath); err != nil {
+					return nil, nil, err
+				}
+				watchedFiles = append(watchedFiles, baselinePath)
 			}
 
 			procOpts["riss.registry"] = r.RegistryName
@@ -225,27 +196,33 @@ func RunModuleKSP(
 	for _, d := range ktSrcDirs {
 		if info, err := os.Stat(d); err == nil && info.IsDir() {
 			existingKtRoots = append(existingKtRoots, d)
-			files, _ := cache.CollectFiles(d, []string{"."}, []string{".kt"})
+			files, err := cache.CollectFiles(d, []string{"."}, []string{".kt"})
+			if err != nil {
+				return nil, nil, err
+			}
 			allSrcFiles = append(allSrcFiles, files...)
 		}
 	}
 	for _, d := range javaSrcDirs {
 		if info, err := os.Stat(d); err == nil && info.IsDir() {
 			existingJavaRoots = append(existingJavaRoots, d)
-			files, _ := cache.CollectFiles(d, []string{"."}, []string{".java"})
+			files, err := cache.CollectFiles(d, []string{"."}, []string{".java"})
+			if err != nil {
+				return nil, nil, err
+			}
 			allSrcFiles = append(allSrcFiles, files...)
 		}
 	}
 
 	// Compute deterministic cache key
 	components := map[string]string{
-		"ksp":         "v1:" + proj.KSP + ":" + proj.Kotlin,
-		"module":      m.ID,
-		"runtime_cp":  kspRuntimeHash,
-		"proc_cp":     procHash,
-		"abi_inputs":  abiInputs,
-		"maven_deps":  mavenHashesString(mavenHashes),
-		"proc_opts":   stableOptsKey(procOpts),
+		"ksp":        "v1:" + proj.KSP + ":" + proj.Kotlin,
+		"module":     m.ID,
+		"runtime_cp": kspRuntimeHash,
+		"proc_cp":    procHash,
+		"abi_inputs": abiInputs,
+		"maven_deps": mavenKey,
+		"proc_opts":  stableOptsKey(procOpts),
 	}
 	for k, v := range extraInputHashes {
 		components["extra:"+k] = v
@@ -261,38 +238,59 @@ func RunModuleKSP(
 		return &KSPOutput{KotlinDir: outKt, JavaDir: outJava, ResourceDir: outRes}, nil, nil
 	}
 
-	// 4. Prepare output dirs & invoke KSP2 inside warm SmieWorker
-	_ = os.RemoveAll(kspBase)
-	_ = os.RemoveAll(cachesDir)
-	for _, d := range []string{outKt, outJava, outRes, outClasses, cachesDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+	// Thim and Riss look at declarations only, so an edit inside a function body can reuse what they generated before.
+	// Other processors might read the source text. What ships is always generated from exactly its own sources.
+	sameDeclarations := ""
+	if !hasGeneric {
+		if sameDeclarations, err = declarationsKey(sc, components, proj.RootDir, allSrcFiles); err != nil {
 			return nil, nil, err
+		}
+		if earlier, ok := store.GetResult(sameDeclarations); ok && !noCache && !scratch {
+			if store.GetDir(string(earlier), kspBase) {
+				syncRissSpec(proj, safeMod, outRes, hasRiss)
+				return &KSPOutput{KotlinDir: outKt, JavaDir: outJava, ResourceDir: outRes}, nil, nil
+			}
 		}
 	}
 
+	// 4. Generate into a fresh directory, then move the result into place
+	tmp, err := TempDir(proj, "ksp")
+	if err != nil {
+		return nil, nil, err
+	}
+	defer os.RemoveAll(tmp)
+	outDir := filepath.Join(tmp, "out")
+	for _, d := range []string{"out/kotlin", "out/java", "out/resources", "classes", "caches", "empty"} {
+		if err := os.MkdirAll(filepath.Join(tmp, d), 0o755); err != nil {
+			return nil, nil, err
+		}
+	}
+	jdk, err := worker.FindJDK()
+	if err != nil {
+		return nil, nil, err
+	}
+
 	if len(existingKtRoots) == 0 {
-		emptyKt := filepath.Join(proj.RootDir, ".smie", "ksp-empty", safeMod)
-		_ = os.MkdirAll(emptyKt, 0o755)
-		existingKtRoots = []string{emptyKt}
+		existingKtRoots = []string{filepath.Join(tmp, "empty")}
 	}
 
 	langVer := kotlinLangVersion(proj.Kotlin)
 	resp, err := pool.RunKSP(worker.KSPRequest{
 		KSPRuntimeCp:      kspRuntimeCp,
 		ProcessorCp:       procCp,
-		ModuleName:        safeMod,
+		ModuleName:        KotlinModuleName(proj, m),
 		SourceRoots:       existingKtRoots,
 		JavaSourceRoots:   existingJavaRoots,
 		Libraries:         cpJars,
 		ProcessorOptions:  procOpts,
 		ProjectBaseDir:    m.Dir,
-		OutputBaseDir:     kspBase,
-		CachesDir:         cachesDir,
-		ClassOutputDir:    outClasses,
-		KotlinOutputDir:   outKt,
-		JavaOutputDir:     outJava,
-		ResourceOutputDir: outRes,
-		JDKHome:           worker.FindJavaHome(),
+		OutputBaseDir:     outDir,
+		CachesDir:         filepath.Join(tmp, "caches"),
+		ClassOutputDir:    filepath.Join(tmp, "classes"),
+		KotlinOutputDir:   filepath.Join(outDir, "kotlin"),
+		JavaOutputDir:     filepath.Join(outDir, "java"),
+		ResourceOutputDir: filepath.Join(outDir, "resources"),
+		JDKHome:           jdk.Home,
 		LanguageVersion:   langVer,
 		APIVersion:        langVer,
 	})
@@ -303,9 +301,41 @@ func RunModuleKSP(
 		return nil, resp.Diagnostics, fmt.Errorf("KSP failed (%s): %s", m.ID, formatRespError(resp))
 	}
 
-	_ = store.PutDir(cacheKey, kspBase)
+	if err := sc.CheckUnchanged(append(allSrcFiles, watchedFiles...), watchedDirs...); err != nil {
+		return nil, nil, err
+	}
+	if err := store.Publish(cacheKey, outDir, kspBase, noCache); err != nil {
+		return nil, nil, err
+	}
+	if sameDeclarations != "" {
+		store.Drop(sameDeclarations) // it may name an entry that is gone
+		if err := store.PutResult(sameDeclarations, []byte(cacheKey)); err != nil {
+			return nil, nil, err
+		}
+	}
 	syncRissSpec(proj, safeMod, outRes, hasRiss)
 	return &KSPOutput{KotlinDir: outKt, JavaDir: outJava, ResourceDir: outRes}, resp.Diagnostics, nil
+}
+
+// extractRoutes writes the Spring MVC routes of other modules to a file, for Thim to check links and generate methods.
+func extractRoutes(pool *worker.Pool, store *cache.Store, jars []string, key, out string, noCache bool) error {
+	key = cache.Key("thim-routes", key)
+	if !noCache && store.GetBlob(key, out) {
+		return nil
+	}
+	// The worker writes next to the cached file and it is moved, because the target may be a read-only cached copy.
+	tmp := out + ".new"
+	resp, err := pool.ExtractThimRoutes(jars, tmp)
+	if err != nil {
+		return err
+	}
+	if !resp.OK {
+		return fmt.Errorf("extract routes: %s", formatRespError(resp))
+	}
+	if noCache {
+		store.Drop(key)
+	}
+	return errors.Join(store.PutBlob(key, tmp), cache.Copy(tmp, out), os.Remove(tmp))
 }
 
 func syncRissSpec(proj *config.Project, safeMod, outRes string, hasRiss bool) {
@@ -326,25 +356,6 @@ func syncRissSpec(proj *config.Project, safeMod, outRes string, hasRiss bool) {
 		}
 		return nil
 	})
-}
-
-func collectCpAndHash(roots []string, artifacts map[string]*maven.ResolvedArtifact, closures map[string][]string) ([]string, string) {
-	seen := make(map[string]bool)
-	var cp []string
-	var parts []string
-	for _, r := range roots {
-		for _, ga := range closures[r] {
-			if art, ok := artifacts[ga]; ok && art.Path != "" && !seen[art.Path] {
-				seen[art.Path] = true
-				cp = append(cp, art.Path)
-				parts = append(parts, ga+"="+art.SHA256)
-			}
-		}
-	}
-	sort.Strings(cp)
-	sort.Strings(parts)
-	h := sha256.Sum256([]byte(strings.Join(parts, ";")))
-	return cp, hex.EncodeToString(h[:])
 }
 
 func stableOptsKey(opts map[string]string) string {
@@ -391,11 +402,11 @@ func formatSortedPairs(m map[string]string) string {
 	return strings.Join(out, ",")
 }
 
-func loadJavaProperties(path string) map[string]string {
+func loadJavaProperties(path string) (map[string]string, error) {
 	out := make(map[string]string)
 	f, err := os.Open(path)
 	if err != nil {
-		return out
+		return nil, err
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
@@ -414,5 +425,5 @@ func loadJavaProperties(path string) map[string]string {
 			out[k] = v
 		}
 	}
-	return out
+	return out, sc.Err()
 }

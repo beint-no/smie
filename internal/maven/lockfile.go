@@ -1,234 +1,280 @@
 package maven
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/BurntSushi/toml"
 )
 
-const LockfileFormatVersion = 2
+const LockfileFormatVersion = 3
 
-type Lockfile struct {
-	FormatVersion int                  `toml:"format_version"`
-	InputHash     string               `toml:"input_hash"`
-	Artifacts     map[string]LockEntry `toml:"artifacts"`
-	Closures      map[string][]string  `toml:"closures"`
+// ErrStaleLock is returned in locked mode when smie.lock does not match smie.toml.
+var ErrStaleLock = errors.New("smie.lock is missing or out of date; run `smie lock` and commit the result")
+
+// lockfile is the TOML form of a Resolution. It holds no machine-specific paths, so it is committed and reviewed.
+type lockfile struct {
+	FormatVersion int                          `toml:"format_version"`
+	InputHash     string                       `toml:"input_hash"`
+	Main          map[string]string            `toml:"main"`
+	Test          map[string]string            `toml:"test"`
+	Tools         map[string]map[string]string `toml:"tools"`
+	Modules       map[string]lockModule        `toml:"modules"`
 }
 
-// LockEntry is 100% machine-independent (never stores absolute user paths!) so smie.lock
-// can be committed cleanly across macOS developers, Linux AX42, worktrees, and CI.
-type LockEntry struct {
-	Version   string   `toml:"version"`
-	SHA256    string   `toml:"sha256,omitempty"`
-	Packaging string   `toml:"packaging,omitempty"` // "pom" for POM-only artifacts; empty for standard JARs
-	Deps      []string `toml:"deps,omitempty"`
+type lockModule struct {
+	SHA256 string            `toml:"sha256,omitempty"`
+	File   string            `toml:"file,omitempty"`
+	Extra  map[string]string `toml:"classifiers,omitempty"`
+	Deps   []string          `toml:"deps,omitempty"`
 }
 
-func ComputeInputHash(roots []string, boms []string, repos []string) string {
+func (req Request) hash(repos []string) string {
 	h := sha256.New()
-	r := append([]string{}, roots...)
-	b := append([]string{}, boms...)
-	rp := append([]string{}, repos...)
-	sort.Strings(r)
-	sort.Strings(b)
-	sort.Strings(rp)
-	h.Write([]byte("v2\n"))
-	h.Write([]byte("roots:" + strings.Join(r, ",") + "\n"))
-	h.Write([]byte("boms:" + strings.Join(b, ",") + "\n"))
-	h.Write([]byte("repos:" + strings.Join(rp, ",") + "\n"))
+	section := func(name string, items []string) {
+		s := append([]string{}, items...)
+		sort.Strings(s)
+		fmt.Fprintf(h, "%s:%s\n", name, strings.Join(s, ","))
+	}
+	fmt.Fprintf(h, "v%d jvm%d\n", LockfileFormatVersion, jvmTarget)
+	section("main", req.Main)
+	section("test", req.Test)
+	section("boms", req.BOMs)
+	tools := map[string]bool{}
+	var keys []string
+	for _, t := range req.Tools {
+		if k := ToolKey(t); !tools[k] {
+			tools[k] = true
+			keys = append(keys, k)
+		}
+	}
+	section("tools", keys)
+	fmt.Fprintf(h, "repos:%s\n", strings.Join(repos, ","))
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func LoadLockfile(rootDir string) (*Lockfile, error) {
-	path := filepath.Join(rootDir, "smie.lock")
-	var lf Lockfile
-	if _, err := toml.DecodeFile(path, &lf); err != nil {
+// Edges are written as `group:artifact[@classifier] [compile|runtime] [pom] [-excluded:module …]`.
+func (e Edge) String() string {
+	s := e.GA
+	if e.Classifier != "" {
+		s += "@" + e.Classifier
+	}
+	if !e.Compile {
+		s += " runtime"
+	} else if !e.Runtime {
+		s += " compile"
+	}
+	if e.NoJar {
+		s += " pom"
+	}
+	for _, x := range e.Exclude {
+		s += " -" + x
+	}
+	return s
+}
+
+func parseEdge(s string) (Edge, error) {
+	f := strings.Fields(s)
+	if len(f) == 0 {
+		return Edge{}, errors.New("empty dependency")
+	}
+	e := Edge{Compile: true, Runtime: true}
+	e.GA, e.Classifier, _ = strings.Cut(f[0], "@")
+	for _, w := range f[1:] {
+		switch {
+		case w == "runtime":
+			e.Compile = false
+		case w == "compile":
+			e.Runtime = false
+		case w == "pom":
+			e.NoJar = true
+		case strings.HasPrefix(w, "-"):
+			e.Exclude = append(e.Exclude, w[1:])
+		default:
+			return Edge{}, fmt.Errorf("unknown dependency flag %q in %q", w, s)
+		}
+	}
+	return e, nil
+}
+
+func readLock(rootDir string) (*lockfile, error) {
+	var lf lockfile
+	if _, err := toml.DecodeFile(filepath.Join(rootDir, "smie.lock"), &lf); err != nil {
 		return nil, err
 	}
 	if lf.FormatVersion != LockfileFormatVersion {
-		return nil, fmt.Errorf("outdated lockfile format %d (want %d)", lf.FormatVersion, LockfileFormatVersion)
+		return nil, fmt.Errorf("smie.lock has format %d, want %d", lf.FormatVersion, LockfileFormatVersion)
 	}
 	return &lf, nil
 }
 
-func SaveLockfile(rootDir string, inputHash string, artifacts map[string]*ResolvedArtifact, closures map[string][]string) error {
-	lf := Lockfile{
-		FormatVersion: LockfileFormatVersion,
-		InputHash:     inputHash,
-		Artifacts:     make(map[string]LockEntry, len(artifacts)),
-		Closures:      make(map[string][]string, len(closures)),
-	}
-	for ga, art := range artifacts {
-		deps := append([]string{}, art.Deps...)
-		sort.Strings(deps)
-		pkg := ""
-		if art.Path == "" {
-			pkg = "pom"
+func (res *Resolution) save(rootDir, inputHash string) error {
+	lf := lockfile{FormatVersion: LockfileFormatVersion, InputHash: inputHash, Main: res.Main, Test: res.Test, Tools: res.Tools, Modules: map[string]lockModule{}}
+	for gav, n := range res.Nodes {
+		m := lockModule{}
+		for cl, jar := range n.Jars {
+			if cl == "" {
+				m.SHA256 = jar.SHA256
+				if jar.File != n.Coord.fileName("", "jar") {
+					m.File = jar.File
+				}
+				continue
+			}
+			if m.Extra == nil {
+				m.Extra = map[string]string{}
+			}
+			m.Extra[cl] = jar.SHA256
 		}
-		lf.Artifacts[ga] = LockEntry{
-			Version:   art.Coord.Version,
-			SHA256:    art.SHA256,
-			Packaging: pkg,
-			Deps:      deps,
+		for _, d := range n.Deps {
+			m.Deps = append(m.Deps, d.String())
 		}
+		lf.Modules[gav] = m
 	}
-	for root, cls := range closures {
-		sorted := append([]string{}, cls...)
-		sort.Strings(sorted)
-		lf.Closures[root] = sorted
+	var buf bytes.Buffer
+	buf.WriteString("# Generated by smie. Commit this file; do not edit it.\n")
+	enc := toml.NewEncoder(&buf)
+	enc.Indent = ""
+	if err := enc.Encode(lf); err != nil {
+		return err
 	}
 	path := filepath.Join(rootDir, "smie.lock")
-	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), time.Now().UnixNano())
-	f, err := os.Create(tmp)
+	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, buf.Bytes()) {
+		return nil
+	}
+	tmp, err := os.CreateTemp(rootDir, ".smie.lock-*")
 	if err != nil {
 		return err
 	}
-	enc := toml.NewEncoder(f)
-	if err := enc.Encode(lf); err != nil {
-		f.Close()
-		os.Remove(tmp)
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(buf.Bytes())
+	if err := errors.Join(err, tmp.Chmod(0o644), tmp.Close()); err != nil {
 		return err
 	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, path)
+	return os.Rename(tmp.Name(), path)
 }
 
-// ResolveWithLockfile resolves Maven dependencies using the portable, SHA-256-verified smie.lock
-// when valid, or resolves via Maven and writes an updated portable smie.lock.
-func ResolveWithLockfile(rootDir string, roots []string, boms []string, repos []string, refresh bool) (map[string]*ResolvedArtifact, map[string][]string, error) {
-	if len(roots) == 0 {
-		return map[string]*ResolvedArtifact{}, map[string][]string{}, nil
+func (lf *lockfile) resolution(r *Resolver) (*Resolution, error) {
+	res := &Resolution{Nodes: make(map[string]*Node, len(lf.Modules)), Main: lf.Main, Test: lf.Test, Tools: lf.Tools}
+	type missing struct {
+		c   Coord
+		jar *Jar
 	}
-	inputHash := ComputeInputHash(roots, boms, repos)
-	resolver := NewResolver(repos)
-
-	if !refresh {
-		if lf, err := LoadLockfile(rootDir); err == nil && lf.InputHash == inputHash {
-			artifacts, missing, err := hydrateFromLockfile(lf, resolver)
-			if err == nil {
-				if len(missing) > 0 {
-					if err := downloadLockedMissing(missing, artifacts, resolver); err != nil {
-						return nil, nil, err
-					}
-				}
-				return artifacts, lf.Closures, nil
+	var todo []missing
+	for gav, m := range lf.Modules {
+		c, err := ParseCoord(gav)
+		if err != nil {
+			return nil, err
+		}
+		n := &Node{Coord: c, Jars: map[string]*Jar{}}
+		add := func(cl, file, sum string) {
+			if file == "" {
+				file = c.fileName(cl, "jar")
+			}
+			jar := &Jar{File: file, SHA256: sum, Path: r.localPath(c, file)}
+			n.Jars[cl] = jar
+			if _, err := os.Stat(jar.Path); err != nil {
+				todo = append(todo, missing{c, jar})
 			}
 		}
-	}
-
-	artifacts, closures, err := resolver.ResolveAll(roots, boms)
-	if err != nil {
-		return nil, nil, err
-	}
-	_ = SaveLockfile(rootDir, inputHash, artifacts, closures)
-	return artifacts, closures, nil
-}
-
-type missingLockedArtifact struct {
-	ga    string
-	coord Coord
-	entry LockEntry
-}
-
-func hydrateFromLockfile(lf *Lockfile, resolver *Resolver) (map[string]*ResolvedArtifact, []missingLockedArtifact, error) {
-	artifacts := make(map[string]*ResolvedArtifact, len(lf.Artifacts))
-	var missing []missingLockedArtifact
-	for ga, entry := range lf.Artifacts {
-		parts := strings.SplitN(ga, ":", 2)
-		if len(parts) != 2 {
-			return nil, nil, fmt.Errorf("invalid lockfile coordinate %q", ga)
+		if m.SHA256 != "" {
+			add("", m.File, m.SHA256)
 		}
-		c := Coord{Group: parts[0], Artifact: parts[1], Version: entry.Version}
-		if entry.Packaging == "pom" {
-			artifacts[ga] = &ResolvedArtifact{Coord: c, Deps: entry.Deps}
-			continue
+		for cl, sum := range m.Extra {
+			add(cl, "", sum)
 		}
-		if p, ok := resolver.LocateLocalArtifact(c, "jar"); ok {
-			artifacts[ga] = &ResolvedArtifact{
-				Coord:  c,
-				Path:   p,
-				SHA256: entry.SHA256,
-				Deps:   entry.Deps,
-			}
-			continue
-		}
-		missing = append(missing, missingLockedArtifact{ga: ga, coord: c, entry: entry})
-	}
-	return artifacts, missing, nil
-}
-
-func downloadLockedMissing(missing []missingLockedArtifact, artifacts map[string]*ResolvedArtifact, resolver *Resolver) error {
-	var (
-		mu       sync.Mutex
-		firstErr error
-		wg       sync.WaitGroup
-	)
-	sem := make(chan struct{}, 16)
-	for _, item := range missing {
-		wg.Add(1)
-		go func(m missingLockedArtifact) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			p, h, err := resolver.EnsureArtifactVerified(m.coord, "jar", m.entry.SHA256)
-			mu.Lock()
-			defer mu.Unlock()
+		for _, s := range m.Deps {
+			e, err := parseEdge(s)
 			if err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				return
+				return nil, fmt.Errorf("smie.lock: %s: %w", gav, err)
 			}
-			artifacts[m.ga] = &ResolvedArtifact{
-				Coord:  m.coord,
-				Path:   p,
-				SHA256: h,
-				Deps:   m.entry.Deps,
+			n.Deps = append(n.Deps, e)
+		}
+		res.Nodes[gav] = n
+	}
+	var mu sync.Mutex
+	var errs []error
+	var wg sync.WaitGroup
+	for _, t := range todo {
+		wg.Go(func() {
+			path, sum, err := r.ensureFile(t.c, t.jar.File)
+			if err == nil && sum != t.jar.SHA256 {
+				_ = os.Remove(path)
+				err = fmt.Errorf("%s: checksum %s does not match smie.lock (%s)", t.c, sum, t.jar.SHA256)
 			}
-		}(item)
+			if err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+		})
 	}
 	wg.Wait()
-	return firstErr
+	return res, errors.Join(errs...)
 }
 
-// VerifyLockfileChecksums checks every JAR listed in smie.lock against its on-disk SHA-256.
-func VerifyLockfileChecksums(rootDir string, repos []string) (checked int, mismatches []string, err error) {
-	lf, err := LoadLockfile(rootDir)
+// LockMode says what to do when smie.lock does not match smie.toml.
+type LockMode int
+
+const (
+	UpdateLock  LockMode = iota // resolve again and write smie.lock
+	RequireLock                 // fail, for CI and deploys
+	RefreshLock                 // always resolve again, accepting changed checksums
+)
+
+// ResolveWorkspace returns the workspace's dependencies from smie.lock, resolving and rewriting it when it is stale.
+func ResolveWorkspace(rootDir string, req Request, repos []string, mode LockMode) (*Resolution, error) {
+	r := NewResolver(repos)
+	inputHash := req.hash(r.Repos)
+	old, lockErr := readLock(rootDir)
+	if mode != RefreshLock && lockErr == nil && old.InputHash == inputHash {
+		return old.resolution(r)
+	}
+	if mode == RequireLock {
+		return nil, ErrStaleLock
+	}
+	res, err := r.Resolve(req)
+	if err != nil {
+		return nil, err
+	}
+	if lockErr == nil && mode != RefreshLock {
+		for gav, m := range old.Modules {
+			if n := res.Nodes[gav]; n != nil && m.SHA256 != "" && n.Jars[""] != nil && n.Jars[""].SHA256 != m.SHA256 {
+				return nil, fmt.Errorf("%s: checksum %s does not match smie.lock (%s); a released version must never change", gav, n.Jars[""].SHA256, m.SHA256)
+			}
+		}
+	}
+	if err := res.save(rootDir, inputHash); err != nil {
+		return nil, fmt.Errorf("write smie.lock: %w", err)
+	}
+	return res, nil
+}
+
+// VerifyLock hashes every locked JAR on disk and returns the ones that do not match smie.lock.
+func VerifyLock(rootDir string, repos []string) (checked int, problems []string, err error) {
+	lf, err := readLock(rootDir)
 	if err != nil {
 		return 0, nil, err
 	}
-	resolver := NewResolver(repos)
-	for ga, entry := range lf.Artifacts {
-		if entry.Packaging == "pom" || entry.SHA256 == "" {
-			continue
-		}
-		parts := strings.SplitN(ga, ":", 2)
-		if len(parts) != 2 {
-			continue
-		}
-		c := Coord{Group: parts[0], Artifact: parts[1], Version: entry.Version}
-		p, ok := resolver.LocateLocalArtifact(c, "jar")
-		if !ok {
-			mismatches = append(mismatches, fmt.Sprintf("%s:%s missing locally", ga, entry.Version))
-			continue
-		}
-		actual, ok := fileSHA256IfExists(p)
-		if !ok || actual != entry.SHA256 {
-			mismatches = append(mismatches, fmt.Sprintf("%s:%s checksum mismatch (got %s, want %s)", ga, entry.Version, actual, entry.SHA256))
-		}
-		checked++
+	res, err := lf.resolution(NewResolver(repos))
+	if err != nil {
+		return 0, nil, err
 	}
-	sort.Strings(mismatches)
-	return checked, mismatches, nil
+	for gav, n := range res.Nodes {
+		for _, jar := range n.Jars {
+			checked++
+			if sum, err := fileSHA256(jar.Path); err != nil || sum != jar.SHA256 {
+				problems = append(problems, fmt.Sprintf("%s: %s does not match smie.lock", gav, jar.Path))
+			}
+		}
+	}
+	sort.Strings(problems)
+	return checked, problems, nil
 }

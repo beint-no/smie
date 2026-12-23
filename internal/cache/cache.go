@@ -1,11 +1,12 @@
+// Package cache stores build outputs by the hash of their inputs, shared by every worktree of a user.
 package cache
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,18 +16,19 @@ import (
 	"github.com/beint-no/smie/internal/maven"
 )
 
-// Store manages the content-addressable build cache under ~/.smie/cache.
+// Engine identifies the code that turns inputs into outputs. It is part of every key, so a new Smie, worker or JDK
+// never reuses what an older one produced.
+var Engine = "dev"
+
+// Store is the cache under SMIE_HOME/cache. An entry is a directory that is prepared aside and renamed into place, so
+// it is either complete or absent. Its files are read-only: on Linux they are hard-linked into worktrees.
 type Store struct {
 	Dir string
 }
 
-func NewStore() *Store {
-	return &Store{
-		Dir: filepath.Join(maven.SmieHome(), "cache"),
-	}
-}
+func NewStore() *Store { return &Store{Dir: filepath.Join(maven.SmieHome(), "cache")} }
 
-// EntryMeta records metadata about a cached build output for `smie explain`.
+// EntryMeta describes a cached module for `smie explain`.
 type EntryMeta struct {
 	Key        string            `json:"key"`
 	ModuleID   string            `json:"module_id"`
@@ -35,368 +37,268 @@ type EntryMeta struct {
 	Components map[string]string `json:"components"`
 }
 
-// ComputeKey computes a deterministic SHA-256 cache key from named components
-// and a sorted list of source/resource files.
-func ComputeKey(components map[string]string, files []string) (string, error) {
-	h := sha256.New()
-	keys := make([]string, 0, len(components))
-	for k := range components {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		h.Write([]byte(k))
-		h.Write([]byte{'='})
-		h.Write([]byte(components[k]))
-		h.Write([]byte{'\n'})
-	}
+func (s *Store) entry(key string) string { return filepath.Join(s.Dir, key[:2], key) }
 
-	sortedFiles := append([]string{}, files...)
-	sort.Strings(sortedFiles)
-	for _, f := range sortedFiles {
-		fh, err := hashFile(f)
-		if err != nil {
-			return "", err
-		}
-		h.Write([]byte(filepath.ToSlash(f)))
-		h.Write([]byte{':'})
-		h.Write([]byte(fh))
-		h.Write([]byte{'\n'})
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
+func (s *Store) JarPath(key string) string { return filepath.Join(s.entry(key), "output.jar") }
 
-// ComputeKeyWithRelFiles hashes files using their relative path (so cache keys are
-// portable across git worktrees!).
-func ComputeKeyWithRelFiles(components map[string]string, baseDir string, files []string) (string, error) {
-	h := sha256.New()
-	keys := make([]string, 0, len(components))
-	for k := range components {
-		keys = append(keys, k)
+// put builds an entry in a temporary directory and publishes it. When another process has stored the same key the
+// existing entry stays, because others may be reading it.
+func (s *Store) put(key string, fill func(dir string) error) error {
+	dst := s.entry(key)
+	if _, err := os.Stat(dst); err == nil {
+		return nil
 	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		h.Write([]byte(k))
-		h.Write([]byte{'='})
-		h.Write([]byte(components[k]))
-		h.Write([]byte{'\n'})
+	tmpRoot := filepath.Join(s.Dir, "tmp")
+	if err := errors.Join(os.MkdirAll(tmpRoot, 0o755), os.MkdirAll(filepath.Dir(dst), 0o755)); err != nil {
+		return err
 	}
-
-	type relFile struct {
-		rel string
-		abs string
-	}
-	rfiles := make([]relFile, 0, len(files))
-	for _, f := range files {
-		rel, err := filepath.Rel(baseDir, f)
-		if err != nil {
-			rel = f
-		}
-		rfiles = append(rfiles, relFile{rel: filepath.ToSlash(rel), abs: f})
-	}
-	sort.Slice(rfiles, func(i, j int) bool {
-		return rfiles[i].rel < rfiles[j].rel
-	})
-	for _, rf := range rfiles {
-		fh, err := hashFile(rf.abs)
-		if err != nil {
-			return "", err
-		}
-		h.Write([]byte(rf.rel))
-		h.Write([]byte{':'})
-		h.Write([]byte(fh))
-		h.Write([]byte{'\n'})
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func (s *Store) JarPath(key string) string {
-	return filepath.Join(s.Dir, key[:2], key, "output.jar")
-}
-
-func (s *Store) MetaPath(key string) string {
-	return filepath.Join(s.Dir, key[:2], key, "meta.json")
-}
-
-func (s *Store) TestPassPath(key string) string {
-	return filepath.Join(s.Dir, key[:2], key, "test.ok")
-}
-
-// GetJar checks if key is in the cache, copies it to destJar (skipped if destJar already has this key), and returns its ABI hash.
-func (s *Store) GetJar(key, destJar string) (abiHash string, hit bool) {
-	cachedJar := s.JarPath(key)
-	if _, err := os.Stat(cachedJar); err != nil {
-		return "", false
-	}
-	metaBytes, err := os.ReadFile(s.MetaPath(key))
+	tmp, err := os.MkdirTemp(tmpRoot, "put-*")
 	if err != nil {
-		return "", false
+		return err
 	}
-	var meta EntryMeta
-	if err := json.Unmarshal(metaBytes, &meta); err != nil {
-		return "", false
+	defer os.RemoveAll(tmp)
+	if err := errors.Join(os.Chmod(tmp, 0o755), fill(tmp)); err != nil {
+		return err
 	}
-	keyStamp := destJar + ".key"
-	if cur, err := os.ReadFile(keyStamp); err == nil && string(cur) == key {
-		if _, err := os.Stat(destJar); err == nil {
-			return meta.ABISHA256, true
+	if err := os.Rename(tmp, dst); err != nil {
+		if _, statErr := os.Stat(dst); statErr == nil {
+			return nil
 		}
+		return err
 	}
-	if err := copyFile(cachedJar, destJar); err != nil {
+	return nil
+}
+
+// hit reports whether an entry exists and records its use for garbage collection.
+func (s *Store) hit(key string) bool {
+	dir := s.entry(key)
+	info, err := os.Stat(dir)
+	if err != nil {
+		return false
+	}
+	if now := time.Now(); now.Sub(info.ModTime()) > time.Hour {
+		_ = os.Chtimes(dir, now, now)
+	}
+	return true
+}
+
+// Drop removes an entry, for builds that must not trust the cache.
+func (s *Store) Drop(key string) {
+	tmpRoot := filepath.Join(s.Dir, "tmp")
+	_ = os.MkdirAll(tmpRoot, 0o755)
+	aside := filepath.Join(tmpRoot, fmt.Sprintf("drop-%s-%d", key[:12], time.Now().UnixNano()))
+	if os.Rename(s.entry(key), aside) == nil {
+		_ = os.RemoveAll(aside)
+	}
+}
+
+// GetJar puts a cached module JAR at destJar and returns its ABI hash.
+func (s *Store) GetJar(key, destJar string) (abiHash string, ok bool) {
+	if !s.hit(key) {
 		return "", false
 	}
-	_ = os.WriteFile(keyStamp, []byte(key), 0o644)
+	meta, ok := s.GetMeta(key)
+	if !ok || s.materialize(key, s.JarPath(key), destJar) != nil {
+		return "", false
+	}
 	return meta.ABISHA256, true
 }
 
-// PutJar stores destJar and its metadata atomically into the CAS cache.
 func (s *Store) PutJar(key, moduleID, srcJar, abiHash string, components map[string]string) error {
-	dir := filepath.Join(s.Dir, key[:2], key)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	if err := copyFile(srcJar, s.JarPath(key)); err != nil {
-		return err
-	}
-	_ = os.WriteFile(srcJar+".key", []byte(key), 0o644)
-	meta := EntryMeta{
-		Key:        key,
-		ModuleID:   moduleID,
-		ABISHA256:  abiHash,
-		CreatedAt:  time.Now().UTC(),
-		Components: components,
-	}
-	data, err := json.MarshalIndent(meta, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := fmt.Sprintf("%s.tmp.%d", s.MetaPath(key), time.Now().UnixNano())
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.MetaPath(key))
+	return s.put(key, func(dir string) error {
+		meta := EntryMeta{Key: key, ModuleID: moduleID, ABISHA256: abiHash, CreatedAt: time.Now().UTC(), Components: components}
+		data, err := json.MarshalIndent(meta, "", "  ")
+		if err != nil {
+			return err
+		}
+		return errors.Join(store(srcJar, filepath.Join(dir, "output.jar")), os.WriteFile(filepath.Join(dir, "meta.json"), data, 0o444))
+	})
 }
 
-func (s *Store) HasTestPass(key string) bool {
-	_, err := os.Stat(s.TestPassPath(key))
-	return err == nil
-}
-
-func (s *Store) PutTestPass(key string, summary []byte) error {
-	dir := filepath.Join(s.Dir, key[:2], key)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(s.TestPassPath(key), summary, 0o644)
-}
-
-func (s *Store) GetTestPass(key string) ([]byte, bool) {
-	b, err := os.ReadFile(s.TestPassPath(key))
-	if err != nil {
-		return nil, false
-	}
-	return b, true
-}
-
-// GetMeta reads the stored EntryMeta for a cached build key (used by `smie explain`).
 func (s *Store) GetMeta(key string) (*EntryMeta, bool) {
 	if len(key) < 2 {
 		return nil, false
 	}
-	b, err := os.ReadFile(s.MetaPath(key))
-	if err != nil {
-		return nil, false
-	}
 	var m EntryMeta
-	if err := json.Unmarshal(b, &m); err != nil {
+	b, err := os.ReadFile(filepath.Join(s.entry(key), "meta.json"))
+	if err != nil || json.Unmarshal(b, &m) != nil {
 		return nil, false
 	}
 	return &m, true
 }
 
-// BlobPath returns the CAS path for an arbitrary named blob (e.g. spring.components, check results).
-func (s *Store) BlobPath(key, name string) string {
-	return filepath.Join(s.Dir, key[:2], key, name)
+// GetResult returns the stored summary of a check or test run that passed.
+func (s *Store) GetResult(key string) ([]byte, bool) {
+	if !s.hit(key) {
+		return nil, false
+	}
+	b, err := os.ReadFile(filepath.Join(s.entry(key), "result"))
+	return b, err == nil
 }
 
-func (s *Store) GetBlob(key, name, destPath string) bool {
-	if len(key) < 2 {
-		return false
-	}
-	src := s.BlobPath(key, name)
-	if _, err := os.Stat(src); err != nil {
-		return false
-	}
-	stamp := destPath + ".key"
-	if cur, err := os.ReadFile(stamp); err == nil && string(cur) == key {
-		if _, err := os.Stat(destPath); err == nil {
-			return true
-		}
-	}
-	if err := copyFile(src, destPath); err != nil {
-		return false
-	}
-	_ = os.WriteFile(stamp, []byte(key), 0o644)
-	return true
+func (s *Store) PutResult(key string, summary []byte) error {
+	return s.put(key, func(dir string) error { return os.WriteFile(filepath.Join(dir, "result"), summary, 0o444) })
 }
 
-func (s *Store) PutBlob(key, name, srcPath string) error {
-	if len(key) < 2 {
-		return fmt.Errorf("invalid cache key")
-	}
-	dst := s.BlobPath(key, name)
-	if err := copyFile(srcPath, dst); err != nil {
-		return err
-	}
-	_ = os.WriteFile(srcPath+".key", []byte(key), 0o644)
-	return nil
+// Passed reports whether a check with this key has passed before.
+func (s *Store) Passed(key string) bool { _, ok := s.GetResult(key); return ok }
+
+func (s *Store) PutPassed(key string) error { return s.PutResult(key, nil) }
+
+func (s *Store) GetBlob(key, destPath string) bool {
+	return s.hit(key) && s.materialize(key, filepath.Join(s.entry(key), "blob"), destPath) == nil
 }
 
-// DirPath returns the CAS directory path for cached generated trees (Vev, KSP2, generators).
-func (s *Store) DirPath(key string) string {
-	return filepath.Join(s.Dir, key[:2], key, "tree")
+func (s *Store) PutBlob(key, srcPath string) error {
+	return s.put(key, func(dir string) error { return store(srcPath, filepath.Join(dir, "blob")) })
 }
 
-// GetDir restores a cached directory tree into destDir via APFS CoW / hardlinks (zero-I/O skip if stamp matches).
+// Blob returns the path of a cached file inside the store, creating it first when it is missing.
+func (s *Store) Blob(key string, create func(path string) error) (string, error) {
+	path := filepath.Join(s.entry(key), "blob")
+	if s.hit(key) {
+		return path, nil
+	}
+	err := s.put(key, func(dir string) error {
+		tmp := filepath.Join(dir, "blob")
+		return errors.Join(create(tmp), os.Chmod(tmp, 0o444))
+	})
+	return path, err
+}
+
+// GetDir replaces destDir with a cached directory tree.
 func (s *Store) GetDir(key, destDir string) bool {
-	keyStamp := destDir + ".key"
-	if cur, err := os.ReadFile(keyStamp); err == nil && string(cur) == key {
+	if !s.hit(key) {
+		return false
+	}
+	stamp := stampPath(destDir)
+	if cur, err := os.ReadFile(stamp); err == nil && string(cur) == key {
 		if info, err := os.Stat(destDir); err == nil && info.IsDir() {
 			return true
 		}
 	}
-	srcDir := s.DirPath(key)
-	marker := filepath.Join(s.Dir, key[:2], key, "tree.ok")
-	if _, err := os.Stat(marker); err != nil {
-		return false
+	return ResetDir(destDir) == nil && copyTree(filepath.Join(s.entry(key), "tree"), destDir) == nil && os.WriteFile(stamp, []byte(key), 0o644) == nil
+}
+
+// Publish stores a freshly generated tree and moves it to destDir. With replace it overwrites what the cache held.
+func (s *Store) Publish(key, tmpDir, destDir string, replace bool) error {
+	if replace {
+		s.Drop(key)
 	}
-	_ = os.RemoveAll(destDir)
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return false
+	if err := s.put(key, func(dir string) error { return copyTree(tmpDir, filepath.Join(dir, "tree")) }); err != nil {
+		return err
 	}
-	err := filepath.WalkDir(srcDir, func(path string, de os.DirEntry, err error) error {
+	if err := ResetDir(destDir); err != nil {
+		return err
+	}
+	return errors.Join(os.Remove(destDir), os.Rename(tmpDir, destDir), os.WriteFile(stampPath(destDir), []byte(key), 0o644))
+}
+
+// ResetDir empties a generated directory. Its stamp goes first: an interrupted build must never leave a stamp that
+// vouches for a directory with something else in it.
+func ResetDir(dir string) error {
+	if err := os.Remove(stampPath(dir)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	return os.MkdirAll(dir, 0o755)
+}
+
+func stampPath(path string) string { return path + ".key" }
+
+// materialize copies a cached file to dst unless its stamp says it is already there.
+func (s *Store) materialize(key, src, dst string) error {
+	stamp := stampPath(dst)
+	if cur, err := os.ReadFile(stamp); err == nil && string(cur) == key {
+		if _, err := os.Stat(dst); err == nil {
+			return nil
+		}
+	}
+	if err := os.Remove(stamp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := Copy(src, dst); err != nil {
+		return err
+	}
+	return os.WriteFile(stamp, []byte(key), 0o644)
+}
+
+func store(src, dst string) error {
+	if err := Copy(src, dst); err != nil {
+		return err
+	}
+	return os.Chmod(dst, 0o444)
+}
+
+func copyTree(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, de fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		rel, err := filepath.Rel(srcDir, path)
-		if err != nil || rel == "." {
-			return err
-		}
-		dst := filepath.Join(destDir, rel)
-		if de.IsDir() {
-			return os.MkdirAll(dst, 0o755)
-		}
-		return copyFile(path, dst)
-	})
-	if err != nil {
-		return false
-	}
-	_ = os.WriteFile(keyStamp, []byte(key), 0o644)
-	return true
-}
-
-// PutDir stores srcDir into the CAS cache atomically via APFS CoW / hardlinks.
-func (s *Store) PutDir(key, srcDir string) error {
-	base := filepath.Join(s.Dir, key[:2], key)
-	treeDir := filepath.Join(base, "tree")
-	tmpDir := fmt.Sprintf("%s.tmp.%d", treeDir, time.Now().UnixNano())
-	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
-		return err
-	}
-	err := filepath.WalkDir(srcDir, func(path string, de os.DirEntry, err error) error {
+		rel, err := filepath.Rel(src, path)
 		if err != nil {
 			return err
 		}
-		rel, err := filepath.Rel(srcDir, path)
-		if err != nil || rel == "." {
-			return err
-		}
-		dst := filepath.Join(tmpDir, rel)
 		if de.IsDir() {
-			return os.MkdirAll(dst, 0o755)
+			return os.MkdirAll(filepath.Join(dst, rel), 0o755)
 		}
-		return copyFile(path, dst)
+		return store(path, filepath.Join(dst, rel))
 	})
-	if err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return err
-	}
-	_ = os.RemoveAll(treeDir)
-	if err := os.Rename(tmpDir, treeDir); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return err
-	}
-	_ = os.WriteFile(srcDir+".key", []byte(key), 0o644)
-	return os.WriteFile(filepath.Join(base, "tree.ok"), []byte("ok"), 0o644)
 }
 
-func hashFile(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// CowCopy copies src to dst using APFS clonefile on macOS (or hardlinks on Linux), with io.Copy fallback.
-func CowCopy(src, dst string) error {
-	return copyFile(src, dst)
-}
-
-func copyFile(src, dst string) error {
+// Copy makes dst a copy-on-write clone of src where the file system supports it, and otherwise a hard link or a plain
+// copy. dst is replaced atomically, so readers see the old file or the new one.
+func Copy(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	return cowCopy(src, dst)
+	tmp := fmt.Sprintf("%s.tmp-%d-%d", dst, os.Getpid(), time.Now().UnixNano())
+	defer os.Remove(tmp)
+	if clone(src, tmp) != nil {
+		if err := copyBytes(src, tmp); err != nil {
+			return err
+		}
+	}
+	return os.Rename(tmp, dst)
 }
 
-func copyFileFallback(src, dst string) error {
+func copyBytes(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	tmp := fmt.Sprintf("%s.tmp.%d", dst, time.Now().UnixNano())
-	out, err := os.Create(tmp)
+	out, err := os.Create(dst)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if err := out.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, dst)
+	_, err = io.Copy(out, in)
+	return errors.Join(err, out.Close())
 }
 
-// CollectFiles walks the given directories (relative to baseDir) and returns matching files.
+// CollectFiles returns the files under the given directories of baseDir, optionally by extension. A directory that
+// does not exist has no files; any other problem is an error.
 func CollectFiles(baseDir string, dirs []string, exts []string) ([]string, error) {
 	var out []string
-	extSet := make(map[string]bool, len(exts))
-	for _, e := range exts {
-		extSet[strings.ToLower(e)] = true
-	}
 	for _, d := range dirs {
-		absDir := filepath.Join(baseDir, d)
-		info, err := os.Stat(absDir)
-		if err != nil || !info.IsDir() {
+		root := filepath.Join(baseDir, d)
+		if _, err := os.Stat(root); errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		err = filepath.WalkDir(absDir, func(path string, de os.DirEntry, err error) error {
-			if err != nil || de.IsDir() {
+		err := filepath.WalkDir(root, func(path string, de fs.DirEntry, err error) error {
+			if err != nil || de.IsDir() || de.Name() == ".DS_Store" {
 				return err
 			}
-			if len(extSet) == 0 || extSet[strings.ToLower(filepath.Ext(de.Name()))] {
+			if len(exts) == 0 {
 				out = append(out, path)
+			}
+			for _, e := range exts {
+				if strings.EqualFold(e, filepath.Ext(path)) {
+					out = append(out, path)
+					break
+				}
 			}
 			return nil
 		})

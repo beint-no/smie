@@ -1,7 +1,6 @@
 package checks
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -21,7 +20,12 @@ var reAgentsAPILink = regexp.MustCompile(`\b(?:GET|POST|PUT|PATCH|DELETE) /(?:ap
 // *.agents.json catalogs (100% parity with VerifyAgentsApiLinks.java, pure Go in < 2 ms).
 func runAgentsAPILinksCheck(proj *config.Project, chk config.CheckConfig, store *cache.Store, sc *cache.StatCache, noCache bool) error {
 	var specFiles []string
-	roots := []string{filepath.Join(proj.RootDir, ".smie", "riss-spec")}
+	var roots []string
+	for _, id := range proj.ModuleOrder {
+		if r := proj.Modules[id].Riss; r != nil && r.Enabled {
+			roots = append(roots, filepath.Join(proj.RootDir, ".smie", "riss-spec", strings.ReplaceAll(id, ":", "__")))
+		}
+	}
 	for _, in := range chk.Inputs {
 		p := in
 		if !filepath.IsAbs(p) {
@@ -47,7 +51,7 @@ func runAgentsAPILinksCheck(proj *config.Project, chk config.CheckConfig, store 
 		return fmt.Errorf("no *.agents.json catalogs found")
 	}
 
-	h := sha256.New()
+	h := cache.NewKey()
 	h.Write([]byte("agents-api-links:v1\n"))
 	for _, f := range specFiles {
 		fh, err := sc.HashFile(f)
@@ -57,7 +61,7 @@ func runAgentsAPILinksCheck(proj *config.Project, chk config.CheckConfig, store 
 		h.Write([]byte(filepath.Base(f) + "=" + fh + "\n"))
 	}
 	cacheKey := hex.EncodeToString(h.Sum(nil))
-	if !noCache && store.HasTestPass(cacheKey) {
+	if !noCache && store.Passed(cacheKey) {
 		return nil
 	}
 
@@ -128,7 +132,7 @@ func runAgentsAPILinksCheck(proj *config.Project, chk config.CheckConfig, store 
 		return fmt.Errorf("unknown AgentsAPI references: %v", unknown)
 	}
 
-	_ = store.PutTestPass(cacheKey, []byte("ok"))
+	_ = store.PutPassed(cacheKey)
 	return nil
 }
 

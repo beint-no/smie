@@ -2,24 +2,26 @@ package runner
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
 	"github.com/beint-no/smie/internal/config"
+	"github.com/beint-no/smie/internal/graph"
+	"github.com/beint-no/smie/internal/testkit"
 )
 
 func TestJUnitExecutionAndCaching(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("SMIE_HOME", filepath.Join(tmp, "smie_home"))
+	testkit.Home(t)
 
 	writeTestFile(t, filepath.Join(tmp, "smie.toml"), `[workspace]
 name = "junit-ws"
 kotlin = "2.5.20-Beta1"
-junit = "1.12.2"
 modules = ["calc"]
 
 [dependencies]
-junit-jupiter = "org.junit.jupiter:junit-jupiter:5.12.2"
+junit-jupiter = "org.junit.jupiter:junit-jupiter:6.1.3"
 `)
 
 	writeTestFile(t, filepath.Join(tmp, "calc", "smie.toml"), `type = "app"
@@ -70,8 +72,14 @@ class CalcTest {
 	}
 
 	// 3. Run main
-	if err := RunMain(proj, "calc", nil); err != nil {
-		t.Fatalf("RunMain: %v", err)
+	build, err := graph.Build(proj, graph.BuildOptions{Targets: []string{"calc"}, Jobs: 2, WriteDevLaunch: true})
+	if err != nil || !build.OK {
+		t.Fatalf("build: %v %+v", err, build)
+	}
+	launch := build.Modules["calc"].Launch
+	out, err := exec.Command(launch.Java, "@"+filepath.Join(launch.Dir, "java.args")).CombinedOutput()
+	if err != nil || string(out) != "5\n" {
+		t.Fatalf("run main: %v, output %q", err, out)
 	}
 
 	// 4. Failing test reports structured failure
@@ -100,16 +108,15 @@ class CalcTest {
 // and re-running downstream JUnit tests!
 func TestSoundTestInvalidationOnUpstreamImplEdit(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("SMIE_HOME", filepath.Join(tmp, "smie_home"))
+	testkit.Home(t)
 
 	writeTestFile(t, filepath.Join(tmp, "smie.toml"), `[workspace]
 name = "sound-test-ws"
 kotlin = "2.5.20-Beta1"
-junit = "1.12.2"
 modules = ["core", "app"]
 
 [dependencies]
-junit-jupiter = "org.junit.jupiter:junit-jupiter:5.12.2"
+junit-jupiter = "org.junit.jupiter:junit-jupiter:6.1.3"
 `)
 	writeTestFile(t, filepath.Join(tmp, "core", "src", "main", "kotlin", "MathLib.kt"), `package core
 object MathLib {

@@ -1,7 +1,6 @@
 package checks
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -32,7 +31,7 @@ func hasAnyThimModule(proj *config.Project, buildRes *graph.BuildResult) bool {
 }
 
 func collectBuiltJarsAndKey(buildRes *graph.BuildResult, salt string) ([]string, string) {
-	h := sha256.New()
+	h := cache.NewKey()
 	h.Write([]byte(salt + "\n"))
 	var jars []string
 	for _, id := range buildRes.ModuleOrder {
@@ -53,7 +52,7 @@ func runThimMessageUsage(buildRes *graph.BuildResult, store *cache.Store, pool *
 	if len(jars) == 0 {
 		return nil
 	}
-	if !noCache && store.HasTestPass(ck) {
+	if !noCache && store.Passed(ck) {
 		return nil
 	}
 	resp, err := pool.VerifyThimMessageUsage(jars)
@@ -66,7 +65,7 @@ func runThimMessageUsage(buildRes *graph.BuildResult, store *cache.Store, pool *
 		}
 		return fmt.Errorf("thim message usage check failed")
 	}
-	_ = store.PutTestPass(ck, []byte("ok"))
+	_ = store.PutPassed(ck)
 	return nil
 }
 
@@ -75,7 +74,7 @@ func runThimIconUsage(buildRes *graph.BuildResult, store *cache.Store, pool *wor
 	if len(jars) == 0 {
 		return nil
 	}
-	if !noCache && store.HasTestPass(ck) {
+	if !noCache && store.Passed(ck) {
 		return nil
 	}
 	resp, err := pool.VerifyThimIconUsage(jars)
@@ -88,7 +87,7 @@ func runThimIconUsage(buildRes *graph.BuildResult, store *cache.Store, pool *wor
 		}
 		return fmt.Errorf("thim icon usage check failed")
 	}
-	_ = store.PutTestPass(ck, []byte("ok"))
+	_ = store.PutPassed(ck)
 	return nil
 }
 
@@ -146,10 +145,10 @@ func collectThimAssetInputs(proj *config.Project) thimAssetInputs {
 		failBrokenIDs := config.BoolVal(t.FailOnBrokenIDReferences, true)
 
 		for _, u := range t.CSSUsage {
-			addUsageDir(resolveThimPath(proj, m, u))
+			addUsageDir(proj.Path(m, u))
 		}
 
-		cssDir := resolveThimPath(proj, m, t.CSS)
+		cssDir := proj.Path(m, t.CSS)
 		localCSS := collectCSSFiles(cssDir, true)
 		if failUnusedCSS {
 			for _, f := range localCSS {
@@ -176,7 +175,7 @@ func collectThimAssetInputs(proj *config.Project) thimAssetInputs {
 		}
 		sort.Strings(extCSS)
 
-		tplDir := resolveThimPath(proj, m, t.Templates)
+		tplDir := proj.Path(m, t.Templates)
 		tplFiles := collectHTMLFiles(tplDir)
 		for _, f := range tplFiles {
 			if !extraSeen[f] {
@@ -228,25 +227,34 @@ func runThimCssUsage(proj *config.Project, inputs thimAssetInputs, store *cache.
 	if len(inputs.moduleSpecs) == 0 {
 		return nil
 	}
-	h := sha256.New()
+	h := cache.NewKey()
 	h.Write([]byte("thim-css-usage:v1\n"))
 	for _, sp := range inputs.moduleSpecs {
 		h.Write([]byte("spec:" + sp + "\n"))
 	}
 	for _, f := range inputs.cssFiles {
-		fh, _ := sc.HashFile(f)
+		fh, err := sc.HashFile(f)
+		if err != nil {
+			return err
+		}
 		h.Write([]byte("css:" + f + "=" + fh + "\n"))
 	}
 	for _, f := range inputs.extraFiles {
-		fh, _ := sc.HashFile(f)
+		fh, err := sc.HashFile(f)
+		if err != nil {
+			return err
+		}
 		h.Write([]byte("ext:" + f + "=" + fh + "\n"))
 	}
 	for _, f := range inputs.usageFiles {
-		fh, _ := sc.HashFile(f)
+		fh, err := sc.HashFile(f)
+		if err != nil {
+			return err
+		}
 		h.Write([]byte("use:" + f + "=" + fh + "\n"))
 	}
 	ck := hex.EncodeToString(h.Sum(nil))
-	if !noCache && store.HasTestPass(ck) {
+	if !noCache && store.Passed(ck) {
 		return nil
 	}
 
@@ -260,7 +268,7 @@ func runThimCssUsage(proj *config.Project, inputs thimAssetInputs, store *cache.
 		}
 		return fmt.Errorf("thim CSS usage check failed")
 	}
-	_ = store.PutTestPass(ck, []byte("ok"))
+	_ = store.PutPassed(ck)
 	return nil
 }
 
@@ -268,17 +276,20 @@ func runThimIdReferences(proj *config.Project, inputs thimAssetInputs, store *ca
 	if len(inputs.moduleSpecs) == 0 {
 		return nil
 	}
-	h := sha256.New()
+	h := cache.NewKey()
 	h.Write([]byte("thim-id-references:v1\n"))
 	for _, sp := range inputs.moduleSpecs {
 		h.Write([]byte("spec:" + sp + "\n"))
 	}
 	for _, f := range inputs.usageFiles {
-		fh, _ := sc.HashFile(f)
+		fh, err := sc.HashFile(f)
+		if err != nil {
+			return err
+		}
 		h.Write([]byte("use:" + f + "=" + fh + "\n"))
 	}
 	ck := hex.EncodeToString(h.Sum(nil))
-	if !noCache && store.HasTestPass(ck) {
+	if !noCache && store.Passed(ck) {
 		return nil
 	}
 
@@ -292,18 +303,8 @@ func runThimIdReferences(proj *config.Project, inputs thimAssetInputs, store *ca
 		}
 		return fmt.Errorf("thim ID reference check failed")
 	}
-	_ = store.PutTestPass(ck, []byte("ok"))
+	_ = store.PutPassed(ck)
 	return nil
-}
-
-func resolveThimPath(proj *config.Project, m *config.Module, raw string) string {
-	if filepath.IsAbs(raw) {
-		return filepath.Clean(raw)
-	}
-	if strings.HasPrefix(raw, "$ROOT/") {
-		return filepath.Clean(filepath.Join(proj.RootDir, strings.TrimPrefix(raw, "$ROOT/")))
-	}
-	return filepath.Clean(filepath.Join(m.Dir, raw))
 }
 
 func collectCSSFiles(dir string, skipVendor bool) []string {
@@ -374,7 +375,7 @@ func hasIconSVGs(tplDir string) bool {
 
 // expandExternalCSSPattern supports concrete files, directories, single-star globs, and recursive `**` globs.
 func expandExternalCSSPattern(proj *config.Project, m *config.Module, raw string) []string {
-	abs := resolveThimPath(proj, m, raw)
+	abs := proj.Path(m, raw)
 	if !strings.ContainsAny(abs, "*?[") {
 		if info, err := os.Stat(abs); err == nil {
 			if info.IsDir() {

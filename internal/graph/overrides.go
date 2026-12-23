@@ -24,8 +24,7 @@ import (
 //   - "no.beint.vev:runtime"    -> matches the exact group:artifact
 func ApplyLocalOverrides(
 	proj *config.Project,
-	artifacts map[string]*maven.ResolvedArtifact,
-	closures map[string][]string,
+	deps *maven.Resolution,
 	opts BuildOptions,
 ) error {
 	if len(proj.Overrides) == 0 {
@@ -62,6 +61,11 @@ func ApplyLocalOverrides(
 		ot.patterns = append(ot.patterns, pat)
 	}
 
+	known := map[string]bool{}
+	for _, ga := range deps.Modules() {
+		known[ga] = true
+	}
+
 	// Determine which modules in each override repo match artifacts in `artifacts`
 	for _, ot := range byDir {
 		extProj, err := config.Load(ot.dir)
@@ -76,7 +80,7 @@ func ApplyLocalOverrides(
 		var targetMods []string
 		seenMod := make(map[string]bool)
 
-		for ga := range artifacts {
+		for _, ga := range deps.Modules() {
 			parts := strings.SplitN(ga, ":", 2)
 			if len(parts) != 2 {
 				continue
@@ -118,12 +122,20 @@ func ApplyLocalOverrides(
 		}
 		sort.Strings(targetMods)
 
+		if ot.dir == proj.RootDir {
+			return fmt.Errorf("override points at this workspace itself")
+		}
+		unlock, err := LockWorktree(ot.dir)
+		if err != nil {
+			return err
+		}
 		extRes, err := Build(extProj, BuildOptions{
-			Targets:     targetMods,
-			Jobs:        opts.Jobs,
-			NoCache:     opts.NoCache,
-			RefreshLock: opts.RefreshLock,
+			Targets: targetMods,
+			Jobs:    opts.Jobs,
+			NoCache: opts.NoCache,
+			Lock:    opts.Lock,
 		})
+		unlock()
 		if err != nil {
 			return fmt.Errorf("build override %s: %w", ot.dir, err)
 		}
@@ -141,20 +153,40 @@ func ApplyLocalOverrides(
 			if jarPath == "" {
 				jarPath = mr.JarPath
 			}
+			// The lockfile describes the released version. A dependency only the checkout has would be missing at run time.
+			for _, c := range append(append([]string{}, extProj.Modules[modID].MavenDeps...), extProj.Modules[modID].RuntimeOnlyMaven...) {
+				dep, err := maven.ParseCoord(c)
+				if err != nil {
+					return err
+				}
+				if !known[dep.GA()] {
+					return fmt.Errorf("override %s: %s depends on %s, which this workspace does not have; add it to the dependencies while you use the override", ga, ot.dir, dep.GA())
+				}
+			}
 			sha, err := hashFileSHA256(jarPath)
 			if err != nil {
 				return fmt.Errorf("hash override jar %s: %w", jarPath, err)
 			}
-			old := artifacts[ga]
-			artifacts[ga] = &maven.ResolvedArtifact{
-				Coord:  old.Coord,
-				Path:   jarPath,
-				SHA256: sha,
-				Deps:   old.Deps,
-			}
+			deps.Override(ga, jarPath, sha)
 		}
 	}
 	return nil
+}
+
+// LockWorktree makes builds of one checkout take turns. They share .smie, so two at once would overwrite each other.
+// Builds of different worktrees run at the same time.
+func LockWorktree(root string) (unlock func(), err error) {
+	path := filepath.Join(root, ".smie", "lock")
+	unlock, ok, err := maven.TryLockFile(path)
+	if err == nil && !ok {
+		fmt.Fprintf(os.Stderr, "waiting for another smie in %s\n", root)
+		unlock, err = maven.LockFile(path)
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = os.RemoveAll(filepath.Join(root, ".smie", "tmp"))
+	return unlock, nil
 }
 
 func hashFileSHA256(path string) (string, error) {

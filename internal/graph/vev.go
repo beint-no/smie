@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/beint-no/smie/internal/cache"
@@ -21,8 +20,7 @@ import (
 func RunModuleVev(
 	proj *config.Project,
 	m *config.Module,
-	artifacts map[string]*maven.ResolvedArtifact,
-	closures map[string][]string,
+	deps *maven.Resolution,
 	store *cache.Store,
 	sc *cache.StatCache,
 	pool *worker.Pool,
@@ -32,20 +30,23 @@ func RunModuleVev(
 		return "", "", nil
 	}
 
-	queriesDir := resolveModOrRoot(proj, m, m.Vev.Queries)
+	queriesDir := proj.Path(m, m.Vev.Queries)
 	if info, err := os.Stat(queriesDir); err != nil || !info.IsDir() {
-		return "", "", nil
+		return "", "", fmt.Errorf("module %s: Vev is enabled, but there is no query directory %s", m.ID, queriesDir)
 	}
 	// Check if there are any .sql files
 	sqlFiles, err := cache.CollectFiles(queriesDir, []string{"."}, []string{".sql"})
-	if err != nil || len(sqlFiles) == 0 {
-		return "", "", nil
+	if err != nil {
+		return "", "", err
+	}
+	if len(sqlFiles) == 0 {
+		return "", "", fmt.Errorf("module %s: Vev is enabled, but %s has no .sql files", m.ID, queriesDir)
 	}
 
-	migrationsDir := resolveRootOrMod(proj, m, m.Vev.Migrations)
+	migrationsDir := proj.Path(m, m.Vev.Migrations)
 	fixturesDir := ""
 	if m.Vev.Fixtures != "" {
-		fixturesDir = resolveModOrRoot(proj, m, m.Vev.Fixtures)
+		fixturesDir = proj.Path(m, m.Vev.Fixtures)
 	}
 
 	_, pgVer, err := pgcluster.FindPostgres19Bin()
@@ -59,30 +60,24 @@ func RunModuleVev(
 	}
 	fixHash := "none"
 	if fixturesDir != "" {
-		fixHash, _ = sc.HashDir(fixturesDir)
+		if fixHash, err = sc.HashDir(fixturesDir); err != nil {
+			return "", "", err
+		}
 	}
 	qHash, err := sc.HashDir(queriesDir)
 	if err != nil {
 		return "", "", fmt.Errorf("hash queries %s: %w", queriesDir, err)
 	}
 
-	// Build Vev compiler classpath
-	vevCoord := "no.beint.vev:compiler:" + proj.Vev
-	var vevCp []string
-	var vevHashParts []string
-	for _, ga := range closures[vevCoord] {
-		if art, ok := artifacts[ga]; ok && art.Path != "" {
-			vevCp = append(vevCp, art.Path)
-			vevHashParts = append(vevHashParts, ga+"="+art.SHA256)
-		}
+	vevCp, vevKey, err := toolClasspath(deps, VevTool(proj))
+	if err != nil {
+		return "", "", err
 	}
-	sort.Strings(vevCp)
-	sort.Strings(vevHashParts)
 
-	kh := sha256.New()
+	kh := cache.NewKey()
 	kh.Write([]byte("vev:v1\n"))
 	kh.Write([]byte("pg=" + pgVer + "\n"))
-	kh.Write([]byte("vev=" + strings.Join(vevHashParts, ";") + "\n"))
+	kh.Write([]byte("vev=" + vevKey + "\n"))
 	kh.Write([]byte("mig=" + migHash + "\n"))
 	kh.Write([]byte("fix=" + fixHash + "\n"))
 	kh.Write([]byte("qry=" + qHash + "\n"))
@@ -128,16 +123,17 @@ func RunModuleVev(
 		return "", "", err
 	}
 
-	_ = os.RemoveAll(vevBase)
-	if err := os.MkdirAll(srcOut, 0o755); err != nil {
+	tmp, err := TempDir(proj, "vev")
+	if err != nil {
 		return "", "", err
 	}
+	defer os.RemoveAll(tmp)
 
 	compArgs := []string{
 		"--mode", "compile",
 		"--queries", queriesDir,
-		"--output", srcOut,
-		"--relations-manifest", relOut,
+		"--output", filepath.Join(tmp, "src"),
+		"--relations-manifest", filepath.Join(tmp, "relations.txt"),
 		"--package", m.Vev.Package,
 		"--class", m.Vev.ClassName,
 		"--url", pgInfo.MaintenanceURL(),
@@ -157,41 +153,17 @@ func RunModuleVev(
 		return "", "", fmt.Errorf("vev compile (%s): %s", m.ID, formatRespError(resp))
 	}
 
-	_ = store.PutDir(cacheKey, vevBase)
+	inputs := []string{migrationsDir, queriesDir}
+	if fixturesDir != "" {
+		inputs = append(inputs, fixturesDir)
+	}
+	if err := sc.CheckUnchanged(nil, inputs...); err != nil {
+		return "", "", err
+	}
+	if err := store.Publish(cacheKey, tmp, vevBase, noCache); err != nil {
+		return "", "", err
+	}
 	return srcOut, relOut, nil
-}
-
-func resolveModOrRoot(proj *config.Project, m *config.Module, p string) string {
-	if filepath.IsAbs(p) {
-		return p
-	}
-	if strings.HasPrefix(p, "$ROOT/") {
-		return filepath.Join(proj.RootDir, strings.TrimPrefix(p, "$ROOT/"))
-	}
-	cand := filepath.Join(m.Dir, p)
-	if _, err := os.Stat(cand); err == nil {
-		return cand
-	}
-	return cand
-}
-
-func resolveRootOrMod(proj *config.Project, m *config.Module, p string) string {
-	if filepath.IsAbs(p) {
-		return p
-	}
-	if strings.HasPrefix(p, "$ROOT/") {
-		return filepath.Join(proj.RootDir, strings.TrimPrefix(p, "$ROOT/"))
-	}
-	// Check module-relative first, then workspace-root-relative (e.g. "db/src/main/resources/db/migration")
-	modCand := filepath.Join(m.Dir, p)
-	if _, err := os.Stat(modCand); err == nil {
-		return modCand
-	}
-	rootCand := filepath.Join(proj.RootDir, p)
-	if _, err := os.Stat(rootCand); err == nil {
-		return rootCand
-	}
-	return rootCand
 }
 
 func formatRespError(resp worker.Response) string {

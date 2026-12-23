@@ -3,6 +3,7 @@ package checks
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -44,7 +45,11 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 		jobs = 8
 	}
 
-	pool := worker.NewPool(proj.Kotlin, proj.Repositories, jobs)
+	compilerCp, err := graph.CompilerClasspath(proj, buildRes.Deps)
+	if err != nil {
+		return nil, err
+	}
+	pool := worker.NewPool(compilerCp, jobs)
 	defer pool.Close()
 
 	store := cache.NewStore()
@@ -71,7 +76,7 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 		}
 		m := proj.Modules[id]
 		if m.Vev != nil && m.Vev.Enabled && config.BoolVal(m.Vev.VerifyQueryUsage, true) && mr != nil && mr.JarPath != "" {
-			qDir := filepath.Join(m.Dir, m.Vev.Queries)
+			qDir := proj.Path(m, m.Vev.Queries)
 			if info, err := os.Stat(qDir); err == nil && info.IsDir() {
 				jarPath := mr.JarPath
 				if mr.CachedJarPath != "" {
@@ -85,10 +90,13 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 					defer func() { <-sem }()
 					t0 := time.Now()
 
-					qh, _ := sc.HashDir(queriesDir)
-					kh := sha256.Sum256([]byte("vev-usage:v1|" + jk + "|" + qh + "|" + mod.Vev.Package + "|" + mod.Vev.ClassName))
-					ck := hex.EncodeToString(kh[:])
-					if !noCache && store.HasTestPass(ck) {
+					qh, err := sc.HashDir(queriesDir)
+					if err != nil {
+						addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "failed", Error: err.Error()})
+						return
+					}
+					ck := cache.Key("vev-usage", jk, qh, mod.Vev.Package, mod.Vev.ClassName)
+					if !noCache && store.Passed(ck) {
 						addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "cached", DurationMs: time.Since(t0).Milliseconds()})
 						return
 					}
@@ -102,7 +110,7 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 						addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "failed", Error: resp.Error, DurationMs: time.Since(t0).Milliseconds()})
 						return
 					}
-					_ = store.PutTestPass(ck, []byte("ok"))
+					_ = store.PutPassed(ck)
 					addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "passed", DurationMs: time.Since(t0).Milliseconds()})
 				}(m, jarPath, jarKey, qDir)
 			}
@@ -270,7 +278,7 @@ func runVevCallGraph(
 	pool *worker.Pool,
 	noCache bool,
 ) error {
-	h := sha256.New()
+	h := cache.NewKey()
 	h.Write([]byte("vev-call-graph:v1\n"))
 	h.Write([]byte("prefixes=" + strings.Join(prefixes, ",") + "\n"))
 	h.Write([]byte("binders=" + strings.Join(tenantBinders, ",") + "\n"))
@@ -290,7 +298,7 @@ func runVevCallGraph(
 		return nil
 	}
 	cacheKey := hex.EncodeToString(h.Sum(nil))
-	if !noCache && store.HasTestPass(cacheKey) {
+	if !noCache && store.Passed(cacheKey) {
 		return nil
 	}
 
@@ -304,7 +312,7 @@ func runVevCallGraph(
 		}
 		return fmt.Errorf("vev call-graph check failed")
 	}
-	_ = store.PutTestPass(cacheKey, []byte("ok"))
+	_ = store.PutPassed(cacheKey)
 	return nil
 }
 
@@ -322,15 +330,7 @@ func runVevTableUsage(
 	if err != nil {
 		return err
 	}
-	migDir := m.Vev.Migrations
-	if !filepath.IsAbs(migDir) {
-		cand := filepath.Join(proj.RootDir, migDir)
-		if _, err := os.Stat(cand); err == nil {
-			migDir = cand
-		} else {
-			migDir = filepath.Join(m.Dir, migDir)
-		}
-	}
+	migDir := proj.Path(m, m.Vev.Migrations)
 	migHash, err := sc.HashDir(migDir)
 	if err != nil {
 		return err
@@ -342,7 +342,7 @@ func runVevTableUsage(
 	}
 
 	// CAS cache key for vev-table-usage
-	kh := sha256.New()
+	kh := cache.NewKey()
 	kh.Write([]byte("vev-table-usage:v1\n"))
 	kh.Write([]byte("pg=" + pgVer + "\n"))
 	kh.Write([]byte("vev=" + proj.Vev + "\n"))
@@ -350,11 +350,14 @@ func runVevTableUsage(
 	kh.Write([]byte("schemas=" + strings.Join(schemas, ",") + "\n"))
 	kh.Write([]byte("ignore=" + strings.Join(m.Vev.IgnoredTables, ",") + "\n"))
 	for _, mf := range manifests {
-		mh, _ := sc.HashFile(mf)
+		mh, err := sc.HashFile(mf)
+		if err != nil {
+			return err
+		}
 		kh.Write([]byte(filepath.Base(filepath.Dir(mf)) + "=" + mh + "\n"))
 	}
 	cacheKey := hex.EncodeToString(kh.Sum(nil))
-	if !noCache && store.HasTestPass(cacheKey) {
+	if !noCache && store.Passed(cacheKey) {
 		return nil
 	}
 
@@ -362,14 +365,10 @@ func runVevTableUsage(
 	sh.Write([]byte(pgVer + "\n" + migHash + "\nnone"))
 	dbName := "vev_" + hex.EncodeToString(sh.Sum(nil))[:24]
 
-	vevCoord := "no.beint.vev:compiler:" + proj.Vev
-	var vevCp []string
-	for _, ga := range buildRes.Closures[vevCoord] {
-		if art, ok := buildRes.Artifacts[ga]; ok && art.Path != "" {
-			vevCp = append(vevCp, art.Path)
-		}
+	vevCp, err := toolPaths(buildRes, graph.VevTool(proj))
+	if err != nil {
+		return err
 	}
-	sort.Strings(vevCp)
 
 	pgInfo, err := pgcluster.WithMigratedDatabase(dbName, func(info pgcluster.Info) error {
 		resp, err := pool.RunVev(vevCp, []string{
@@ -393,8 +392,9 @@ func runVevTableUsage(
 	}
 
 	manifestListFile := filepath.Join(proj.RootDir, ".smie", "vev", "all-manifests.txt")
-	_ = os.MkdirAll(filepath.Dir(manifestListFile), 0o755)
-	_ = os.WriteFile(manifestListFile, []byte(strings.Join(manifests, "\n")+"\n"), 0o644)
+	if err := errors.Join(os.MkdirAll(filepath.Dir(manifestListFile), 0o755), os.WriteFile(manifestListFile, []byte(strings.Join(manifests, "\n")+"\n"), 0o644)); err != nil {
+		return err
+	}
 
 	reportFile := filepath.Join(proj.RootDir, ".smie", "reports", "vev-table-usage.txt")
 	_ = os.MkdirAll(filepath.Dir(reportFile), 0o755)
@@ -425,8 +425,27 @@ func runVevTableUsage(
 		}
 		return fmt.Errorf("vev verify-tables failed")
 	}
-	_ = store.PutTestPass(cacheKey, []byte("ok"))
+	report, err := os.ReadFile(reportFile)
+	if err != nil {
+		return err
+	}
+	if strings.HasPrefix(string(report), "tables=0\n") {
+		return fmt.Errorf("found no tables in schema %s after running %s, so nothing was checked", strings.Join(schemas, ", "), migDir)
+	}
+	_ = store.PutPassed(cacheKey)
 	return nil
+}
+
+func toolPaths(buildRes *graph.BuildResult, roots []string) ([]string, error) {
+	arts, err := buildRes.Deps.ToolClasspath(roots...)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, len(arts))
+	for i, a := range arts {
+		paths[i] = a.Path
+	}
+	return paths, nil
 }
 
 func splitCSV(s string) []string {

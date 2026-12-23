@@ -13,12 +13,15 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class SmieWorker {
     private static URL[] compilerURLs;
+    private static URLClassLoader sharedCL;
     private static final long START_TIME_MS = System.currentTimeMillis();
     private static final AtomicLong TOTAL_REQUESTS = new AtomicLong();
+    private static final AtomicInteger ACTIVE = new AtomicInteger();
     private static final ConcurrentHashMap<String, URLClassLoader> TOOL_CLASSLOADERS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, KspSlotPool> KSP_POOLS = new ConcurrentHashMap<>();
 
@@ -57,6 +60,7 @@ public class SmieWorker {
             compilerURLs = pathsToUrls(Arrays.asList(cpProp.split(File.pathSeparator)));
         }
 
+        // One compilation per core, whichever worktrees they come from.
         int threads = Math.max(2, Runtime.getRuntime().availableProcessors());
         String jobsProp = System.getProperty("smie.jobs");
         if (jobsProp != null && !jobsProp.isEmpty()) {
@@ -64,7 +68,7 @@ public class SmieWorker {
         }
 
         ExecutorService pool = Executors.newFixedThreadPool(threads);
-        final URLClassLoader sharedCL = compilerURLs != null && compilerURLs.length > 0
+        sharedCL = compilerURLs != null && compilerURLs.length > 0
                 ? new URLClassLoader(compilerURLs, ClassLoader.getPlatformClassLoader())
                 : null;
         ThreadLocal<CompilerSlot> slotLocal = ThreadLocal.withInitial(() -> {
@@ -91,7 +95,8 @@ public class SmieWorker {
         Files.createDirectories(sock.getParent());
         Files.deleteIfExists(sock);
         long idleMs = Long.parseLong(System.getProperty("smie.idle.ms", "900000"));
-        long[] lastActive = {System.currentTimeMillis()};
+        AtomicLong lastActive = new AtomicLong(System.currentTimeMillis());
+        AtomicInteger connections = new AtomicInteger();
 
         try (ServerSocketChannel server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
             server.bind(UnixDomainSocketAddress.of(sock));
@@ -102,7 +107,7 @@ public class SmieWorker {
                     } catch (InterruptedException e) {
                         return;
                     }
-                    if (System.currentTimeMillis() - lastActive[0] > idleMs) {
+                    if (connections.get() == 0 && System.currentTimeMillis() - lastActive.get() > idleMs) {
                         try {
                             Files.deleteIfExists(sock);
                             server.close();
@@ -122,14 +127,16 @@ public class SmieWorker {
                 } catch (Exception e) {
                     break;
                 }
-                lastActive[0] = System.currentTimeMillis();
+                connections.incrementAndGet();
                 Thread.ofVirtual().name("smie-conn").start(() -> {
                     try (SocketChannel c = client) {
                         BufferedReader r = new BufferedReader(new InputStreamReader(Channels.newInputStream(c), StandardCharsets.UTF_8));
                         PrintStream out = new PrintStream(Channels.newOutputStream(c), true, StandardCharsets.UTF_8);
                         handleStream(r, out, pool, slotLocal);
-                        lastActive[0] = System.currentTimeMillis();
                     } catch (Exception ignored) {
+                    } finally {
+                        lastActive.set(System.currentTimeMillis());
+                        connections.decrementAndGet();
                     }
                 });
             }
@@ -151,36 +158,36 @@ public class SmieWorker {
             if (line.equals("{\"op\":\"kill\"}")) {
                 System.exit(0);
             }
+            if (line.equals("{\"op\":\"status\"}")) {
+                Runtime rt = Runtime.getRuntime();
+                synchronized (outLock) {
+                    out.println(String.format("{\"pid\":%d,\"uptime_ms\":%d,\"requests\":%d,\"active\":%d,\"heap_used_mb\":%d,\"heap_max_mb\":%d}",
+                            ProcessHandle.current().pid(), System.currentTimeMillis() - START_TIME_MS, TOTAL_REQUESTS.get(), ACTIVE.get(),
+                            (rt.totalMemory() - rt.freeMemory()) >> 20, rt.maxMemory() >> 20));
+                }
+                continue;
+            }
             final String reqLine = line;
             futures.add(pool.submit(() -> {
                 String id = "";
+                TOTAL_REQUESTS.incrementAndGet();
+                ACTIVE.incrementAndGet();
                 try {
                     Map<String, Object> req = parseJsonObject(reqLine);
                     id = asString(req.get("id"));
                     String op = asString(req.get("op"));
                     if (op.isEmpty()) op = "compile";
-                    TOTAL_REQUESTS.incrementAndGet();
 
                     List<Diag> diags = new ArrayList<>();
                     boolean ok;
                     String err = null;
 
                     switch (op) {
-                        case "status" -> {
-                            Runtime rt = Runtime.getRuntime();
-                            long usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024);
-                            long maxMb = rt.maxMemory() / (1024 * 1024);
-                            err = String.format("{\"pid\":%d,\"uptime_ms\":%d,\"requests\":%d,\"heap_used_mb\":%d,\"heap_max_mb\":%d,\"ksp_pools\":%d,\"tool_loaders\":%d}",
-                                    ProcessHandle.current().pid(),
-                                    System.currentTimeMillis() - START_TIME_MS,
-                                    TOTAL_REQUESTS.get(),
-                                    usedMb,
-                                    maxMb,
-                                    KSP_POOLS.size(),
-                                    TOOL_CLASSLOADERS.size());
+                        case "compile" -> ok = handleCompile(req, slotLocal, diags);
+                        case "snapshot" -> {
+                            incremental().snapshot(asString(req.get("input")), asString(req.get("output")), "true".equals(asString(req.get("members"))));
                             ok = true;
                         }
-                        case "compile" -> ok = handleCompile(req, slotLocal, diags);
                         case "ksp" -> ok = handleKsp(req, diags);
                         case "vev" -> ok = handleVev(req, diags);
                         case "thim_routes" -> {
@@ -261,6 +268,8 @@ public class SmieWorker {
                     StringWriter sw = new StringWriter();
                     cause.printStackTrace(new PrintWriter(sw));
                     emitResponse(out, outLock, id, false, Collections.emptyList(), cause.getMessage() != null ? cause.getMessage() + "\n" + sw : sw.toString());
+                } finally {
+                    ACTIVE.decrementAndGet();
                 }
             }));
         }
@@ -271,6 +280,28 @@ public class SmieWorker {
             } catch (Exception ignored) {
             }
         }
+    }
+
+    private static final class Incremental {
+        static final SmieIncremental INSTANCE;
+
+        static {
+            try {
+                INSTANCE = new SmieIncremental(sharedCL);
+            } catch (Exception e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+    }
+
+    private static SmieIncremental incremental() { return Incremental.INSTANCE; }
+
+    private static List<String> kotlinArgs(List<String> classpath, List<String> extraArgs, String moduleName) {
+        List<String> args = new ArrayList<>(List.of("-no-stdlib", "-no-reflect", "-jvm-target", "27"));
+        if (!moduleName.isEmpty()) args.addAll(List.of("-module-name", moduleName));
+        if (!classpath.isEmpty()) args.addAll(List.of("-classpath", String.join(File.pathSeparator, classpath)));
+        args.addAll(extraArgs);
+        return args;
     }
 
     private static boolean handleCompile(Map<String, Object> req, ThreadLocal<CompilerSlot> slotLocal, List<Diag> diags) throws Exception {
@@ -287,8 +318,20 @@ public class SmieWorker {
         boolean ok = true;
 
         if (!ktFiles.isEmpty()) {
-            CompilerSlot slot = slotLocal.get();
-            ok = slot.compileKotlin(ktFiles, javaFiles, classpath, ktArgs, outDir, "27", moduleName, diags);
+            String stateDir = asString(req.get("state_dir"));
+            if (stateDir.isEmpty()) {
+                List<String> args = kotlinArgs(classpath, ktArgs, moduleName);
+                args.addAll(List.of("-d", outDir));
+                args.addAll(ktFiles);
+                args.addAll(javaFiles);
+                ok = slotLocal.get().compileKotlin(args, diags);
+            } else {
+                List<String> sources = new ArrayList<>(ktFiles);
+                sources.addAll(javaFiles);
+                ok = incremental().compile(sources, kotlinArgs(classpath, ktArgs, moduleName),
+                        asStringList(req.get("snapshots")), stateDir, asString(req.get("root_dir")), diags);
+                classpath.addFirst(Paths.get(stateDir, "classes").toString());
+            }
         }
 
         if (ok && !javaFiles.isEmpty()) {
@@ -488,6 +531,7 @@ public class SmieWorker {
             opts.add(outDir);
             opts.add("--release");
             opts.add("27");
+            opts.add("-g");
             List<String> fullCp = new ArrayList<>(classpath);
             fullCp.add(0, outDir);
             boolean isModular = false;
@@ -564,35 +608,7 @@ public class SmieWorker {
             this.parseArgsMethod = foundParse;
         }
 
-        boolean compileKotlin(
-                List<String> ktFiles,
-                List<String> javaFiles,
-                List<String> classpath,
-                List<String> extraArgs,
-                String outDir,
-                String jvmTarget,
-                String moduleName,
-                List<Diag> diags
-        ) throws Exception {
-            List<String> args = new ArrayList<>();
-            args.add("-d");
-            args.add(outDir);
-            args.add("-no-stdlib");
-            args.add("-no-reflect");
-            args.add("-jvm-target");
-            args.add(jvmTarget);
-            if (!moduleName.isEmpty()) {
-                args.add("-module-name");
-                args.add(moduleName);
-            }
-            if (!classpath.isEmpty()) {
-                args.add("-classpath");
-                args.add(String.join(File.pathSeparator, classpath));
-            }
-            args.addAll(extraArgs);
-            args.addAll(ktFiles);
-            args.addAll(javaFiles);
-
+        boolean compileKotlin(List<String> args, List<Diag> diags) throws Exception {
             Object k2Args = argsClass.getDeclaredConstructor().newInstance();
             parseArgsMethod.invoke(compiler, args.toArray(new String[0]), k2Args);
 

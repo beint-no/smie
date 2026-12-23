@@ -16,14 +16,24 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Build binaries
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "27"
+      - name: Check that the tag matches the source
+        run: grep -q "Version  *= \"${GITHUB_REF_NAME#v}\"" internal/cli/cli.go
+      - name: Test what needs no downloads (pull requests run everything)
+        run: go test -short ./...
+      - name: Build
         run: |
           mkdir -p dist
-          VERSION="${GITHUB_REF_NAME#v}"
-          LDFLAGS="-s -w -X github.com/beint-no/smie/internal/cli.Version=${VERSION}"
-          GOOS=darwin GOARCH=arm64 go build -ldflags "$LDFLAGS" -o dist/smie-darwin-arm64 ./cmd/smie
-          GOOS=linux GOARCH=amd64 go build -ldflags "$LDFLAGS" -o dist/smie-linux-amd64 ./cmd/smie
-          GOOS=linux GOARCH=arm64 go build -ldflags "$LDFLAGS" -o dist/smie-linux-arm64 ./cmd/smie
+          flags="-s -w -X github.com/beint-no/smie/internal/cli.released=true"
+          for target in darwin/arm64 linux/amd64 linux/arm64; do
+            CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" \
+              go build -trimpath -ldflags "$flags" -o "dist/smie-${target%/*}-${target#*/}" ./cmd/smie
+          done
+          cd dist && sha256sum smie-* > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+          generate_release_notes: true

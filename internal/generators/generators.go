@@ -30,8 +30,7 @@ var embeddedGraphqlDocumentJava string
 func RunAll(
 	proj *config.Project,
 	m *config.Module,
-	artifacts map[string]*maven.ResolvedArtifact,
-	closures map[string][]string,
+	deps *maven.Resolution,
 	store *cache.Store,
 	sc *cache.StatCache,
 	pool *worker.Pool,
@@ -55,7 +54,7 @@ func RunAll(
 		}
 
 		// Hash all inputs (files or directories)
-		inputHash, err := hashGeneratorInputs(proj, m, gen, artifacts, closures, sc)
+		inputHash, err := hashGeneratorInputs(proj, m, gen, deps, sc)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("generator %s (%s): %w", genName, m.ID, err)
 		}
@@ -66,31 +65,42 @@ func RunAll(
 		}
 
 		if !hit {
-			_ = os.RemoveAll(outDir)
-			if err := os.MkdirAll(outDir, 0o755); err != nil {
+			tmpRoot := filepath.Join(proj.RootDir, ".smie", "tmp")
+			if err := os.MkdirAll(tmpRoot, 0o755); err != nil {
 				return nil, nil, nil, err
 			}
+			tmp, err := os.MkdirTemp(tmpRoot, "gen-*")
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			defer os.RemoveAll(tmp)
 			switch gen.Kind {
 			case "quiz-data":
-				if err := runQuizData(proj, m, gen, outDir); err != nil {
+				if err := runQuizData(proj, m, gen, tmp); err != nil {
 					return nil, nil, nil, fmt.Errorf("generator %s (%s): %w", genName, m.ID, err)
 				}
 			case "graphql":
-				if err := runGraphQL(proj, m, gen, outDir, pool); err != nil {
+				if err := runGraphQL(proj, m, gen, tmp, pool); err != nil {
 					return nil, nil, nil, fmt.Errorf("generator %s (%s): %w", genName, m.ID, err)
 				}
 			case "java-exec":
-				if err := runJavaExec(proj, m, gen, outDir, artifacts, closures, pool); err != nil {
+				if err := runJavaExec(proj, m, gen, tmp, deps, pool); err != nil {
 					return nil, nil, nil, fmt.Errorf("generator %s (%s): %w", genName, m.ID, err)
 				}
 			case "exec":
-				if err := runShellExec(proj, m, gen, outDir); err != nil {
+				if err := runShellExec(proj, m, gen, tmp); err != nil {
 					return nil, nil, nil, fmt.Errorf("generator %s (%s): %w", genName, m.ID, err)
 				}
 			default:
 				return nil, nil, nil, fmt.Errorf("unknown generator kind %q in module %s", gen.Kind, m.ID)
 			}
-			_ = store.PutDir(inputHash, outDir)
+			files, dirs := generatorInputs(proj, m, gen)
+			if err := sc.CheckUnchanged(files, dirs...); err != nil {
+				return nil, nil, nil, err
+			}
+			if err := store.Publish(inputHash, tmp, outDir, noCache); err != nil {
+				return nil, nil, nil, err
+			}
 		}
 
 		switch gen.OutputKind {
@@ -111,15 +121,11 @@ func RunAll(
 	return ktDirs, javaDirs, resDirs, nil
 }
 
-func resolvePath(proj *config.Project, m *config.Module, p string) string {
-	if filepath.IsAbs(p) {
-		return p
-	}
-	if strings.HasPrefix(p, "$ROOT/") {
-		return filepath.Join(proj.RootDir, strings.TrimPrefix(p, "$ROOT/"))
-	}
-	return filepath.Join(m.Dir, p)
-}
+// generatorsVersion changes whenever the code of a built-in generator does, which invalidates its cached output.
+var generatorsVersion = func() string {
+	sum := sha256.Sum256([]byte(embeddedGraphqlCodegenJava + embeddedGraphqlDocumentJava + smieJsonJava + graphqlMainJava + "quiz:1"))
+	return hex.EncodeToString(sum[:8])
+}()
 
 func expandVars(proj *config.Project, m *config.Module, outDir, s string) string {
 	s = strings.ReplaceAll(s, "$ROOT", proj.RootDir)
@@ -132,36 +138,28 @@ func hashGeneratorInputs(
 	proj *config.Project,
 	m *config.Module,
 	gen config.GeneratorConfig,
-	artifacts map[string]*maven.ResolvedArtifact,
-	closures map[string][]string,
+	deps *maven.Resolution,
 	sc *cache.StatCache,
 ) (string, error) {
-	h := sha256.New()
-	h.Write([]byte("gen:v1:" + gen.Kind + ":" + gen.Name + ":" + gen.Package + ":" + gen.MainClass + ":" + gen.ResourcesPrefix + "\n"))
+	h := cache.NewKey()
+	h.Write([]byte("gen:v2:" + generatorsVersion + ":" + gen.Kind + ":" + gen.Name + ":" + gen.Package + ":" + gen.MainClass + ":" + gen.ResourcesPrefix + "\n"))
 	for _, a := range gen.Args {
 		h.Write([]byte("arg:" + a + "\n"))
 	}
-	for _, dep := range gen.ClasspathDeps {
-		coord := dep
-		if resolved, ok := proj.Dependencies[dep]; ok {
-			coord = resolved
+	if len(gen.ClasspathDeps) > 0 {
+		arts, err := deps.ToolClasspath(gen.ToolRoots(proj)...)
+		if err != nil {
+			return "", err
 		}
-		for _, ga := range closures[coord] {
-			if art, ok := artifacts[ga]; ok {
-				h.Write([]byte("cp:" + ga + "=" + art.SHA256 + "\n"))
-			}
+		for _, a := range arts {
+			h.Write([]byte("cp:" + a.Coord.String() + "=" + a.SHA256 + "\n"))
 		}
 	}
-	inputs := append([]string{}, gen.Inputs...)
-	if gen.Schema != "" {
-		inputs = append(inputs, gen.Schema)
-	}
-	sort.Strings(inputs)
-	for _, in := range inputs {
-		abs := resolvePath(proj, m, in)
+	for _, in := range declaredInputs(gen) {
+		abs := proj.Path(m, in)
 		info, err := os.Stat(abs)
 		if err != nil {
-			continue
+			return "", fmt.Errorf("input %s: %w", in, err)
 		}
 		if info.IsDir() {
 			dh, err := sc.HashDir(abs)
@@ -180,12 +178,39 @@ func hashGeneratorInputs(
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+func declaredInputs(gen config.GeneratorConfig) []string {
+	inputs := append([]string{}, gen.Inputs...)
+	if gen.Schema != "" {
+		inputs = append(inputs, gen.Schema)
+	}
+	sort.Strings(inputs)
+	return inputs
+}
+
+func generatorInputs(proj *config.Project, m *config.Module, gen config.GeneratorConfig) (files, dirs []string) {
+	for _, in := range declaredInputs(gen) {
+		abs := proj.Path(m, in)
+		if info, err := os.Stat(abs); err == nil && info.IsDir() {
+			dirs = append(dirs, abs)
+		} else {
+			files = append(files, abs)
+		}
+	}
+	return files, dirs
+}
+
+// Inputs returns the absolute paths a generator reads.
+func Inputs(proj *config.Project, m *config.Module, gen config.GeneratorConfig) []string {
+	files, dirs := generatorInputs(proj, m, gen)
+	return append(files, dirs...)
+}
+
 // runQuizData compiles and validates eteo quiz_data/*.yaml -> <outDir>/<prefix>/*.json in pure Go (~15ms).
 func runQuizData(proj *config.Project, m *config.Module, gen config.GeneratorConfig, outDir string) error {
 	if len(gen.Inputs) == 0 {
 		return fmt.Errorf("quiz-data generator requires inputs directory")
 	}
-	srcDir := resolvePath(proj, m, gen.Inputs[0])
+	srcDir := proj.Path(m, gen.Inputs[0])
 	targetDir := outDir
 	if gen.ResourcesPrefix != "" {
 		targetDir = filepath.Join(outDir, gen.ResourcesPrefix)
@@ -327,40 +352,17 @@ func validateQuizQuestion(q map[string]any, loc string) error {
 // runGraphQL runs Smie's self-contained embedded GraphQL Kotlin codegen in-process inside SmieWorker
 // (zero dependency on build-logic/ or Groovy).
 func runGraphQL(proj *config.Project, m *config.Module, gen config.GeneratorConfig, outDir string, pool *worker.Pool) error {
-	h := sha256.New()
-	h.Write([]byte(embeddedGraphqlCodegenJava))
-	h.Write([]byte(embeddedGraphqlDocumentJava))
-	h.Write([]byte(smieJsonJava))
-	h.Write([]byte(graphqlMainJava))
-	ver := hex.EncodeToString(h.Sum(nil)[:8])
-
-	runnerDir := filepath.Join(maven.SmieHome(), "tools", "graphql-runner-"+ver)
-	if _, err := os.Stat(filepath.Join(runnerDir, "smie", "graphql", "SmieGraphqlMain.class")); err != nil {
-		if err := os.MkdirAll(runnerDir, 0o755); err != nil {
-			return err
-		}
-		srcDir := filepath.Join(runnerDir, "src", "smie", "graphql")
-		if err := os.MkdirAll(srcDir, 0o755); err != nil {
-			return err
-		}
-		f1 := filepath.Join(srcDir, "SmieJson.java")
-		f2 := filepath.Join(srcDir, "GraphqlDocument.java")
-		f3 := filepath.Join(srcDir, "GraphqlCodegen.java")
-		f4 := filepath.Join(srcDir, "SmieGraphqlMain.java")
-		_ = os.WriteFile(f1, []byte(smieJsonJava), 0o644)
-		_ = os.WriteFile(f2, []byte(embeddedGraphqlDocumentJava), 0o644)
-		_ = os.WriteFile(f3, []byte(embeddedGraphqlCodegenJava), 0o644)
-		_ = os.WriteFile(f4, []byte(graphqlMainJava), 0o644)
-
-		javac := worker.FindJavaTool("javac")
-		cmd := exec.Command(javac, "--release", "27", "-d", runnerDir, f1, f2, f3, f4)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("compile embedded GraphQL codegen: %w\n%s", err, string(out))
-		}
+	runnerDir, err := worker.CompileTool("graphql", map[string]string{
+		"SmieJson.java":        smieJsonJava,
+		"GraphqlDocument.java": embeddedGraphqlDocumentJava,
+		"GraphqlCodegen.java":  embeddedGraphqlCodegenJava,
+		"SmieGraphqlMain.java": graphqlMainJava,
+	}, nil)
+	if err != nil {
+		return err
 	}
-
-	schemaPath := resolvePath(proj, m, gen.Schema)
-	docsDir := resolvePath(proj, m, gen.Inputs[0])
+	schemaPath := proj.Path(m, gen.Schema)
+	docsDir := proj.Path(m, gen.Inputs[0])
 	resp, err := pool.JavaExec([]string{runnerDir}, "smie.graphql.SmieGraphqlMain", []string{schemaPath, docsDir, gen.Package, outDir})
 	if err != nil {
 		return err
@@ -382,23 +384,16 @@ func runJavaExec(
 	m *config.Module,
 	gen config.GeneratorConfig,
 	outDir string,
-	artifacts map[string]*maven.ResolvedArtifact,
-	closures map[string][]string,
+	deps *maven.Resolution,
 	pool *worker.Pool,
 ) error {
 	var cp []string
-	seen := make(map[string]bool)
-	for _, dep := range gen.ClasspathDeps {
-		coord := dep
-		if resolved, ok := proj.Dependencies[dep]; ok {
-			coord = resolved
-		}
-		for _, ga := range closures[coord] {
-			if art, ok := artifacts[ga]; ok && art.Path != "" && !seen[art.Path] {
-				seen[art.Path] = true
-				cp = append(cp, art.Path)
-			}
-		}
+	arts, err := deps.ToolClasspath(gen.ToolRoots(proj)...)
+	if err != nil {
+		return err
+	}
+	for _, a := range arts {
+		cp = append(cp, a.Path)
 	}
 	args := make([]string, len(gen.Args))
 	for i, a := range gen.Args {
