@@ -22,6 +22,10 @@ import (
 // ~/.m2 is never read: it may hold a local build published under a released version, which would make one machine
 // build something different from every other. Files Gradle has already downloaded are reused when their checksum
 // matches, so moving a project from Gradle does not download everything from Maven Central again.
+// clientName is sent to Maven repositories. Maven Central refuses Go's default name and asks for a caching proxy.
+// TEMPORARY: until we have one, Smie uses the name of the tool it replaces. Remove this with the proxy.
+const clientName = "Gradle/9.9.4"
+
 type Resolver struct {
 	Repos  []string
 	Dir    string
@@ -684,7 +688,12 @@ func (r *Resolver) slowDown(retryAfter string, attempt int) {
 }
 
 func (r *Resolver) fetch(url, dst string, attempt int) (sum string, retry bool, err error) {
-	resp, err := r.Client.Get(url)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return "", false, err
+	}
+	req.Header.Set("User-Agent", clientName)
+	resp, err := r.Client.Do(req)
 	if err != nil {
 		return "", true, err
 	}
