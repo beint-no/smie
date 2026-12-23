@@ -634,6 +634,43 @@ func writeModuleToml(rootDir, modID, modDir string, isReai, isEteo bool, rootPro
 			if b, ok := extractBoolSet(tb, "strictModels"); ok {
 				msb.WriteString(fmt.Sprintf("strict_models = %v\n", b))
 			}
+			if v := extractDirSet(tb, "css"); v != "" {
+				msb.WriteString(fmt.Sprintf("css = %q\n", v))
+			}
+			if extCSS := extractExternalCSS(tb); len(extCSS) > 0 {
+				writeTomlList(&msb, "external_css", extCSS)
+			}
+			if list := extractStringListSet(tb, "runtimeCssClasses"); len(list) > 0 {
+				if strings.Contains(tb, "runtimeCssClasses.addAll") {
+					list = mergeUnique([]string{"htmx-request", "htmx-indicator"}, list)
+				}
+				writeTomlList(&msb, "runtime_css_classes", list)
+			} else {
+				writeTomlList(&msb, "runtime_css_classes", []string{"htmx-request", "htmx-indicator"})
+			}
+			if list := extractStringListSet(tb, "runtimeIds"); len(list) > 0 {
+				writeTomlList(&msb, "runtime_ids", list)
+			}
+			if list := extractStringListSet(tb, "ignoredCssVariablePrefixes"); len(list) > 0 {
+				writeTomlList(&msb, "ignored_css_variable_prefixes", list)
+			}
+			if list := extractStringListSet(tb, "checkedCssClassPrefixes"); len(list) > 0 {
+				writeTomlList(&msb, "checked_css_class_prefixes", list)
+			}
+			if b, ok := extractBoolSet(tb, "failOnUnusedCss"); ok {
+				msb.WriteString(fmt.Sprintf("fail_on_unused_css = %v\n", b))
+			}
+			if b, ok := extractBoolSet(tb, "failOnUnusedCssVariables"); ok {
+				msb.WriteString(fmt.Sprintf("fail_on_unused_css_variables = %v\n", b))
+			}
+			if b, ok := extractBoolSet(tb, "failOnUnstyledCss"); ok {
+				msb.WriteString(fmt.Sprintf("fail_on_unstyled_css = %v\n", b))
+			}
+			if b, ok := extractBoolSet(tb, "failOnBrokenIdReferences"); ok {
+				msb.WriteString(fmt.Sprintf("fail_on_broken_id_references = %v\n", b))
+			}
+		} else {
+			writeTomlList(&msb, "runtime_css_classes", []string{"htmx-request", "htmx-indicator"})
 		}
 	}
 
@@ -927,11 +964,72 @@ func extractQuotedSet(block, field string) string {
 }
 
 func extractDirSet(block, field string) string {
-	re := regexp.MustCompile(`\b` + regexp.QuoteMeta(field) + `\.set\([^)]*\.(?:dir|file)\(\s*"([^"]+)"\s*\)`)
-	if m := re.FindStringSubmatch(block); len(m) == 2 {
-		return m[1]
+	re := regexp.MustCompile(`\b` + regexp.QuoteMeta(field) + `\.set\(([^)\n]+)\.(?:dir|file)\(\s*"([^"]+)"\s*\)`)
+	if m := re.FindStringSubmatch(block); len(m) == 3 {
+		if strings.Contains(m[1], "rootProject") {
+			return "$ROOT/" + m[2]
+		}
+		return m[2]
 	}
 	return ""
+}
+
+// extractExternalCSS parses Gradle `externalCss.from(...)` calls, supporting:
+//   - layout.projectDirectory.file("...") / rootProject.layout.projectDirectory.file("...")
+//   - fileTree("dir") { include("pattern") }
+func extractExternalCSS(block string) []string {
+	var out []string
+	reFrom := regexp.MustCompile(`externalCss\.from\s*\(`)
+	for _, loc := range reFrom.FindAllStringIndex(block, -1) {
+		openIdx := loc[1] - 1
+		endIdx := findMatchingParen(block, openIdx)
+		if endIdx < 0 {
+			continue
+		}
+		expr := block[openIdx+1 : endIdx]
+		if strings.Contains(expr, "fileTree") {
+			reTree := regexp.MustCompile(`fileTree\(\s*"([^"]+)"\s*\)`)
+			reInc := regexp.MustCompile(`include\(\s*"([^"]+)"\s*\)`)
+			if tm := reTree.FindStringSubmatch(expr); len(tm) == 2 {
+				base := strings.TrimRight(tm[1], "/")
+				incs := reInc.FindAllStringSubmatch(expr, -1)
+				if len(incs) == 0 {
+					out = appendUnique(out, base+"/**/*.css")
+				} else {
+					for _, im := range incs {
+						out = appendUnique(out, base+"/"+strings.TrimLeft(im[1], "/"))
+					}
+				}
+			}
+		} else if reFile := regexp.MustCompile(`([^(\n]+)\.(?:file|dir)\(\s*"([^"]+)"\s*\)`); true {
+			if fm := reFile.FindStringSubmatch(expr); len(fm) == 3 {
+				if strings.Contains(fm[1], "rootProject") {
+					out = appendUnique(out, "$ROOT/"+fm[2])
+				} else {
+					out = appendUnique(out, fm[2])
+				}
+			}
+		}
+	}
+	return out
+}
+
+func mergeUnique(a, b []string) []string {
+	out := make([]string, 0, len(a)+len(b))
+	seen := make(map[string]bool, len(a)+len(b))
+	for _, s := range a {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func extractBoolSet(block, field string) (bool, bool) {

@@ -33,6 +33,9 @@ var smieBytecodeToolsJava string
 //go:embed SmieCallGraphVerifier.java
 var smieCallGraphVerifierJava string
 
+//go:embed SmieThimChecks.java
+var smieThimChecksJava string
+
 type Diagnostic struct {
 	Severity string `json:"severity"`
 	File     string `json:"file"`
@@ -457,6 +460,39 @@ func (p *Pool) VerifyCallGraph(inputs, prefixes, tenantBinders []string, forbidT
 	})
 }
 
+func (p *Pool) VerifyThimMessageUsage(inputs []string) (Response, error) {
+	return p.call(map[string]any{
+		"op":     "thim_message_usage",
+		"inputs": nonNil(inputs),
+	})
+}
+
+func (p *Pool) VerifyThimIconUsage(inputs []string) (Response, error) {
+	return p.call(map[string]any{
+		"op":     "thim_icon_usage",
+		"inputs": nonNil(inputs),
+	})
+}
+
+func (p *Pool) VerifyThimCssUsage(rootDir string, cssFiles, usageFiles, moduleSpecs []string) (Response, error) {
+	return p.call(map[string]any{
+		"op":           "thim_css_usage",
+		"root_dir":     rootDir,
+		"css_files":    nonNil(cssFiles),
+		"usage_files":  nonNil(usageFiles),
+		"module_specs": nonNil(moduleSpecs),
+	})
+}
+
+func (p *Pool) VerifyThimIdReferences(rootDir string, usageFiles, moduleSpecs []string) (Response, error) {
+	return p.call(map[string]any{
+		"op":           "thim_id_references",
+		"root_dir":     rootDir,
+		"usage_files":  nonNil(usageFiles),
+		"module_specs": nonNil(moduleSpecs),
+	})
+}
+
 func (p *Pool) JavaExec(classpath []string, mainClass string, args []string) (Response, error) {
 	return p.call(map[string]any{
 		"op":         "java_exec",
@@ -503,6 +539,8 @@ func workerCodeHash() string {
 	h.Write([]byte(smieBytecodeToolsJava))
 	h.Write([]byte{0})
 	h.Write([]byte(smieCallGraphVerifierJava))
+	h.Write([]byte{0})
+	h.Write([]byte(smieThimChecksJava))
 	return hex.EncodeToString(h.Sum(nil)[:8])
 }
 
@@ -512,10 +550,13 @@ func ensureWorkerCompiled() (string, error) {
 	classFile := filepath.Join(dir, "SmieWorker.class")
 	toolsFile := filepath.Join(dir, "SmieBytecodeTools.class")
 	cgFile := filepath.Join(dir, "SmieCallGraphVerifier.class")
+	thimFile := filepath.Join(dir, "SmieThimChecks.class")
 	if _, err := os.Stat(classFile); err == nil {
 		if _, err2 := os.Stat(toolsFile); err2 == nil {
 			if _, err3 := os.Stat(cgFile); err3 == nil {
-				return dir, nil
+				if _, err4 := os.Stat(thimFile); err4 == nil {
+					return dir, nil
+				}
 			}
 		}
 	}
@@ -525,6 +566,7 @@ func ensureWorkerCompiled() (string, error) {
 	src1 := filepath.Join(dir, "SmieWorker.java")
 	src2 := filepath.Join(dir, "SmieBytecodeTools.java")
 	src3 := filepath.Join(dir, "SmieCallGraphVerifier.java")
+	src4 := filepath.Join(dir, "SmieThimChecks.java")
 	if err := os.WriteFile(src1, []byte(smieWorkerJava), 0o644); err != nil {
 		return "", err
 	}
@@ -534,8 +576,11 @@ func ensureWorkerCompiled() (string, error) {
 	if err := os.WriteFile(src3, []byte(smieCallGraphVerifierJava), 0o644); err != nil {
 		return "", err
 	}
+	if err := os.WriteFile(src4, []byte(smieThimChecksJava), 0o644); err != nil {
+		return "", err
+	}
 	javac := FindJavaTool("javac")
-	cmd := exec.Command(javac, "--release", "27", "-d", dir, src1, src2, src3)
+	cmd := exec.Command(javac, "--release", "27", "-d", dir, src1, src2, src3, src4)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("compile SmieWorker (JDK 27 required): %w\n%s", err, string(out))
 	}

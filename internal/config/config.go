@@ -134,13 +134,17 @@ type ThimConfig struct {
 	TrustedPaths              []string `toml:"trusted_paths"`
 	StrictModels              *bool    `toml:"strict_models"`
 	ForbiddenModelAnnotations []string `toml:"forbidden_model_annotations"`
-	CSS                       string   `toml:"css"`
-	ExternalCSS               []string `toml:"external_css"`
-	RuntimeCSSClasses         []string `toml:"runtime_css_classes"`
-	RuntimeIDs                []string `toml:"runtime_ids"`
-	FailOnUnusedCSS           *bool    `toml:"fail_on_unused_css"`
-	FailOnUnstyledCSS         *bool    `toml:"fail_on_unstyled_css"`
-	FailOnBrokenIDReferences  *bool    `toml:"fail_on_broken_id_references"`
+	CSS                        string   `toml:"css"`
+	ExternalCSS                []string `toml:"external_css"`
+	CSSUsage                   []string `toml:"css_usage"`
+	RuntimeCSSClasses          []string `toml:"runtime_css_classes"`
+	RuntimeIDs                 []string `toml:"runtime_ids"`
+	IgnoredCSSVariablePrefixes []string `toml:"ignored_css_variable_prefixes"`
+	CheckedCSSClassPrefixes    []string `toml:"checked_css_class_prefixes"`
+	FailOnUnusedCSS            *bool    `toml:"fail_on_unused_css"`
+	FailOnUnusedCSSVariables   *bool    `toml:"fail_on_unused_css_variables"`
+	FailOnUnstyledCSS          *bool    `toml:"fail_on_unstyled_css"`
+	FailOnBrokenIDReferences   *bool    `toml:"fail_on_broken_id_references"`
 }
 
 type RissConfig struct {
@@ -894,6 +898,12 @@ func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig, p
 				"jakarta.persistence.Entity", "jakarta.persistence.Embeddable", "jakarta.persistence.MappedSuperclass",
 				"javax.persistence.Entity", "javax.persistence.Embeddable", "javax.persistence.MappedSuperclass",
 			}
+		}
+		if m.Thim.CSS == "" {
+			m.Thim.CSS = "src/main/resources/static"
+		}
+		if len(m.Thim.IgnoredCSSVariablePrefixes) == 0 {
+			m.Thim.IgnoredCSSVariablePrefixes = []string{"--wa-", "--sl-", "--adyen-", "--tw-", "--bs-"}
 		}
 		if proj.Thim != "" {
 			m.MavenDeps = appendUnique(m.MavenDeps, "no.beint.thim:runtime:"+proj.Thim)

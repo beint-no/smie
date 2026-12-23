@@ -220,6 +220,31 @@ public class SmieWorker {
                             );
                             ok = err == null;
                         }
+                        case "thim_message_usage" -> {
+                            err = SmieThimChecks.verifyMessageUsage(asStringList(req.get("inputs")));
+                            ok = err == null;
+                        }
+                        case "thim_icon_usage" -> {
+                            err = SmieThimChecks.verifyIconUsage(asStringList(req.get("inputs")));
+                            ok = err == null;
+                        }
+                        case "thim_css_usage" -> {
+                            err = SmieThimChecks.verifyCssUsage(
+                                    asString(req.get("root_dir")),
+                                    asStringList(req.get("css_files")),
+                                    asStringList(req.get("usage_files")),
+                                    asStringList(req.get("module_specs"))
+                            );
+                            ok = err == null;
+                        }
+                        case "thim_id_references" -> {
+                            err = SmieThimChecks.verifyIdReferences(
+                                    asString(req.get("root_dir")),
+                                    asStringList(req.get("usage_files")),
+                                    asStringList(req.get("module_specs"))
+                            );
+                            ok = err == null;
+                        }
                         case "java_exec" -> ok = handleJavaExec(req, diags);
                         default -> {
                             ok = false;

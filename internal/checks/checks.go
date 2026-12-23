@@ -166,6 +166,37 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 		}
 	}
 
+	// 2c. Thim workspace-wide verification gates (message usage, icon usage, CSS usage, #id references)
+	if hasAnyThimModule(proj, buildRes) {
+		thimInputs := collectThimAssetInputs(proj)
+		runThimGate := func(name string, fn func() error) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				t0 := time.Now()
+				if err := fn(); err != nil {
+					addResult(CheckItemResult{Name: name, Status: "failed", Error: err.Error(), DurationMs: time.Since(t0).Milliseconds()})
+				} else {
+					addResult(CheckItemResult{Name: name, Status: "passed", DurationMs: time.Since(t0).Milliseconds()})
+				}
+			}()
+		}
+		runThimGate("thim-message-usage", func() error {
+			return runThimMessageUsage(buildRes, store, pool, noCache)
+		})
+		runThimGate("thim-icon-usage", func() error {
+			return runThimIconUsage(buildRes, store, pool, noCache)
+		})
+		runThimGate("thim-css-usage", func() error {
+			return runThimCssUsage(proj, thimInputs, store, sc, pool, noCache)
+		})
+		runThimGate("thim-id-references", func() error {
+			return runThimIdReferences(proj, thimInputs, store, sc, pool, noCache)
+		})
+	}
+
 	// 3. Workspace-level [[checks]]
 	for _, chk := range proj.Checks {
 		wg.Add(1)
