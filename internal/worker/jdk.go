@@ -84,6 +84,7 @@ var workerSources = map[string]string{
 	"SmieBytecodeTools.java":     smieBytecodeToolsJava,
 	"SmieCallGraphVerifier.java": smieCallGraphVerifierJava,
 	"SmieThimChecks.java":        smieThimChecksJava,
+	"SmieAnalyzer.java":          smieAnalyzerJava,
 }
 
 // CodeID identifies the worker's own code.

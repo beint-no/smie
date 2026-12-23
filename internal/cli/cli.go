@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/beint-no/smie/internal/analyzer"
 	"github.com/beint-no/smie/internal/cache"
 	"github.com/beint-no/smie/internal/checks"
 	"github.com/beint-no/smie/internal/config"
@@ -58,6 +59,8 @@ func Run(args []string) int {
 		return cmdBuild(rest, false, false, true)
 	case "check", "c":
 		return cmdCheck(rest)
+	case "analyze", "a":
+		return cmdAnalyze(rest)
 	case "test", "t":
 		return cmdTest(rest)
 	case "run", "r":
@@ -116,6 +119,7 @@ Build:
 
 Verify:
   check, c        Build, then run every check and every test. Takes no modules
+  analyze, a      Run native bytecode & Kotlin static analysis (--rank, --json, --diff, --gradle)
   test, t         Run JUnit tests. Results are reused until something they depend on changes
   explain         Say why a module was rebuilt or taken from the cache
   affected        List modules affected by uncommitted and unmerged changes
@@ -487,6 +491,163 @@ func cmdCheck(args []string) int {
 	fmt.Printf("smie check %s in %dms (build: %dms, checks: %d passed, %d failed, tests: %d passed, %d failed, %d skipped)\n",
 		word, time.Since(start).Milliseconds(), build.DurationMs, chk.Passed, chk.Failed, suite.Passed, suite.Failed, suite.Skipped)
 	return code
+}
+
+func cmdAnalyze(args []string) int {
+	args = reorderFlags(args, map[string]bool{
+		"j": true, "jobs": true,
+		"out": true, "diff": true,
+		"module": true, "subdir": true,
+		"rule": true, "exclude-rule": true,
+		"fail-on": true, "classes": true,
+	})
+	fs := flag.NewFlagSet("analyze", flag.ContinueOnError)
+	jsonOut := fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "structured JSON output")
+	rankOut := fs.Bool("rank", false, "ranked summary table by severity and rule ID")
+	outFile := fs.String("out", "", "save full JSON report to file")
+	diffFile := fs.String("diff", "", "multiset diff against previous JSON report (keyed by rule, file, symbol, message)")
+	failOn := fs.String("fail-on", "none", "exit 1 on findings at or above severity: error|warning|info|none")
+	forceGradle := fs.Bool("gradle", false, "force Gradle compiled classes discovery")
+	noCache := fs.Bool("no-cache", false, "bypass CAS cache")
+	noBuild := fs.Bool("no-build", false, "skip smie build on smie.toml workspaces")
+	noDaemon := fs.Bool("no-daemon", false, "use a private worker JVM")
+	listRules := fs.Bool("list-rules", false, "list all available static analysis rules")
+	jobs := fs.Int("jobs", defaultJobs(), "parallel jobs")
+	fs.IntVar(jobs, "j", defaultJobs(), "parallel jobs")
+
+	var modulesFlag, subdirsFlag, rulesFlag, excludeRulesFlag, classesFlag stringSliceFlag
+	fs.Var(&modulesFlag, "module", "scope to module(s) (repeatable or comma-separated)")
+	fs.Var(&subdirsFlag, "subdir", "scope to directory prefix(es) relative to workspace root (repeatable or comma-separated)")
+	fs.Var(&rulesFlag, "rule", "run only listed rule(s) (repeatable or comma-separated)")
+	fs.Var(&excludeRulesFlag, "exclude-rule", "exclude listed rule(s) (repeatable or comma-separated)")
+	fs.Var(&classesFlag, "classes", "explicit class directory or JAR to analyze (repeatable or comma-separated)")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *noDaemon {
+		os.Setenv("SMIE_NO_DAEMON", "1")
+	}
+
+	if *listRules {
+		if *jsonOut {
+			printJSON(analyzer.AllRules)
+			return 0
+		}
+		fmt.Printf("%-32s  %-8s  %-8s  %s\n", "RULE", "SEVERITY", "ENGINE", "DESCRIPTION")
+		fmt.Printf("%-32s  %-8s  %-8s  %s\n", "--------------------------------", "--------", "--------", "-----------")
+		for _, r := range analyzer.AllRules {
+			fmt.Printf("%-32s  %-8s  %-8s  %s\n", r.ID, r.Severity, r.Engine, r.Description)
+		}
+		return 0
+	}
+
+	switch strings.ToLower(strings.TrimSpace(*failOn)) {
+	case "", "none", "error", "warning", "info":
+	default:
+		return fail(*jsonOut, fmt.Errorf("invalid --fail-on value %q (expected error, warning, info, or none)", *failOn))
+	}
+
+	dir := "."
+	if fs.NArg() > 0 {
+		dir = fs.Arg(0)
+	}
+
+	// Set cache.Engine so smie.toml workspaces get sound CAS caching across versions
+	if jdk, err := worker.FindJDK(); err == nil {
+		cache.Engine = strings.Join([]string{Version, buildID(), worker.CodeID(), jdk.ID}, "/")
+	}
+
+	report, err := analyzer.Run(analyzer.Options{
+		Dir:          dir,
+		ForceGradle:  *forceGradle,
+		ClassInputs:  expandCSVFlags(classesFlag),
+		Modules:      expandCSVFlags(modulesFlag),
+		Subdirs:      expandCSVFlags(subdirsFlag),
+		Rules:        expandCSVFlags(rulesFlag),
+		ExcludeRules: expandCSVFlags(excludeRulesFlag),
+		Jobs:         *jobs,
+		NoCache:      *noCache,
+		NoBuild:      *noBuild,
+		FailOn:       *failOn,
+	})
+	if err != nil {
+		return fail(*jsonOut, err)
+	}
+
+	if *outFile != "" {
+		if err := writeReportJSON(*outFile, report); err != nil {
+			return fail(*jsonOut, err)
+		}
+	}
+
+	if *diffFile != "" {
+		raw, err := os.ReadFile(*diffFile)
+		if err != nil {
+			return fail(*jsonOut, fmt.Errorf("read --diff baseline %s: %w", *diffFile, err))
+		}
+		var prev analyzer.Report
+		if err := json.Unmarshal(raw, &prev); err != nil {
+			return fail(*jsonOut, fmt.Errorf("parse --diff baseline %s: %w", *diffFile, err))
+		}
+		diff := analyzer.ComputeDiff(&prev, report)
+		ok := !analyzer.ShouldFail(diff.Added, *failOn)
+		if *jsonOut {
+			printJSON(map[string]any{
+				"ok":   ok,
+				"diff": diff,
+				"current": map[string]any{
+					"duration_ms":           report.DurationMs,
+					"classes_analyzed":      report.ClassesAnalyzed,
+					"kotlin_files_analyzed": report.KotlinFilesAnalyzed,
+					"counts":                report.Counts,
+				},
+			})
+		} else {
+			fmt.Print(analyzer.FormatDiff(diff, report))
+		}
+		if !ok {
+			return 1
+		}
+		return 0
+	}
+
+	if *jsonOut {
+		printJSON(report)
+	} else if *rankOut {
+		fmt.Print(analyzer.FormatRank(report))
+	} else {
+		fmt.Print(analyzer.FormatHuman(report))
+	}
+
+	if !report.OK {
+		return 1
+	}
+	return 0
+}
+
+func expandCSVFlags(raw []string) []string {
+	var out []string
+	for _, entry := range raw {
+		for _, part := range strings.Split(entry, ",") {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				out = append(out, part)
+			}
+		}
+	}
+	return out
+}
+
+func writeReportJSON(path string, report *analyzer.Report) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0o644)
 }
 
 func cmdTest(args []string) int {

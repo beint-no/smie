@@ -36,6 +36,9 @@ var smieCallGraphVerifierJava string
 //go:embed SmieThimChecks.java
 var smieThimChecksJava string
 
+//go:embed SmieAnalyzer.java
+var smieAnalyzerJava string
+
 type Diagnostic struct {
 	Severity string `json:"severity"`
 	File     string `json:"file"`
@@ -90,12 +93,42 @@ type VevRequest struct {
 }
 
 type Response struct {
-	ID          string       `json:"id"`
-	OK          bool         `json:"ok"`
-	Error       string       `json:"error,omitempty"`
-	Diagnostics []Diagnostic `json:"diagnostics"`
+	ID          string          `json:"id"`
+	OK          bool            `json:"ok"`
+	Error       string          `json:"error,omitempty"`
+	Data        json.RawMessage `json:"data,omitempty"`
+	Diagnostics []Diagnostic    `json:"diagnostics"`
 
 	lost bool // the worker went away before it answered
+}
+
+type AnalyzeModuleInput struct {
+	ID               string   `json:"id"`
+	ClassInputs      []string `json:"class_inputs"`
+	GeneratedSources []string `json:"generated_sources"`
+}
+
+type AnalyzeRequest struct {
+	Modules        []AnalyzeModuleInput `json:"modules"`
+	EnabledRules   []string             `json:"enabled_rules"`
+	ScopeModules   []string             `json:"scope_modules"`
+	ServiceClasses []string             `json:"service_classes"`
+}
+
+type BytecodeFinding struct {
+	Rule       string `json:"rule"`
+	Severity   string `json:"severity"`
+	Module     string `json:"module"`
+	ClassName  string `json:"class_name"`
+	SourceFile string `json:"source_file"`
+	Line       int    `json:"line"`
+	Symbol     string `json:"symbol"`
+	Message    string `json:"message"`
+}
+
+type AnalyzeResponse struct {
+	ClassesAnalyzed int               `json:"classes_analyzed"`
+	Findings        []BytecodeFinding `json:"findings"`
 }
 
 // Pool is a connection to the worker JVM all worktrees share, or to a private one when SMIE_NO_DAEMON=1.
@@ -187,7 +220,7 @@ func (p *Pool) start() error {
 
 func (p *Pool) readLoop(r io.Reader) {
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
+	scanner.Buffer(make([]byte, 64*1024), 128*1024*1024)
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		var resp Response
@@ -405,6 +438,37 @@ func (p *Pool) VerifyThimIdReferences(rootDir string, usageFiles, moduleSpecs []
 		"usage_files":  nonNil(usageFiles),
 		"module_specs": nonNil(moduleSpecs),
 	})
+}
+
+func (p *Pool) Analyze(req AnalyzeRequest) (AnalyzeResponse, error) {
+	mods := make([]map[string]any, len(req.Modules))
+	for i, m := range req.Modules {
+		mods[i] = map[string]any{
+			"id":                m.ID,
+			"class_inputs":      nonNil(m.ClassInputs),
+			"generated_sources": nonNil(m.GeneratedSources),
+		}
+	}
+	resp, err := p.call(map[string]any{
+		"op":              "analyze",
+		"modules":         mods,
+		"enabled_rules":   nonNil(req.EnabledRules),
+		"scope_modules":   nonNil(req.ScopeModules),
+		"service_classes": nonNil(req.ServiceClasses),
+	})
+	if err != nil {
+		return AnalyzeResponse{}, err
+	}
+	if !resp.OK {
+		return AnalyzeResponse{}, fmt.Errorf("bytecode analyzer failed: %s", resp.Error)
+	}
+	var out AnalyzeResponse
+	if len(resp.Data) > 0 {
+		if err := json.Unmarshal(resp.Data, &out); err != nil {
+			return AnalyzeResponse{}, fmt.Errorf("decode analyzer response: %w", err)
+		}
+	}
+	return out, nil
 }
 
 func (p *Pool) JavaExec(classpath []string, mainClass string, args []string) (Response, error) {
