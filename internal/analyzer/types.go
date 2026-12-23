@@ -146,17 +146,17 @@ type DiffResult struct {
 
 // Options configures a static analysis run.
 type Options struct {
-	Dir           string
-	ForceGradle   bool
-	ClassInputs   []string
-	Modules       []string
-	Subdirs       []string
-	Rules         []string
-	ExcludeRules  []string
-	Jobs          int
-	NoCache       bool
-	NoBuild       bool
-	FailOn        string // "error", "warning", "info", "none"
+	Dir          string
+	ForceGradle  bool
+	ClassInputs  []string
+	Modules      []string
+	Subdirs      []string
+	Rules        []string
+	ExcludeRules []string
+	Jobs         int
+	NoCache      bool
+	NoBuild      bool
+	FailOn       string // "error", "warning", "info", "none"
 }
 
 // ComputeDiff performs an exact multiset diff keyed by (rule, file, symbol, message) — not line number.

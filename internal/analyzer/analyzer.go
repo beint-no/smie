@@ -303,12 +303,12 @@ func resolveScopeModules(ws *WorkspaceTarget, requestedModules, subdirs []string
 // ===== Source File Index =====
 
 type sourceIndex struct {
-	rootDir       string
-	byModPkgFile  map[string]string // "mod\x00pkg/File.kt" -> relPath
-	byModFile     map[string]string // "mod\x00File.kt" -> relPath
-	byPkgFile     map[string]string // "pkg/File.kt" -> relPath
-	relToAbs      map[string]string
-	ktFilesByMod  map[string][]ktFileJob
+	rootDir      string
+	byModPkgFile map[string]string // "mod\x00pkg/File.kt" -> relPath
+	byModFile    map[string]string // "mod\x00File.kt" -> relPath
+	byPkgFile    map[string]string // "pkg/File.kt" -> relPath
+	relToAbs     map[string]string
+	ktFilesByMod map[string][]ktFileJob
 }
 
 func buildSourceIndex(ws *WorkspaceTarget) *sourceIndex {

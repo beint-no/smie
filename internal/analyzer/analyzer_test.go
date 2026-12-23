@@ -232,10 +232,10 @@ public class DemoApp {
         new BeanWithDeps(new RepoA(), new RepoB()).work();
     }
 }`,
-		"app/RepoA.java": `package app; public class RepoA { public String load(int id) { return "a" + id; } }`,
-		"app/RepoB.java": `package app; public class RepoB { public String load(int id) { return "b" + id; } }`,
-		"app/DeadHelperClass.java": `package app; public class DeadHelperClass { public void neverCalled() {} }`,
-		"app/StatusEnum.java": `package app; public enum StatusEnum { ACTIVE, INCOMPLETE_RETURN }`,
+		"app/RepoA.java":               `package app; public class RepoA { public String load(int id) { return "a" + id; } }`,
+		"app/RepoB.java":               `package app; public class RepoB { public String load(int id) { return "b" + id; } }`,
+		"app/DeadHelperClass.java":     `package app; public class DeadHelperClass { public void neverCalled() {} }`,
+		"app/StatusEnum.java":          `package app; public enum StatusEnum { ACTIVE, INCOMPLETE_RETURN }`,
 		"app/UsedByGeneratedOnly.java": `package app; public class UsedByGeneratedOnly { public static void ping() {} }`,
 		"app/GeneratedCaller.java": `
 package app;
@@ -854,4 +854,3 @@ class OrderSvc(
 		t.Errorf("false positive unused-injected-dependency for usedRepo: %+v", depHits)
 	}
 }
-

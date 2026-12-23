@@ -37,12 +37,12 @@ type WorkspaceTarget struct {
 }
 
 var (
-	reGradleInclude    = regexp.MustCompile(`include\s*\(([^)]+)\)`)
-	reGradleQuoted     = regexp.MustCompile(`"([^"]+)"|'([^']+)'`)
-	reGradleProjDir    = regexp.MustCompile(`project\(\s*"([^"]+)"\s*\)\.projectDir\s*=\s*file\(\s*"([^"]+)"\s*\)`)
-	reGradleBuildDir   = regexp.MustCompile(`":([^"]+)"\s*->\s*\{[^}]*buildDirectory\.set\([^"]*\.dir\(\s*"([^"]+)"\s*\)`)
-	reGradleLineCom    = regexp.MustCompile(`(?m)//.*$`)
-	reGradleBlockCom   = regexp.MustCompile(`(?s)/\*.*?\*/`)
+	reGradleInclude  = regexp.MustCompile(`include\s*\(([^)]+)\)`)
+	reGradleQuoted   = regexp.MustCompile(`"([^"]+)"|'([^']+)'`)
+	reGradleProjDir  = regexp.MustCompile(`project\(\s*"([^"]+)"\s*\)\.projectDir\s*=\s*file\(\s*"([^"]+)"\s*\)`)
+	reGradleBuildDir = regexp.MustCompile(`":([^"]+)"\s*->\s*\{[^}]*buildDirectory\.set\([^"]*\.dir\(\s*"([^"]+)"\s*\)`)
+	reGradleLineCom  = regexp.MustCompile(`(?m)//.*$`)
+	reGradleBlockCom = regexp.MustCompile(`(?s)/\*.*?\*/`)
 )
 
 // Discover inspects dir and options to locate all modules, bytecode inputs, source roots, and generated sources.
