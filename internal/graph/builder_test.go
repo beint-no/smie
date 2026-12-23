@@ -330,3 +330,49 @@ func writeFile(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+// Every output has to survive being rebuilt over a copy that came from the cache, and an edit that is undone has to
+// bring the old output back.
+func TestEditAndUndo(t *testing.T) {
+	testkit.Home(t)
+	dir := t.TempDir()
+	source := func(name string) map[string]string {
+		return map[string]string{"app/src/main/kotlin/App.kt": "package app\n\nannotation class Marker\n\nclass " + name + "\n\nfun main() = println(\"" + name + "\")\n"}
+	}
+	testkit.Write(t, dir, map[string]string{
+		"smie.toml":                            "[workspace]\nname = \"edit\"\nmodules = [\"app\"]\n",
+		"app/smie.toml":                        "type = \"spring-boot\"\nmain = \"app.AppKt\"\n",
+		"app/src/main/resources/data/one.json": "{}",
+	})
+	build := func() (index, app string) {
+		t.Helper()
+		proj, err := config.Load(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := Build(proj, BuildOptions{Jobs: 2, PackageDist: true, WriteDevLaunch: true})
+		if err != nil || !res.OK {
+			t.Fatalf("build failed: %v %+v", err, res)
+		}
+		read := func(name string) string {
+			b, err := os.ReadFile(filepath.Join(dir, ".smie", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(b)
+		}
+		return read("spring-index/app/META-INF/spring.components"), read("dist/app/application/application.jar")
+	}
+	testkit.Write(t, dir, source("First"))
+	index1, app1 := build()
+	testkit.Write(t, dir, source("Second"))
+	_, app2 := build()
+	if app1 == app2 {
+		t.Error("the distribution did not change with the source")
+	}
+	testkit.Write(t, dir, source("First"))
+	index3, app3 := build()
+	if index3 != index1 || app3 != app1 {
+		t.Error("undoing the edit did not bring the first output back")
+	}
+}

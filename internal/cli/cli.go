@@ -102,43 +102,47 @@ func Run(args []string) int {
 }
 
 func printUsage() {
-	fmt.Print(`smie - fast, isolated, agent-friendly Kotlin & JDK 27 build tool
+	fmt.Print(`smie - build tool for Kotlin and Java on JDK 27
 
 Usage:
-  smie <command> [options] [targets...]
+  smie <command> [options] [modules...]
 
-Commands:
-  build, b        Compile modules and package JARs (use --dist or --boot)
-  dist            Build and assemble fast layered distribution (Docker/jlink-ready)
-  dev-launch      Build and write dev-launch args/metadata (.smie/dev-launch/<mod>/)
-  boot-jar        Build modules and package executable Spring Boot BootJar(s)
-  check, c        Build and run all verification gates (Vev, Pgway, conventions, module-deps, AgentsAPI)
-  test, t         Compile and run JUnit 5 tests (soundly cached per module)
-  run, r          Build and run a module's main class
-  explain         Explain why a module rebuilt or hit cache in the last build
-  doctor          Check JDK 27, PostgreSQL 19, worker, cache, smie.toml, and smie.lock health
-  cache           Inspect or prune the global CAS cache (smie cache stats | gc)
-  publish         Publish library modules to ~/.m2/repository and ~/.smie/repo (--local)
-  bundle          Create a Maven Central Portal upload ZIP bundle (--out, --sign)
-  graph           Print the module dependency graph
-  affected        List modules affected by git changes
-  init            Create a new smie.toml in the current directory
-  import-gradle   Convert Gradle build files (reai, utin, eteo, libraries) to smie.toml
-  clean           Remove build outputs (.smie/)
-  worker          Inspect or stop the shared stateless compiler worker (status | stop)
-  pg stop         Stop the shared PostgreSQL 19 build cluster
-  version         Print smie version
+Build:
+  build, b        Compile modules and package JARs
+  dist            Build the application as layers for a container image (.smie/dist/<module>/)
+  boot-jar        Build one executable Spring Boot JAR
+  run, r          Build and start an application with its [dev] settings
+  dev-launch      Write the files another tool can start the application from (.smie/dev-launch/<module>/)
 
-Common flags (may appear before or after targets):
-  --json               Emit structured JSON output (agent-friendly)
-  -j, --jobs N         Parallelism (default: CPU count)
-  --override G=PATH    Substitute local checkout for Maven group/artifact (repeatable)
-  --boot               Package Spring Boot executable JAR(s)
-  --dist               Assemble layered distribution (Docker/jlink-ready)
-  --no-cache           Bypass local APFS/CAS build cache
-  --no-daemon          Use ephemeral compiler JVM instead of shared stateless worker
-  --refresh            Refresh Maven dependencies and portable smie.lock
-  --affected           Only build/test modules affected by git changes
+Verify:
+  check, c        Build, then run every check and every test. Takes no modules
+  test, t         Run JUnit tests. Results are reused until something they depend on changes
+  explain         Say why a module was rebuilt or taken from the cache
+  affected        List modules affected by uncommitted and unmerged changes
+  graph           Print the module graph
+
+Dependencies:
+  lock            Update smie.lock after changing dependencies (--refresh resolves everything again)
+  publish         Publish library modules to ~/.m2
+  bundle          Create an upload file for the Maven Central Portal (--out, --sign)
+
+Setup:
+  init            Create smie.toml
+  import-gradle   Create smie.toml files from a Gradle build and list what could not be converted
+  doctor          Check JDK 27, PostgreSQL 19, the worker, the cache and smie.lock
+  cache           Show or shrink the shared cache (stats | gc)
+  worker          Show or stop the shared compiler process (status | stop)
+  pg stop         Stop the shared PostgreSQL used by checks
+  clean           Delete .smie/
+  version         Print the version
+
+Options:
+  --json               Machine-readable output
+  -j, --jobs N         Parallel jobs (default: number of CPUs)
+  --affected           Only modules affected by git changes (build and test)
+  --locked             Fail when smie.lock is out of date instead of updating it. Use it in CI and deployments
+  --no-cache           Rebuild everything
+  --override G=PATH    Use a local checkout of a library (repeatable)
 `)
 }
 
@@ -1002,8 +1006,8 @@ name = %q
 kotlin = %q
 
 [dependencies]
-junit-jupiter = "org.junit.jupiter:junit-jupiter:5.12.2"
-`, filepath.Base(cwd), *kotlinVer)
+junit-jupiter = "org.junit.jupiter:junit-jupiter:%s"
+`, filepath.Base(cwd), *kotlinVer, config.DefaultJUnitVersion)
 	if err := os.WriteFile(tomlPath, []byte(content), 0o644); err != nil {
 		return fail(false, err)
 	}

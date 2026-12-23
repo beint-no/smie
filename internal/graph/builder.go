@@ -676,15 +676,30 @@ func ensureSpringIndex(
 	if !noCache && store.GetBlob(idxKey, springIdxPath) {
 		return springIdxPath, idxKey, nil
 	}
+	// The current index may share its file with the cache, so it is replaced and never written to.
+	tmpDir, err := TempDir(proj, "spring-index")
+	if err != nil {
+		return "", "", err
+	}
+	defer os.RemoveAll(tmpDir)
+	tmp := filepath.Join(tmpDir, "spring.components")
 	allProjectJars := append([]string{appRes.JarPath}, projJars...)
-	resp, err := pool.GenerateSpringIndex(allProjectJars, springIdxPath)
+	resp, err := pool.GenerateSpringIndex(allProjectJars, tmp)
 	if err != nil {
 		return "", "", fmt.Errorf("generate spring.components: %w", err)
 	}
 	if !resp.OK {
 		return "", "", fmt.Errorf("generate spring.components: %s", formatRespError(resp))
 	}
-	_ = store.PutBlob(idxKey, springIdxPath)
+	if noCache {
+		store.Drop(idxKey)
+	}
+	if err := store.PutBlob(idxKey, tmp); err != nil {
+		return "", "", err
+	}
+	if !store.GetBlob(idxKey, springIdxPath) {
+		return "", "", fmt.Errorf("could not write %s", springIdxPath)
+	}
 	return springIdxPath, idxKey, nil
 }
 

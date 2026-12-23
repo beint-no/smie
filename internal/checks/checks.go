@@ -3,6 +3,7 @@ package checks
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -391,8 +392,9 @@ func runVevTableUsage(
 	}
 
 	manifestListFile := filepath.Join(proj.RootDir, ".smie", "vev", "all-manifests.txt")
-	_ = os.MkdirAll(filepath.Dir(manifestListFile), 0o755)
-	_ = os.WriteFile(manifestListFile, []byte(strings.Join(manifests, "\n")+"\n"), 0o644)
+	if err := errors.Join(os.MkdirAll(filepath.Dir(manifestListFile), 0o755), os.WriteFile(manifestListFile, []byte(strings.Join(manifests, "\n")+"\n"), 0o644)); err != nil {
+		return err
+	}
 
 	reportFile := filepath.Join(proj.RootDir, ".smie", "reports", "vev-table-usage.txt")
 	_ = os.MkdirAll(filepath.Dir(reportFile), 0o755)

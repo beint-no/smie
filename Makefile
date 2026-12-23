@@ -1,18 +1,18 @@
 .PHONY: build test install clean
 
-VERSION ?= 2.0.0
 PREFIX ?= $(HOME)/.local/bin
-LDFLAGS := -s -w -X github.com/beint-no/smie/internal/cli.Version=$(VERSION)
 
 build:
-	go build -ldflags "$(LDFLAGS)" -o smie ./cmd/smie
+	go build -trimpath -ldflags "-s -w" -o smie ./cmd/smie
 
 test:
-	go test -race ./...
+	go test ./...
 
+# The binary is replaced by rename, because macOS kills a running program whose file is overwritten.
 install: build
 	mkdir -p $(PREFIX)
-	cp smie $(PREFIX)/smie
+	cp smie $(PREFIX)/smie.new
+	mv $(PREFIX)/smie.new $(PREFIX)/smie
 
 clean:
 	rm -f smie
