@@ -7,11 +7,12 @@ import (
 	"testing"
 
 	"github.com/beint-no/smie/internal/config"
+	"github.com/beint-no/smie/internal/testkit"
 )
 
 func TestMultiModuleBuildAndABIAvoidance(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("SMIE_HOME", filepath.Join(tmp, "smie_home"))
+	testkit.Home(t)
 
 	// Create 3-module workspace: core <- service <- app
 	writeFile(t, filepath.Join(tmp, "smie.toml"), `[workspace]
@@ -126,7 +127,7 @@ class WelcomeService {
 
 func TestABISoundnessConstValAndInlineFun(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("SMIE_HOME", filepath.Join(tmp, "smie_home"))
+	testkit.Home(t)
 
 	writeFile(t, filepath.Join(tmp, "smie.toml"), `[workspace]
 name = "abi-soundness"
@@ -198,7 +199,7 @@ object Lib {
 
 func TestPortableLockfileAndStrictConfig(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("SMIE_HOME", filepath.Join(tmp, "smie_home"))
+	testkit.Home(t)
 
 	// 1. Strict config rejects typos/unknown keys immediately
 	writeFile(t, filepath.Join(tmp, "smie.toml"), `[workspace]
@@ -254,7 +255,7 @@ modules = ["a", "b"]
 
 func TestLocalOverrideSubstitution(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("SMIE_HOME", filepath.Join(tmp, "smie_home"))
+	testkit.Home(t)
 
 	// External library checkout: extlib (publishes module "util" under group "no.test.ext")
 	extDir := filepath.Join(tmp, "extlib")

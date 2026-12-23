@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -23,7 +24,11 @@ import (
 	"github.com/beint-no/smie/internal/worker"
 )
 
-var Version = "1.2.0"
+// Version is set by the release build, which also sets released.
+var (
+	Version  = "2.0.0"
+	released = ""
+)
 
 type stringSliceFlag []string
 
@@ -212,264 +217,306 @@ func applyOverrideFlags(proj *config.Project, rawOverrides []string) error {
 	return nil
 }
 
-func cmdBuild(args []string, forceBoot, forceDist, forceDevLaunch bool) int {
-	args = reorderFlags(args, map[string]bool{"j": true, "jobs": true, "base": true, "override": true})
-	fs := flag.NewFlagSet("build", flag.ContinueOnError)
-	jsonOut := fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "JSON output")
-	jobs := fs.Int("j", defaultJobs(), "parallel jobs")
-	fs.IntVar(jobs, "jobs", defaultJobs(), "parallel jobs")
-	noCache := fs.Bool("no-cache", false, "bypass build cache")
-	noDaemon := fs.Bool("no-daemon", false, "disable shared stateless compiler worker")
-	refresh := fs.Bool("refresh", false, "resolve dependencies again")
-	locked := fs.Bool("locked", false, "fail if smie.lock is out of date")
-	boot := fs.Bool("boot", forceBoot, "package Spring Boot BootJar")
-	dist := fs.Bool("dist", forceDist, "assemble layered distribution (Docker/jlink-ready)")
-	devLaunch := fs.Bool("dev-launch", forceDevLaunch, "write dev-launch metadata")
-	affected := fs.Bool("affected", false, "only build git-affected modules")
-	baseRef := fs.String("base", "HEAD", "git base ref for --affected")
-	var overrides stringSliceFlag
-	fs.Var(&overrides, "override", "local override group=../path")
-	if err := fs.Parse(args); err != nil {
-		return 2
+// options are the flags build, check and test share.
+type options struct {
+	fs        *flag.FlagSet
+	json      *bool
+	jobs      *int
+	noCache   *bool
+	noDaemon  *bool
+	refresh   *bool
+	locked    *bool
+	affected  *bool
+	base      *string
+	overrides stringSliceFlag
+}
+
+func newOptions(name string) *options {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	o := &options{fs: fs}
+	o.json = fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "JSON output")
+	o.jobs = fs.Int("jobs", defaultJobs(), "parallel jobs")
+	fs.IntVar(o.jobs, "j", defaultJobs(), "parallel jobs")
+	o.noCache = fs.Bool("no-cache", false, "do not use earlier results")
+	o.noDaemon = fs.Bool("no-daemon", false, "use a compiler process of its own")
+	o.refresh = fs.Bool("refresh", false, "resolve dependencies again")
+	o.locked = fs.Bool("locked", false, "fail if smie.lock is out of date")
+	fs.Var(&o.overrides, "override", "local override group=../path")
+	return o
+}
+
+func (o *options) withAffected() *options {
+	o.affected = o.fs.Bool("affected", false, "only modules affected by git changes")
+	o.base = o.fs.String("base", "HEAD", "git ref --affected compares with")
+	return o
+}
+
+func (o *options) parse(args []string) bool {
+	args = reorderFlags(args, map[string]bool{"j": true, "jobs": true, "base": true, "override": true, "filter": true})
+	if o.fs.Parse(args) != nil {
+		return false
 	}
-	if *noDaemon {
+	if *o.noDaemon {
 		os.Setenv("SMIE_NO_DAEMON", "1")
 	}
+	return true
+}
 
+// open loads the workspace and takes its lock. targets is nil when --affected finds nothing to do.
+func (o *options) open() (proj *config.Project, targets []string, unlock func(), err error) {
+	proj, unlock, err = openWorkspace()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := applyOverrideFlags(proj, o.overrides); err != nil {
+		return nil, nil, nil, err
+	}
+	targets = append([]string{}, o.fs.Args()...)
+	if o.affected != nil && *o.affected {
+		changed, err := gitChangedFiles(proj.RootDir, *o.base)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if targets = graph.AffectedModules(proj, changed); len(targets) == 0 {
+			targets = nil
+		}
+	}
+	return proj, targets, unlock, nil
+}
+
+// openWorkspace prepares for a command that builds.
+func openWorkspace() (*config.Project, func(), error) {
 	proj, err := loadProject()
 	if err != nil {
-		return fail(*jsonOut, err)
+		return nil, nil, err
 	}
-	if err := applyOverrideFlags(proj, overrides); err != nil {
-		return fail(*jsonOut, err)
-	}
-
-	targets := fs.Args()
-	if *affected {
-		changed, err := gitChangedFiles(proj.RootDir, *baseRef)
-		if err != nil {
-			return fail(*jsonOut, err)
-		}
-		targets = graph.AffectedModules(proj, changed)
-		if len(targets) == 0 {
-			if *jsonOut {
-				printJSON(map[string]any{"ok": true, "built": 0, "cached": 0, "affected": []string{}})
-			} else {
-				fmt.Println("No affected modules.")
-			}
-			return 0
-		}
-	}
-
-	res, err := graph.Build(proj, graph.BuildOptions{
-		Targets:        targets,
-		Jobs:           *jobs,
-		NoCache:        *noCache,
-		Lock:           lockMode(*refresh, *locked),
-		PackageBoot:    *boot || forceBoot,
-		PackageDist:    *dist || forceDist,
-		WriteDevLaunch: *devLaunch || forceDevLaunch,
-	})
+	jdk, err := worker.FindJDK()
 	if err != nil {
-		return fail(*jsonOut, err)
+		return nil, nil, err
 	}
+	cache.Engine = strings.Join([]string{Version, buildID(), worker.CodeID(), jdk.ID}, "/")
+	unlock, err := graph.LockWorktree(proj.RootDir)
+	return proj, unlock, err
+}
 
-	if *jsonOut {
-		printJSON(res)
+// buildID tells development builds of Smie apart. A release is identified by its version.
+func buildID() string {
+	if released == "true" {
+		return ""
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	info, err := os.Stat(exe)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("dev-%d-%d", info.Size(), info.ModTime().UnixNano())
+}
+
+func nothingAffected(jsonOut bool) int {
+	if jsonOut {
+		printJSON(map[string]any{"ok": true, "affected": []string{}})
 	} else {
-		for _, id := range res.ModuleOrder {
-			mr := res.Modules[id]
-			if mr.Status == "failed" {
-				fmt.Fprintf(os.Stderr, "FAIL %s (%dms)\n", id, mr.DurationMs)
-				for _, d := range mr.Diagnostics {
-					fmt.Fprintf(os.Stderr, "  %s:%d:%d: %s: %s\n", d.File, d.Line, d.Col, d.Severity, d.Message)
-				}
-				if mr.Error != "" && len(mr.Diagnostics) == 0 {
-					fmt.Fprintf(os.Stderr, "  %s\n", mr.Error)
-				}
-			} else {
-				if mr.BootJarPath != "" {
-					fmt.Printf("BOOT %s -> %s\n", id, mr.BootJarPath)
-				}
-				if mr.DistDir != "" {
-					fmt.Printf("DIST %s -> %s\n", id, mr.DistDir)
-				}
-				if mr.DevLaunchDir != "" {
-					fmt.Printf("DEV  %s -> %s\n", id, mr.DevLaunchDir)
-				}
-			}
-		}
-		status := "OK"
-		if !res.OK {
-			status = "FAILED"
-		}
-		fmt.Printf("smie build %s in %dms (resolve: %dms, built: %d, cached: %d, failed: %d)\n",
-			status, res.DurationMs, res.ResolveMs, res.Built, res.Cached, res.Failed)
-	}
-
-	if !res.OK {
-		return 1
+		fmt.Println("No affected modules.")
 	}
 	return 0
 }
 
-func cmdCheck(args []string) int {
-	args = reorderFlags(args, map[string]bool{"j": true, "jobs": true, "override": true})
-	fs := flag.NewFlagSet("check", flag.ContinueOnError)
-	jsonOut := fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "JSON output")
-	jobs := fs.Int("j", defaultJobs(), "parallel jobs")
-	fs.IntVar(jobs, "jobs", defaultJobs(), "parallel jobs")
-	noCache := fs.Bool("no-cache", false, "bypass build and check caches")
-	refresh := fs.Bool("refresh", false, "resolve dependencies again")
-	locked := fs.Bool("locked", false, "fail if smie.lock is out of date")
-	var overrides stringSliceFlag
-	fs.Var(&overrides, "override", "local override group=../path")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-
-	proj, err := loadProject()
-	if err != nil {
-		return fail(*jsonOut, err)
-	}
-	if err := applyOverrideFlags(proj, overrides); err != nil {
-		return fail(*jsonOut, err)
-	}
-
-	buildRes, err := graph.Build(proj, graph.BuildOptions{
-		Targets: fs.Args(),
-		Jobs:    *jobs,
-		NoCache: *noCache,
-		Lock:    lockMode(*refresh, *locked),
-	})
-	if err != nil {
-		return fail(*jsonOut, err)
-	}
-	if !buildRes.OK {
-		if *jsonOut {
-			printJSON(buildRes)
+func printDiagnostics(diags []worker.Diagnostic) {
+	for _, d := range diags {
+		if d.Severity != "error" && d.Severity != "warning" {
+			continue
+		}
+		if d.File != "" {
+			fmt.Fprintf(os.Stderr, "  %s:%d:%d: ", d.File, d.Line, d.Col)
 		} else {
-			for _, id := range buildRes.ModuleOrder {
-				mr := buildRes.Modules[id]
-				if mr.Status == "failed" {
-					fmt.Fprintf(os.Stderr, "FAIL %s: %s\n", id, mr.Error)
-				}
-			}
-			fmt.Fprintf(os.Stderr, "build failed; skipping checks\n")
+			fmt.Fprint(os.Stderr, "  ")
 		}
-		return 1
+		fmt.Fprintf(os.Stderr, "%s: %s\n", d.Severity, d.Message)
 	}
-
-	chkRes, err := checks.RunAll(proj, buildRes, *jobs, *noCache)
-	if err != nil {
-		return fail(*jsonOut, err)
-	}
-
-	if *jsonOut {
-		printJSON(chkRes)
-	} else {
-		for _, r := range chkRes.Results {
-			if r.Status == "failed" {
-				fmt.Fprintf(os.Stderr, "FAIL %s [%s]: %s\n", r.Name, r.Module, r.Error)
-			}
-		}
-		status := "OK"
-		if !chkRes.OK {
-			status = "FAILED"
-		}
-		fmt.Printf("smie check %s in %dms (build: %dms, passed: %d, failed: %d)\n",
-			status, chkRes.DurationMs, buildRes.DurationMs, chkRes.Passed, chkRes.Failed)
-	}
-	if !chkRes.OK {
-		return 1
-	}
-	return 0
 }
 
-func cmdTest(args []string) int {
-	args = reorderFlags(args, map[string]bool{"j": true, "jobs": true, "filter": true, "base": true, "override": true})
-	fs := flag.NewFlagSet("test", flag.ContinueOnError)
-	jsonOut := fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "JSON output")
-	jobs := fs.Int("j", defaultJobs(), "parallel jobs")
-	fs.IntVar(jobs, "jobs", defaultJobs(), "parallel jobs")
-	noCache := fs.Bool("no-cache", false, "bypass cache")
-	noDaemon := fs.Bool("no-daemon", false, "disable shared stateless compiler worker")
-	refresh := fs.Bool("refresh", false, "resolve dependencies again")
-	locked := fs.Bool("locked", false, "fail if smie.lock is out of date")
-	filter := fs.String("filter", "", "test classname regex filter")
-	affected := fs.Bool("affected", false, "only test git-affected modules")
-	baseRef := fs.String("base", "HEAD", "git base ref for --affected")
-	var overrides stringSliceFlag
-	fs.Var(&overrides, "override", "local override group=../path")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	if *noDaemon {
-		os.Setenv("SMIE_NO_DAEMON", "1")
-	}
-
-	proj, err := loadProject()
-	if err != nil {
-		return fail(*jsonOut, err)
-	}
-	if err := applyOverrideFlags(proj, overrides); err != nil {
-		return fail(*jsonOut, err)
-	}
-
-	targets := fs.Args()
-	if *affected {
-		changed, err := gitChangedFiles(proj.RootDir, *baseRef)
-		if err != nil {
-			return fail(*jsonOut, err)
-		}
-		targets = graph.AffectedModules(proj, changed)
-		if len(targets) == 0 {
-			if *jsonOut {
-				printJSON(map[string]any{"ok": true, "passed": 0, "failed": 0, "affected": []string{}})
-			} else {
-				fmt.Println("No affected modules.")
+func printBuild(res *graph.BuildResult) {
+	for _, id := range res.ModuleOrder {
+		mr := res.Modules[id]
+		if mr.Status == "failed" {
+			fmt.Fprintf(os.Stderr, "FAIL %s (%dms)\n", id, mr.DurationMs)
+			if mr.Error != "" {
+				fmt.Fprintf(os.Stderr, "  %s\n", mr.Error)
 			}
-			return 0
+		} else if len(mr.Diagnostics) > 0 {
+			fmt.Fprintf(os.Stderr, "WARN %s\n", id)
 		}
+		printDiagnostics(mr.Diagnostics)
 	}
+}
 
-	suite, err := runner.RunTests(proj, runner.TestOptions{
-		Targets: targets,
-		Filter:  *filter,
-		Jobs:    *jobs,
-		NoCache: *noCache,
-		Lock:    lockMode(*refresh, *locked),
-	})
-	if err != nil {
-		return fail(*jsonOut, err)
+func printTests(suite *runner.TestSuiteResult) {
+	if suite.Build != nil {
+		printBuild(suite.Build)
 	}
-
-	if *jsonOut {
-		printJSON(suite)
-	} else {
-		for _, f := range suite.Failures {
+	for _, mr := range suite.Modules {
+		if mr.Status == "failed" && mr.Error != "" {
+			fmt.Fprintf(os.Stderr, "FAIL [%s]: %s\n", mr.Module, mr.Error)
+			printDiagnostics(mr.Diagnostics)
+		}
+		for _, f := range mr.Failures {
 			fmt.Fprintf(os.Stderr, "FAIL [%s] %s.%s: %s\n", f.Module, f.ClassName, f.TestName, f.Message)
 			if f.StackTrace != "" {
 				fmt.Fprintf(os.Stderr, "%s\n", f.StackTrace)
 			}
 		}
-		for _, mr := range suite.Modules {
-			if mr.Status == "failed" && mr.Error != "" {
-				fmt.Fprintf(os.Stderr, "FAIL [%s]: %s\n", mr.Module, mr.Error)
-			}
+		if len(mr.Failures) > 0 {
+			fmt.Fprintf(os.Stderr, "  output: %s\n", mr.OutputFile)
 		}
-		status := "OK"
-		if !suite.OK {
-			status = "FAILED"
-		}
-		fmt.Printf("smie test %s in %dms (passed: %d, failed: %d, skipped: %d, cached: %d)\n",
-			status, suite.DurationMs, suite.Passed, suite.Failed, suite.Skipped, suite.Cached)
 	}
+}
 
-	if !suite.OK {
+func status(ok bool) (string, int) {
+	if ok {
+		return "OK", 0
+	}
+	return "FAILED", 1
+}
+
+func cmdBuild(args []string, forceBoot, forceDist, forceDevLaunch bool) int {
+	o := newOptions("build").withAffected()
+	boot := o.fs.Bool("boot", forceBoot, "package Spring Boot JARs")
+	dist := o.fs.Bool("dist", forceDist, "assemble layered distributions")
+	devLaunch := o.fs.Bool("dev-launch", forceDevLaunch, "write dev-launch metadata")
+	if !o.parse(args) {
+		return 2
+	}
+	proj, targets, unlock, err := o.open()
+	if err != nil {
+		return fail(*o.json, err)
+	}
+	defer unlock()
+	if targets == nil {
+		return nothingAffected(*o.json)
+	}
+	res, err := graph.Build(proj, graph.BuildOptions{
+		Targets: targets, Jobs: *o.jobs, NoCache: *o.noCache, Lock: lockMode(*o.refresh, *o.locked),
+		PackageBoot: *boot, PackageDist: *dist, WriteDevLaunch: *devLaunch,
+	})
+	if err != nil {
+		return fail(*o.json, err)
+	}
+	defer cache.NewStore().AutoGC()
+	word, code := status(res.OK)
+	if *o.json {
+		printJSON(res)
+		return code
+	}
+	printBuild(res)
+	for _, id := range res.ModuleOrder {
+		mr := res.Modules[id]
+		if mr.BootJarPath != "" {
+			fmt.Printf("BOOT %s -> %s\n", id, mr.BootJarPath)
+		}
+		if mr.DistDir != "" {
+			fmt.Printf("DIST %s -> %s\n", id, mr.DistDir)
+		}
+		if mr.DevLaunchDir != "" {
+			fmt.Printf("DEV  %s -> %s\n", id, mr.DevLaunchDir)
+		}
+	}
+	fmt.Printf("smie build %s in %dms (resolve: %dms, built: %d, cached: %d, failed: %d)\n",
+		word, res.DurationMs, res.ResolveMs, res.Built, res.Cached, res.Failed)
+	return code
+}
+
+// cmdCheck is the gate before a merge: it builds everything, runs every check and every test. It always covers the
+// whole workspace, because checks such as "this table is unused" have no answer for a part of it.
+func cmdCheck(args []string) int {
+	o := newOptions("check")
+	if !o.parse(args) {
+		return 2
+	}
+	if o.fs.NArg() > 0 {
+		return fail(*o.json, fmt.Errorf("smie check covers the whole workspace and takes no modules; use smie build or smie test for %s", strings.Join(o.fs.Args(), " ")))
+	}
+	proj, _, unlock, err := o.open()
+	if err != nil {
+		return fail(*o.json, err)
+	}
+	defer unlock()
+	start := time.Now()
+	build, err := graph.Build(proj, graph.BuildOptions{
+		Jobs: *o.jobs, NoCache: *o.noCache, Lock: lockMode(*o.refresh, *o.locked), IncludeTest: true,
+	})
+	if err != nil {
+		return fail(*o.json, err)
+	}
+	defer cache.NewStore().AutoGC()
+	if !build.OK {
+		if *o.json {
+			printJSON(map[string]any{"ok": false, "build": build})
+		} else {
+			printBuild(build)
+			fmt.Printf("smie check FAILED in %dms (the build failed, so no checks or tests ran)\n", build.DurationMs)
+		}
 		return 1
 	}
-	return 0
+	chk, err := checks.RunAll(proj, build, *o.jobs, *o.noCache)
+	if err != nil {
+		return fail(*o.json, err)
+	}
+	suite, err := runner.RunTests(proj, runner.TestOptions{Jobs: *o.jobs, NoCache: *o.noCache, Build: build})
+	if err != nil {
+		return fail(*o.json, err)
+	}
+	word, code := status(chk.OK && suite.OK)
+	if *o.json {
+		printJSON(map[string]any{"ok": code == 0, "checks": chk, "tests": suite})
+		return code
+	}
+	printBuild(build)
+	for _, r := range chk.Results {
+		if r.Status == "failed" {
+			fmt.Fprintf(os.Stderr, "FAIL %s [%s]: %s\n", r.Name, r.Module, r.Error)
+		}
+	}
+	printTests(suite)
+	fmt.Printf("smie check %s in %dms (build: %dms, checks: %d passed, %d failed, tests: %d passed, %d failed, %d skipped)\n",
+		word, time.Since(start).Milliseconds(), build.DurationMs, chk.Passed, chk.Failed, suite.Passed, suite.Failed, suite.Skipped)
+	return code
+}
+
+func cmdTest(args []string) int {
+	o := newOptions("test").withAffected()
+	filter := o.fs.String("filter", "", "regular expression for test class names")
+	if !o.parse(args) {
+		return 2
+	}
+	proj, targets, unlock, err := o.open()
+	if err != nil {
+		return fail(*o.json, err)
+	}
+	defer unlock()
+	if targets == nil {
+		return nothingAffected(*o.json)
+	}
+	suite, err := runner.RunTests(proj, runner.TestOptions{
+		Targets: targets, Filter: *filter, Jobs: *o.jobs, NoCache: *o.noCache, Lock: lockMode(*o.refresh, *o.locked),
+	})
+	if err != nil {
+		return fail(*o.json, err)
+	}
+	if *filter != "" && suite.OK && suite.Passed+suite.Skipped == 0 {
+		return fail(*o.json, fmt.Errorf("no test class matches %q", *filter))
+	}
+	word, code := status(suite.OK)
+	if *o.json {
+		printJSON(suite)
+		return code
+	}
+	printTests(suite)
+	fmt.Printf("smie test %s in %dms (passed: %d, failed: %d, skipped: %d, cached modules: %d)\n",
+		word, suite.DurationMs, suite.Passed, suite.Failed, suite.Skipped, suite.Cached)
+	return code
 }
 
 func cmdExplain(args []string) int {
@@ -624,15 +671,11 @@ func cmdDoctor(args []string) int {
 		items = append(items, checkItem{Name: name, OK: ok, Detail: detail})
 	}
 
-	// 1. JDK 27
-	javaBin := worker.FindJavaTool("java")
-	out, err := exec.Command(javaBin, "-version").CombinedOutput()
-	if err != nil {
-		add("jdk27", false, fmt.Sprintf("java not found (%v)", err))
+	// 1. JDK
+	if jdk, err := worker.FindJDK(); err != nil {
+		add("jdk", false, err.Error())
 	} else {
-		firstLine := strings.Split(strings.TrimSpace(string(out)), "\n")[0]
-		ok := strings.Contains(string(out), `"27`)
-		add("jdk27", ok, firstLine)
+		add("jdk", true, fmt.Sprintf("%s (%s)", jdk.Version, jdk.Home))
 	}
 
 	// 2. PostgreSQL 19
@@ -652,9 +695,7 @@ func cmdDoctor(args []string) int {
 	}
 
 	// 4. Current workspace (if inside one)
-	kotlinVer := config.DefaultKotlinVersion
 	if proj, err := loadProject(); err == nil {
-		kotlinVer = proj.Kotlin
 		add("workspace", true, fmt.Sprintf("%s (%d modules, kotlin=%s, overrides=%d)", proj.Name, len(proj.ModuleOrder), proj.Kotlin, len(proj.Overrides)))
 		deps, err := maven.ResolveWorkspace(proj.RootDir, graph.WorkspaceRequest(proj), proj.Repositories, maven.RequireLock)
 		switch {
@@ -672,11 +713,12 @@ func cmdDoctor(args []string) int {
 	}
 
 	// 5. Shared worker status
-	if st, sock, running := worker.QuerySocketStatus(kotlinVer); running {
-		add("worker", true, fmt.Sprintf("running (pid=%.0f, heap=%.0f/%.0fMB, reqs=%.0f, sock=%s)",
-			st["pid"], st["heap_used_mb"], st["heap_max_mb"], st["requests"], sock))
-	} else {
-		add("worker", true, "idle (starts automatically on demand)")
+	running := worker.Running()
+	for _, w := range running {
+		add("worker", true, fmt.Sprintf("pid %d, heap %d of %d MB, %d requests", w.PID, w.HeapUsedMB, w.HeapMaxMB, w.Requests))
+	}
+	if len(running) == 0 {
+		add("worker", true, "not running, starts when needed")
 	}
 
 	if *jsonOut {
@@ -771,10 +813,11 @@ func cmdPublish(args []string) int {
 		fmt.Fprintln(os.Stderr, "use `smie bundle --sign` for Maven Central upload bundles")
 		return 2
 	}
-	proj, err := loadProject()
+	proj, unlock, err := openWorkspace()
 	if err != nil {
 		return fail(false, err)
 	}
+	defer unlock()
 	res, err := graph.Build(proj, graph.BuildOptions{Targets: fs.Args(), Jobs: *jobs})
 	if err != nil {
 		return fail(false, err)
@@ -808,10 +851,11 @@ func cmdBundle(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	proj, err := loadProject()
+	proj, unlock, err := openWorkspace()
 	if err != nil {
 		return fail(false, err)
 	}
+	defer unlock()
 	res, err := graph.Build(proj, graph.BuildOptions{Targets: fs.Args(), Jobs: *jobs})
 	if err != nil {
 		return fail(false, err)
@@ -851,16 +895,15 @@ func cmdRun(args []string) int {
 			extraArgs = append(extraArgs, a)
 		}
 	}
-	proj, err := loadProject()
+	proj, _, err := openWorkspace() // the lock ends when the application takes over the process
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
+		return fail(false, err)
 	}
-	if err := runner.RunMain(proj, modID, extraArgs); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
+	err = runner.RunMain(proj, modID, extraArgs, defaultJobs())
+	if failed, ok := errors.AsType[*runner.BuildFailed](err); ok {
+		printBuild(failed.Result)
 	}
-	return 0
+	return fail(false, err)
 }
 
 func cmdGraph(args []string) int {
@@ -993,9 +1036,15 @@ func cmdClean(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	root, err := config.FindRoot(".")
-	if err == nil {
-		_ = os.RemoveAll(filepath.Join(root, ".smie"))
+	if root, err := config.FindRoot("."); err == nil {
+		unlock, err := graph.LockWorktree(root)
+		if err != nil {
+			return fail(false, err)
+		}
+		defer unlock()
+		if err := os.RemoveAll(filepath.Join(root, ".smie")); err != nil {
+			return fail(false, err)
+		}
 		fmt.Printf("Cleaned %s\n", filepath.Join(root, ".smie"))
 	}
 	if *all {
@@ -1007,33 +1056,20 @@ func cmdClean(args []string) int {
 }
 
 func cmdWorker(args []string) int {
-	if len(args) > 0 && args[0] == "status" {
-		kotlinVer := config.DefaultKotlinVersion
-		if proj, err := loadProject(); err == nil {
-			kotlinVer = proj.Kotlin
+	switch {
+	case len(args) == 1 && args[0] == "status":
+		running := worker.Running()
+		if running == nil {
+			running = []worker.Status{}
 		}
-		if st, sock, running := worker.QuerySocketStatus(kotlinVer); running {
-			st["socket"] = sock
-			st["kotlin"] = kotlinVer
-			printJSON(st)
-		} else {
-			fmt.Printf("No running Smie worker for kotlin=%s (%s)\n", kotlinVer, sock)
-		}
+		printJSON(running)
 		return 0
-	}
-	if len(args) > 0 && args[0] == "stop" {
-		if proj, err := loadProject(); err == nil {
-			worker.StopSocketWorker(proj.Kotlin)
-		}
-		matches, _ := filepath.Glob(fmt.Sprintf("/tmp/smie-%d-*.sock", os.Getuid()))
-		for _, m := range matches {
-			_ = os.Remove(m)
-		}
-		fmt.Println("Stopped shared Smie worker(s).")
+	case len(args) == 1 && args[0] == "stop":
+		fmt.Printf("Stopped %d worker(s).\n", worker.StopAll())
 		return 0
 	}
 	fmt.Println("Usage: smie worker [status | stop]")
-	return 0
+	return 2
 }
 
 func cmdPg(args []string) int {
@@ -1057,29 +1093,50 @@ func loadProject() (*config.Project, error) {
 	return config.Load(root)
 }
 
+// gitChangedFiles returns the absolute paths of files that differ from baseRef, untracked ones included. For a branch
+// that is everything since it left baseRef. It looks at the whole repository: a workspace may be one directory of it.
 func gitChangedFiles(rootDir, baseRef string) ([]string, error) {
-	cmd := exec.Command("git", "diff", "--name-only", baseRef)
-	cmd.Dir = rootDir
-	out, err := cmd.Output()
+	git := func(dir string, args ...string) (string, error) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.Output()
+		if ee, ok := errors.AsType[*exec.ExitError](err); ok {
+			return "", fmt.Errorf("git %s: %s", args[0], strings.TrimSpace(string(ee.Stderr)))
+		}
+		return string(out), err
+	}
+	top, err := git(rootDir, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return nil, fmt.Errorf("git diff: %w", err)
+		return nil, err
+	}
+	top = strings.TrimSpace(top)
+	base, err := git(top, "merge-base", baseRef, "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	changed, err := git(top, "diff", "--name-only", "--no-renames", "-z", strings.TrimSpace(base))
+	if err != nil {
+		return nil, err
+	}
+	untracked, err := git(top, "ls-files", "--others", "--exclude-standard", "-z")
+	if err != nil {
+		return nil, err
+	}
+	// git resolves symbolic links in the path of the repository, so go back to the way the workspace is written.
+	realRoot, err := filepath.EvalSymlinks(rootDir)
+	if err != nil {
+		return nil, err
 	}
 	var files []string
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			files = append(files, line)
+	for name := range strings.SplitSeq(changed+untracked, "\x00") {
+		if name == "" {
+			continue
 		}
-	}
-	uCmd := exec.Command("git", "ls-files", "--others", "--exclude-standard")
-	uCmd.Dir = rootDir
-	if uOut, err := uCmd.Output(); err == nil {
-		for _, line := range strings.Split(string(uOut), "\n") {
-			line = strings.TrimSpace(line)
-			if line != "" {
-				files = append(files, line)
-			}
+		abs := filepath.Join(top, name)
+		if rel, err := filepath.Rel(realRoot, abs); err == nil {
+			abs = filepath.Join(rootDir, rel)
 		}
+		files = append(files, abs)
 	}
 	return files, nil
 }

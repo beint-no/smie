@@ -1,6 +1,6 @@
 .PHONY: build test install clean
 
-VERSION ?= 1.2.0
+VERSION ?= 2.0.0
 PREFIX ?= $(HOME)/.local/bin
 LDFLAGS := -s -w -X github.com/beint-no/smie/internal/cli.Version=$(VERSION)
 

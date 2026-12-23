@@ -2,6 +2,7 @@ package graph
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -27,7 +28,8 @@ func RunModuleKSP(
 	ktSrcDirs []string,
 	javaSrcDirs []string,
 	cpJars []string,
-	projectDepJars []string,
+	routeJars []string,
+	routeKey string,
 	abiInputs string,
 	mavenKey string,
 	deps *maven.Resolution,
@@ -48,8 +50,6 @@ func RunModuleKSP(
 	outKt := filepath.Join(kspBase, "kotlin")
 	outJava := filepath.Join(kspBase, "java")
 	outRes := filepath.Join(kspBase, "resources")
-	outClasses := filepath.Join(kspBase, "classes")
-	cachesDir := filepath.Join(proj.RootDir, ".smie", "ksp-caches", safeMod)
 
 	// 1. Collect processor JARs & KSP2 runtime JARs
 	kspRuntimeCp, kspRuntimeHash, err := toolClasspath(deps, kspTool(proj))
@@ -64,38 +64,16 @@ func RunModuleKSP(
 	// 2. Build processor options + auxiliary inputs
 	procOpts := make(map[string]string)
 	extraInputHashes := make(map[string]string)
+	var watchedDirs, watchedFiles []string
 
 	if hasThim {
 		t := m.Thim
 		templatesDir := resolveRootOrMod(proj, m, t.Templates)
 		messagesDir := resolveRootOrMod(proj, m, t.Messages)
 
-		// Extract sibling project Spring MVC routes into external-routes.tsv (cached by abiInputs!)
 		extRoutesFile := filepath.Join(proj.RootDir, ".smie", "thim", safeMod, "external-routes.tsv")
-		extRoutesKeyFile := extRoutesFile + ".key"
-		routesKey := abiInputs + "|" + strings.Join(projectDepJars, "|")
-		needExtract := true
-		if !noCache {
-			if prev, err := os.ReadFile(extRoutesKeyFile); err == nil && string(prev) == routesKey {
-				if _, err := os.Stat(extRoutesFile); err == nil {
-					needExtract = false
-				}
-			}
-		}
-		if needExtract {
-			if len(projectDepJars) > 0 {
-				resp, err := pool.ExtractThimRoutes(projectDepJars, extRoutesFile)
-				if err != nil {
-					return nil, nil, fmt.Errorf("thim extract routes (%s): %w", m.ID, err)
-				}
-				if !resp.OK {
-					return nil, resp.Diagnostics, fmt.Errorf("thim extract routes (%s): %s", m.ID, formatRespError(resp))
-				}
-			} else {
-				_ = os.MkdirAll(filepath.Dir(extRoutesFile), 0o755)
-				_ = os.WriteFile(extRoutesFile, []byte("thim-external-routes\t1\n"), 0o644)
-			}
-			_ = os.WriteFile(extRoutesKeyFile, []byte(routesKey), 0o644)
+		if err := extractRoutes(pool, store, routeJars, routeKey, extRoutesFile, noCache); err != nil {
+			return nil, nil, fmt.Errorf("module %s: %w", m.ID, err)
 		}
 
 		relMsg, _ := filepath.Rel(proj.RootDir, messagesDir)
@@ -122,12 +100,15 @@ func RunModuleKSP(
 		procOpts["thim.forbiddenModelAnnotations"] = strings.Join(t.ForbiddenModelAnnotations, ",")
 		procOpts["thim.externalRoutes"] = extRoutesFile
 
-		th, _ := sc.HashDir(templatesDir)
-		mh, _ := sc.HashDir(messagesDir)
-		rh, _ := sc.HashFile(extRoutesFile)
-		extraInputHashes["thim.templates"] = th
-		extraInputHashes["thim.messages"] = mh
-		extraInputHashes["thim.externalRoutes"] = rh
+		watchedDirs = append(watchedDirs, templatesDir, messagesDir)
+		for name, path := range map[string]string{"thim.templates": templatesDir, "thim.messages": messagesDir} {
+			if extraInputHashes[name], err = sc.HashDir(path); err != nil {
+				return nil, nil, err
+			}
+		}
+		if extraInputHashes["thim.externalRoutes"], err = sc.HashFile(extRoutesFile); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	if hasRiss {
@@ -150,18 +131,26 @@ func RunModuleKSP(
 			}
 			if r.LintBannedNamesFile != "" {
 				bf := resolveRootOrMod(proj, m, r.LintBannedNamesFile)
-				for k, v := range loadJavaProperties(bf) {
+				names, err := loadJavaProperties(bf)
+				if err != nil {
+					return nil, nil, fmt.Errorf("module %s: %w", m.ID, err)
+				}
+				for k, v := range names {
 					bannedNames[k] = strings.ReplaceAll(v, ",", " or ")
 				}
-				bh, _ := sc.HashFile(bf)
-				extraInputHashes["riss.bannedFile"] = bh
+				if extraInputHashes["riss.bannedFile"], err = sc.HashFile(bf); err != nil {
+					return nil, nil, err
+				}
+				watchedFiles = append(watchedFiles, bf)
 			}
 
 			baselinePath := ""
 			if r.LintBaseline != "" {
 				baselinePath = resolveRootOrMod(proj, m, r.LintBaseline)
-				blh, _ := sc.HashFile(baselinePath)
-				extraInputHashes["riss.baseline"] = blh
+				if extraInputHashes["riss.baseline"], err = sc.HashFile(baselinePath); err != nil {
+					return nil, nil, err
+				}
+				watchedFiles = append(watchedFiles, baselinePath)
 			}
 
 			procOpts["riss.registry"] = r.RegistryName
@@ -203,14 +192,20 @@ func RunModuleKSP(
 	for _, d := range ktSrcDirs {
 		if info, err := os.Stat(d); err == nil && info.IsDir() {
 			existingKtRoots = append(existingKtRoots, d)
-			files, _ := cache.CollectFiles(d, []string{"."}, []string{".kt"})
+			files, err := cache.CollectFiles(d, []string{"."}, []string{".kt"})
+			if err != nil {
+				return nil, nil, err
+			}
 			allSrcFiles = append(allSrcFiles, files...)
 		}
 	}
 	for _, d := range javaSrcDirs {
 		if info, err := os.Stat(d); err == nil && info.IsDir() {
 			existingJavaRoots = append(existingJavaRoots, d)
-			files, _ := cache.CollectFiles(d, []string{"."}, []string{".java"})
+			files, err := cache.CollectFiles(d, []string{"."}, []string{".java"})
+			if err != nil {
+				return nil, nil, err
+			}
 			allSrcFiles = append(allSrcFiles, files...)
 		}
 	}
@@ -239,19 +234,25 @@ func RunModuleKSP(
 		return &KSPOutput{KotlinDir: outKt, JavaDir: outJava, ResourceDir: outRes}, nil, nil
 	}
 
-	// 4. Prepare output dirs & invoke KSP2 inside warm SmieWorker
-	_ = os.RemoveAll(kspBase)
-	_ = os.RemoveAll(cachesDir)
-	for _, d := range []string{outKt, outJava, outRes, outClasses, cachesDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+	// 4. Generate into a fresh directory, then move the result into place
+	tmp, err := TempDir(proj, "ksp")
+	if err != nil {
+		return nil, nil, err
+	}
+	defer os.RemoveAll(tmp)
+	outDir := filepath.Join(tmp, "out")
+	for _, d := range []string{"out/kotlin", "out/java", "out/resources", "classes", "caches", "empty"} {
+		if err := os.MkdirAll(filepath.Join(tmp, d), 0o755); err != nil {
 			return nil, nil, err
 		}
 	}
+	jdk, err := worker.FindJDK()
+	if err != nil {
+		return nil, nil, err
+	}
 
 	if len(existingKtRoots) == 0 {
-		emptyKt := filepath.Join(proj.RootDir, ".smie", "ksp-empty", safeMod)
-		_ = os.MkdirAll(emptyKt, 0o755)
-		existingKtRoots = []string{emptyKt}
+		existingKtRoots = []string{filepath.Join(tmp, "empty")}
 	}
 
 	langVer := kotlinLangVersion(proj.Kotlin)
@@ -264,13 +265,13 @@ func RunModuleKSP(
 		Libraries:         cpJars,
 		ProcessorOptions:  procOpts,
 		ProjectBaseDir:    m.Dir,
-		OutputBaseDir:     kspBase,
-		CachesDir:         cachesDir,
-		ClassOutputDir:    outClasses,
-		KotlinOutputDir:   outKt,
-		JavaOutputDir:     outJava,
-		ResourceOutputDir: outRes,
-		JDKHome:           worker.FindJavaHome(),
+		OutputBaseDir:     outDir,
+		CachesDir:         filepath.Join(tmp, "caches"),
+		ClassOutputDir:    filepath.Join(tmp, "classes"),
+		KotlinOutputDir:   filepath.Join(outDir, "kotlin"),
+		JavaOutputDir:     filepath.Join(outDir, "java"),
+		ResourceOutputDir: filepath.Join(outDir, "resources"),
+		JDKHome:           jdk.Home,
 		LanguageVersion:   langVer,
 		APIVersion:        langVer,
 	})
@@ -281,9 +282,35 @@ func RunModuleKSP(
 		return nil, resp.Diagnostics, fmt.Errorf("KSP failed (%s): %s", m.ID, formatRespError(resp))
 	}
 
-	_ = store.PutDir(cacheKey, kspBase)
+	if err := sc.CheckUnchanged(append(allSrcFiles, watchedFiles...), watchedDirs...); err != nil {
+		return nil, nil, err
+	}
+	if err := store.Publish(cacheKey, outDir, kspBase, noCache); err != nil {
+		return nil, nil, err
+	}
 	syncRissSpec(proj, safeMod, outRes, hasRiss)
 	return &KSPOutput{KotlinDir: outKt, JavaDir: outJava, ResourceDir: outRes}, resp.Diagnostics, nil
+}
+
+// extractRoutes writes the Spring MVC routes of other modules to a file, for Thim to check links and generate methods.
+func extractRoutes(pool *worker.Pool, store *cache.Store, jars []string, key, out string, noCache bool) error {
+	key = cache.Key("thim-routes", key)
+	if !noCache && store.GetBlob(key, out) {
+		return nil
+	}
+	// The worker writes next to the cached file and it is moved, because the target may be a read-only cached copy.
+	tmp := out + ".new"
+	resp, err := pool.ExtractThimRoutes(jars, tmp)
+	if err != nil {
+		return err
+	}
+	if !resp.OK {
+		return fmt.Errorf("extract routes: %s", formatRespError(resp))
+	}
+	if noCache {
+		store.Drop(key)
+	}
+	return errors.Join(store.PutBlob(key, tmp), cache.Copy(tmp, out), os.Remove(tmp))
 }
 
 func syncRissSpec(proj *config.Project, safeMod, outRes string, hasRiss bool) {
@@ -350,11 +377,11 @@ func formatSortedPairs(m map[string]string) string {
 	return strings.Join(out, ",")
 }
 
-func loadJavaProperties(path string) map[string]string {
+func loadJavaProperties(path string) (map[string]string, error) {
 	out := make(map[string]string)
 	f, err := os.Open(path)
 	if err != nil {
-		return out
+		return nil, err
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
@@ -373,5 +400,5 @@ func loadJavaProperties(path string) map[string]string {
 			out[k] = v
 		}
 	}
-	return out
+	return out, sc.Err()
 }

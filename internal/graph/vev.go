@@ -57,7 +57,9 @@ func RunModuleVev(
 	}
 	fixHash := "none"
 	if fixturesDir != "" {
-		fixHash, _ = sc.HashDir(fixturesDir)
+		if fixHash, err = sc.HashDir(fixturesDir); err != nil {
+			return "", "", err
+		}
 	}
 	qHash, err := sc.HashDir(queriesDir)
 	if err != nil {
@@ -69,7 +71,7 @@ func RunModuleVev(
 		return "", "", err
 	}
 
-	kh := sha256.New()
+	kh := cache.NewKey()
 	kh.Write([]byte("vev:v1\n"))
 	kh.Write([]byte("pg=" + pgVer + "\n"))
 	kh.Write([]byte("vev=" + vevKey + "\n"))
@@ -118,16 +120,17 @@ func RunModuleVev(
 		return "", "", err
 	}
 
-	_ = os.RemoveAll(vevBase)
-	if err := os.MkdirAll(srcOut, 0o755); err != nil {
+	tmp, err := TempDir(proj, "vev")
+	if err != nil {
 		return "", "", err
 	}
+	defer os.RemoveAll(tmp)
 
 	compArgs := []string{
 		"--mode", "compile",
 		"--queries", queriesDir,
-		"--output", srcOut,
-		"--relations-manifest", relOut,
+		"--output", filepath.Join(tmp, "src"),
+		"--relations-manifest", filepath.Join(tmp, "relations.txt"),
 		"--package", m.Vev.Package,
 		"--class", m.Vev.ClassName,
 		"--url", pgInfo.MaintenanceURL(),
@@ -147,7 +150,16 @@ func RunModuleVev(
 		return "", "", fmt.Errorf("vev compile (%s): %s", m.ID, formatRespError(resp))
 	}
 
-	_ = store.PutDir(cacheKey, vevBase)
+	inputs := []string{migrationsDir, queriesDir}
+	if fixturesDir != "" {
+		inputs = append(inputs, fixturesDir)
+	}
+	if err := sc.CheckUnchanged(nil, inputs...); err != nil {
+		return "", "", err
+	}
+	if err := store.Publish(cacheKey, tmp, vevBase, noCache); err != nil {
+		return "", "", err
+	}
 	return srcOut, relOut, nil
 }
 

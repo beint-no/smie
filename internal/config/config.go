@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -15,7 +16,7 @@ const (
 	JVMTarget            = "27"
 	DefaultKotlinVersion = "2.5.20-Beta1"
 	DefaultKSPVersion    = "2.3.16"
-	DefaultJUnitVersion  = "1.12.2"
+	DefaultJUnitVersion  = "6.1.3"
 	DefaultMavenRepo     = "https://repo1.maven.org/maven2"
 )
 
@@ -443,7 +444,7 @@ func Load(rootDir string) (*Project, error) {
 	}
 	junitVer := ws.Workspace.JUnit
 	if junitVer == "" {
-		junitVer = DefaultJUnitVersion
+		junitVer = junitVersion(ws.Dependencies, ws.BOMs)
 	}
 	repos := ws.Workspace.Repositories
 	if len(repos) == 0 {
@@ -623,6 +624,11 @@ func Load(rootDir string) (*Project, error) {
 	// Validate internal project dependencies
 	for _, id := range proj.ModuleOrder {
 		m := proj.Modules[id]
+		if m.Type == "spring-boot" {
+			// Spring reads parameter names at run time.
+			m.KotlinArgs = withArg(m.KotlinArgs, "-java-parameters")
+			m.JavacArgs = withArg(m.JavacArgs, "-parameters")
+		}
 		for _, dep := range m.ProjectDeps {
 			if _, ok := proj.Modules[dep]; !ok {
 				return nil, fmt.Errorf("module %q depends on unknown module %q", id, dep)
@@ -1032,4 +1038,29 @@ func appendUnique(slice []string, item string) []string {
 		}
 	}
 	return append(slice, item)
+}
+
+// junitVersion returns the version of JUnit the workspace's tests are written against, so the launcher matches it.
+func junitVersion(deps, boms map[string]string) string {
+	for _, m := range []map[string]string{boms, deps} {
+		for _, c := range m {
+			parts := strings.Split(c, ":")
+			if len(parts) != 3 || (parts[0] != "org.junit" && parts[0] != "org.junit.jupiter") {
+				continue
+			}
+			// The platform was numbered 1.x next to Jupiter 5.x. They have shared a version since 6.0.
+			if minor, ok := strings.CutPrefix(parts[2], "5."); ok {
+				return "1." + minor
+			}
+			return parts[2]
+		}
+	}
+	return DefaultJUnitVersion
+}
+
+func withArg(args []string, arg string) []string {
+	if slices.Contains(args, arg) {
+		return args
+	}
+	return append(slices.Clone(args), arg)
 }

@@ -90,9 +90,8 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 					t0 := time.Now()
 
 					qh, _ := sc.HashDir(queriesDir)
-					kh := sha256.Sum256([]byte("vev-usage:v1|" + jk + "|" + qh + "|" + mod.Vev.Package + "|" + mod.Vev.ClassName))
-					ck := hex.EncodeToString(kh[:])
-					if !noCache && store.HasTestPass(ck) {
+					ck := cache.Key("vev-usage", jk, qh, mod.Vev.Package, mod.Vev.ClassName)
+					if !noCache && store.Passed(ck) {
 						addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "cached", DurationMs: time.Since(t0).Milliseconds()})
 						return
 					}
@@ -106,7 +105,7 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 						addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "failed", Error: resp.Error, DurationMs: time.Since(t0).Milliseconds()})
 						return
 					}
-					_ = store.PutTestPass(ck, []byte("ok"))
+					_ = store.PutPassed(ck)
 					addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "passed", DurationMs: time.Since(t0).Milliseconds()})
 				}(m, jarPath, jarKey, qDir)
 			}
@@ -274,7 +273,7 @@ func runVevCallGraph(
 	pool *worker.Pool,
 	noCache bool,
 ) error {
-	h := sha256.New()
+	h := cache.NewKey()
 	h.Write([]byte("vev-call-graph:v1\n"))
 	h.Write([]byte("prefixes=" + strings.Join(prefixes, ",") + "\n"))
 	h.Write([]byte("binders=" + strings.Join(tenantBinders, ",") + "\n"))
@@ -294,7 +293,7 @@ func runVevCallGraph(
 		return nil
 	}
 	cacheKey := hex.EncodeToString(h.Sum(nil))
-	if !noCache && store.HasTestPass(cacheKey) {
+	if !noCache && store.Passed(cacheKey) {
 		return nil
 	}
 
@@ -308,7 +307,7 @@ func runVevCallGraph(
 		}
 		return fmt.Errorf("vev call-graph check failed")
 	}
-	_ = store.PutTestPass(cacheKey, []byte("ok"))
+	_ = store.PutPassed(cacheKey)
 	return nil
 }
 
@@ -346,7 +345,7 @@ func runVevTableUsage(
 	}
 
 	// CAS cache key for vev-table-usage
-	kh := sha256.New()
+	kh := cache.NewKey()
 	kh.Write([]byte("vev-table-usage:v1\n"))
 	kh.Write([]byte("pg=" + pgVer + "\n"))
 	kh.Write([]byte("vev=" + proj.Vev + "\n"))
@@ -358,7 +357,7 @@ func runVevTableUsage(
 		kh.Write([]byte(filepath.Base(filepath.Dir(mf)) + "=" + mh + "\n"))
 	}
 	cacheKey := hex.EncodeToString(kh.Sum(nil))
-	if !noCache && store.HasTestPass(cacheKey) {
+	if !noCache && store.Passed(cacheKey) {
 		return nil
 	}
 
@@ -425,7 +424,7 @@ func runVevTableUsage(
 		}
 		return fmt.Errorf("vev verify-tables failed")
 	}
-	_ = store.PutTestPass(cacheKey, []byte("ok"))
+	_ = store.PutPassed(cacheKey)
 	return nil
 }
 

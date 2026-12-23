@@ -1,7 +1,6 @@
 package checks
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -32,7 +31,7 @@ func hasAnyThimModule(proj *config.Project, buildRes *graph.BuildResult) bool {
 }
 
 func collectBuiltJarsAndKey(buildRes *graph.BuildResult, salt string) ([]string, string) {
-	h := sha256.New()
+	h := cache.NewKey()
 	h.Write([]byte(salt + "\n"))
 	var jars []string
 	for _, id := range buildRes.ModuleOrder {
@@ -53,7 +52,7 @@ func runThimMessageUsage(buildRes *graph.BuildResult, store *cache.Store, pool *
 	if len(jars) == 0 {
 		return nil
 	}
-	if !noCache && store.HasTestPass(ck) {
+	if !noCache && store.Passed(ck) {
 		return nil
 	}
 	resp, err := pool.VerifyThimMessageUsage(jars)
@@ -66,7 +65,7 @@ func runThimMessageUsage(buildRes *graph.BuildResult, store *cache.Store, pool *
 		}
 		return fmt.Errorf("thim message usage check failed")
 	}
-	_ = store.PutTestPass(ck, []byte("ok"))
+	_ = store.PutPassed(ck)
 	return nil
 }
 
@@ -75,7 +74,7 @@ func runThimIconUsage(buildRes *graph.BuildResult, store *cache.Store, pool *wor
 	if len(jars) == 0 {
 		return nil
 	}
-	if !noCache && store.HasTestPass(ck) {
+	if !noCache && store.Passed(ck) {
 		return nil
 	}
 	resp, err := pool.VerifyThimIconUsage(jars)
@@ -88,7 +87,7 @@ func runThimIconUsage(buildRes *graph.BuildResult, store *cache.Store, pool *wor
 		}
 		return fmt.Errorf("thim icon usage check failed")
 	}
-	_ = store.PutTestPass(ck, []byte("ok"))
+	_ = store.PutPassed(ck)
 	return nil
 }
 
@@ -228,7 +227,7 @@ func runThimCssUsage(proj *config.Project, inputs thimAssetInputs, store *cache.
 	if len(inputs.moduleSpecs) == 0 {
 		return nil
 	}
-	h := sha256.New()
+	h := cache.NewKey()
 	h.Write([]byte("thim-css-usage:v1\n"))
 	for _, sp := range inputs.moduleSpecs {
 		h.Write([]byte("spec:" + sp + "\n"))
@@ -246,7 +245,7 @@ func runThimCssUsage(proj *config.Project, inputs thimAssetInputs, store *cache.
 		h.Write([]byte("use:" + f + "=" + fh + "\n"))
 	}
 	ck := hex.EncodeToString(h.Sum(nil))
-	if !noCache && store.HasTestPass(ck) {
+	if !noCache && store.Passed(ck) {
 		return nil
 	}
 
@@ -260,7 +259,7 @@ func runThimCssUsage(proj *config.Project, inputs thimAssetInputs, store *cache.
 		}
 		return fmt.Errorf("thim CSS usage check failed")
 	}
-	_ = store.PutTestPass(ck, []byte("ok"))
+	_ = store.PutPassed(ck)
 	return nil
 }
 
@@ -268,7 +267,7 @@ func runThimIdReferences(proj *config.Project, inputs thimAssetInputs, store *ca
 	if len(inputs.moduleSpecs) == 0 {
 		return nil
 	}
-	h := sha256.New()
+	h := cache.NewKey()
 	h.Write([]byte("thim-id-references:v1\n"))
 	for _, sp := range inputs.moduleSpecs {
 		h.Write([]byte("spec:" + sp + "\n"))
@@ -278,7 +277,7 @@ func runThimIdReferences(proj *config.Project, inputs thimAssetInputs, store *ca
 		h.Write([]byte("use:" + f + "=" + fh + "\n"))
 	}
 	ck := hex.EncodeToString(h.Sum(nil))
-	if !noCache && store.HasTestPass(ck) {
+	if !noCache && store.Passed(ck) {
 		return nil
 	}
 
@@ -292,7 +291,7 @@ func runThimIdReferences(proj *config.Project, inputs thimAssetInputs, store *ca
 		}
 		return fmt.Errorf("thim ID reference check failed")
 	}
-	_ = store.PutTestPass(ck, []byte("ok"))
+	_ = store.PutPassed(ck)
 	return nil
 }
 

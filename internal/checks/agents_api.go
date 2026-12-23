@@ -1,7 +1,6 @@
 package checks
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -47,7 +46,7 @@ func runAgentsAPILinksCheck(proj *config.Project, chk config.CheckConfig, store 
 		return fmt.Errorf("no *.agents.json catalogs found")
 	}
 
-	h := sha256.New()
+	h := cache.NewKey()
 	h.Write([]byte("agents-api-links:v1\n"))
 	for _, f := range specFiles {
 		fh, err := sc.HashFile(f)
@@ -57,7 +56,7 @@ func runAgentsAPILinksCheck(proj *config.Project, chk config.CheckConfig, store 
 		h.Write([]byte(filepath.Base(f) + "=" + fh + "\n"))
 	}
 	cacheKey := hex.EncodeToString(h.Sum(nil))
-	if !noCache && store.HasTestPass(cacheKey) {
+	if !noCache && store.Passed(cacheKey) {
 		return nil
 	}
 
@@ -128,7 +127,7 @@ func runAgentsAPILinksCheck(proj *config.Project, chk config.CheckConfig, store 
 		return fmt.Errorf("unknown AgentsAPI references: %v", unknown)
 	}
 
-	_ = store.PutTestPass(cacheKey, []byte("ok"))
+	_ = store.PutPassed(cacheKey)
 	return nil
 }
 

@@ -25,17 +25,14 @@ type PublishArtifact struct {
 	JarPath string
 }
 
-// PublishLocal publishes compiled modules (JAR + sources JAR + POM + checksums) to both
-// ~/.m2/repository and ~/.smie/repo for immediate local consumption.
+// PublishLocal writes modules to ~/.m2/repository, for consumers that build with Maven or Gradle. Smie itself never
+// reads that directory; `--override group=../path` builds against a local checkout instead.
 func PublishLocal(proj *config.Project, items []PublishArtifact, deps *Resolution) ([]string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
 	}
-	destRoots := []string{
-		filepath.Join(home, ".m2", "repository"),
-		filepath.Join(SmieHome(), "repo"),
-	}
+	destRoots := []string{filepath.Join(home, ".m2", "repository")}
 
 	var published []string
 	for _, it := range items {

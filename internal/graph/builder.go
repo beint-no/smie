@@ -2,15 +2,16 @@ package graph
 
 import (
 	"container/heap"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/beint-no/smie/internal/abi"
@@ -43,6 +44,7 @@ type ModuleResult struct {
 	BootJarPath     string              `json:"boot_jar_path,omitempty"`
 	DistDir         string              `json:"dist_dir,omitempty"`
 	DevLaunchDir    string              `json:"dev_launch_dir,omitempty"`
+	Launch          *Launch             `json:"-"`
 	VevManifestPath string              `json:"vev_manifest_path,omitempty"`
 	Diagnostics     []worker.Diagnostic `json:"diagnostics,omitempty"`
 	Error           string              `json:"error,omitempty"`
@@ -206,7 +208,7 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 		for _, id := range targetOrder {
 			m := proj.Modules[id]
 			isApp := m.Type == "spring-boot" || m.Type == "app"
-			if !isApp {
+			if !isApp && (!opts.WriteDevLaunch || m.Main == "") {
 				continue
 			}
 			if opts.PackageBoot && m.Type == "spring-boot" {
@@ -219,7 +221,7 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 					results[id].BootJarPath = bootJar
 				}
 			}
-			if opts.PackageDist {
+			if opts.PackageDist && isApp {
 				distDir, err := packageLayeredDistApp(proj, m, results, &mu, deps, store, pool, opts.NoCache)
 				if err != nil {
 					results[id].Status = "failed"
@@ -229,14 +231,14 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 					results[id].DistDir = distDir
 				}
 			}
-			if opts.WriteDevLaunch && !opts.PackageBoot && !opts.PackageDist {
-				dlDir, err := prepareDevLaunch(proj, m, results, &mu, deps, store, pool, opts.NoCache)
+			if opts.WriteDevLaunch {
+				launch, err := prepareDevLaunch(proj, m, results, &mu, deps, store, pool, opts.NoCache)
 				if err != nil {
 					results[id].Status = "failed"
 					results[id].Error = err.Error()
 					failedAny = true
 				} else {
-					results[id].DevLaunchDir = dlDir
+					results[id].Launch, results[id].DevLaunchDir = launch, launch.Dir
 				}
 			}
 		}
@@ -397,7 +399,7 @@ func buildSingleModule(
 	}
 
 	// Compute compile classpath (Maven + upstream project JARs + upstream ABI hashes)
-	cpJars, projectDepJars, abiInputs, mavenKey, err := ComputeClasspath(proj, m, results, mu, deps, "compile")
+	cpJars, _, abiInputs, mavenKey, err := ComputeClasspath(proj, m, results, mu, deps, "compile")
 	if err != nil {
 		return failMod(err.Error(), nil)
 	}
@@ -419,8 +421,9 @@ func buildSingleModule(
 	javaSrcDirs = append(javaSrcDirs, genJavaDirs...)
 
 	// Step C: KSP2 (Thim + Riss + generic [ksp])
+	routeJars, routeKey := routeSources(proj, m, results, mu)
 	kspOut, kspDiags, err := RunModuleKSP(
-		proj, m, ktSrcDirs, javaSrcDirs, cpJars, projectDepJars,
+		proj, m, ktSrcDirs, javaSrcDirs, cpJars, routeJars, routeKey,
 		abiInputs, mavenKey, deps, store, sc, pool, opts.NoCache,
 	)
 	if err != nil {
@@ -442,23 +445,25 @@ func buildSingleModule(
 	}
 
 	// Collect all source and resource files
-	var ktFiles, javaFiles []string
+	var ktFiles, javaFiles, generatedRes []string
+	var collectErr error
+	collect := func(into *[]string, dir string, exts ...string) {
+		files, err := cache.CollectFiles(dir, []string{"."}, exts)
+		collectErr = errors.Join(collectErr, err)
+		*into = append(*into, files...)
+	}
 	for _, d := range ktSrcDirs {
-		files, _ := cache.CollectFiles(d, []string{"."}, []string{".kt"})
-		ktFiles = append(ktFiles, files...)
+		collect(&ktFiles, d, ".kt")
 	}
 	for _, d := range javaSrcDirs {
-		files, _ := cache.CollectFiles(d, []string{"."}, []string{".java"})
-		javaFiles = append(javaFiles, files...)
+		collect(&javaFiles, d, ".java")
 	}
 	for _, sd := range m.SrcDirs {
 		abs := filepath.Join(m.Dir, sd)
 		if strings.Contains(sd, "kotlin") {
-			jfs, _ := cache.CollectFiles(abs, []string{"."}, []string{".java"})
-			javaFiles = append(javaFiles, jfs...)
+			collect(&javaFiles, abs, ".java")
 		} else {
-			kfs, _ := cache.CollectFiles(abs, []string{"."}, []string{".kt"})
-			ktFiles = append(ktFiles, kfs...)
+			collect(&ktFiles, abs, ".kt")
 		}
 	}
 	ktFiles = uniqueSorted(ktFiles)
@@ -469,9 +474,12 @@ func buildSingleModule(
 		return failMod(err.Error(), nil)
 	}
 	for _, rd := range extraResDirs {
-		ef, _ := cache.CollectFiles(rd, []string{"."}, nil)
-		resFiles = append(resFiles, ef...)
+		collect(&generatedRes, rd)
 	}
+	if collectErr != nil {
+		return failMod(collectErr.Error(), nil)
+	}
+	resFiles = append(resFiles, generatedRes...)
 	resFiles = uniqueSorted(resFiles)
 
 	if len(ktFiles) == 0 && len(javaFiles) == 0 && len(resFiles) == 0 {
@@ -539,12 +547,13 @@ func buildSingleModule(
 		}
 	}
 
-	classesDir := filepath.Join(proj.RootDir, ".smie", "classes", safeName(m.ID))
-	_ = os.RemoveAll(classesDir)
-	if err := os.MkdirAll(classesDir, 0o755); err != nil {
+	classesDir, err := TempDir(proj, "classes")
+	if err != nil {
 		return failMod(err.Error(), nil)
 	}
+	defer os.RemoveAll(classesDir)
 
+	var warnings []worker.Diagnostic
 	if len(ktFiles) > 0 || len(javaFiles) > 0 {
 		resp, err := pool.Compile(worker.CompileRequest{
 			KtFiles:            ktFiles,
@@ -566,6 +575,7 @@ func buildSingleModule(
 			}
 			return failMod(errMsg, resp.Diagnostics)
 		}
+		warnings = resp.Diagnostics
 	}
 
 	var absResDirs []string
@@ -578,11 +588,16 @@ func buildSingleModule(
 
 	abiHash, err := abi.HashJarABI(outJar)
 	if err != nil {
-		abiHash = key
+		return failMod(err.Error(), nil)
 	}
-	cachedJar := outJar
-	if err := store.PutJar(key, m.ID, outJar, abiHash, components); err == nil {
-		cachedJar = store.JarPath(key)
+	if err := sc.CheckUnchanged(allFiles); err != nil {
+		return failMod(err.Error(), nil)
+	}
+	if opts.NoCache {
+		store.Drop(key)
+	}
+	if err := store.PutJar(key, m.ID, outJar, abiHash, components); err != nil {
+		return failMod(err.Error(), nil)
 	}
 
 	return &ModuleResult{
@@ -591,10 +606,41 @@ func buildSingleModule(
 		CacheKey:        key,
 		ABISHA256:       abiHash,
 		JarPath:         outJar,
-		CachedJarPath:   cachedJar,
+		CachedJarPath:   store.JarPath(key),
 		VevManifestPath: vevManifest,
+		Diagnostics:     warnings,
 		DurationMs:      time.Since(mStart).Milliseconds(),
 	}
+}
+
+// routeSources returns the JARs of every module the application consists of, and a fingerprint of their signatures.
+// Thim reads controllers' routes from them. That includes modules only present at run time.
+func routeSources(proj *config.Project, m *config.Module, results map[string]*ModuleResult, mu *sync.Mutex) (jars []string, key string) {
+	if m.Thim == nil || !m.Thim.Enabled {
+		return nil, ""
+	}
+	seen := map[string]bool{m.ID: true}
+	queue := append(append([]string{}, m.ProjectDeps...), m.RuntimeProjectDeps...)
+	var parts []string
+	for len(queue) > 0 {
+		id := strings.TrimPrefix(queue[0], ":")
+		queue = queue[1:]
+		dep := proj.Modules[id]
+		if seen[id] || dep == nil {
+			continue
+		}
+		seen[id] = true
+		queue = append(append(queue, dep.ProjectDeps...), dep.RuntimeProjectDeps...)
+		mu.Lock()
+		res := results[id]
+		mu.Unlock()
+		if res != nil && res.CachedJarPath != "" {
+			jars = append(jars, res.CachedJarPath)
+			parts = append(parts, id+"="+res.ABISHA256)
+		}
+	}
+	sort.Strings(parts)
+	return jars, cache.Key(parts...)
 }
 
 func ensureSpringIndex(
@@ -611,13 +657,13 @@ func ensureSpringIndex(
 		return "", "", nil
 	}
 	springIdxPath := filepath.Join(proj.RootDir, ".smie", "spring-index", safeName(m.ID), "META-INF", "spring.components")
-	h := sha256.New()
+	h := cache.NewKey()
 	h.Write([]byte("spring-index:v1\n"))
 	h.Write([]byte("app=" + appRes.CacheKey + "\n"))
 	h.Write([]byte("deps=" + runtimeKeys + "\n"))
 	idxKey := hex.EncodeToString(h.Sum(nil))
 
-	if !noCache && store.GetBlob(idxKey, "spring.components", springIdxPath) {
+	if !noCache && store.GetBlob(idxKey, springIdxPath) {
 		return springIdxPath, idxKey, nil
 	}
 	allProjectJars := append([]string{appRes.JarPath}, projJars...)
@@ -628,7 +674,7 @@ func ensureSpringIndex(
 	if !resp.OK {
 		return "", "", fmt.Errorf("generate spring.components: %s", formatRespError(resp))
 	}
-	_ = store.PutBlob(idxKey, "spring.components", springIdxPath)
+	_ = store.PutBlob(idxKey, springIdxPath)
 	return springIdxPath, idxKey, nil
 }
 
@@ -685,7 +731,6 @@ func packageSpringBootApp(
 		return "", err
 	}
 
-	writeDevLaunch(proj, m, appRes.JarPath, springIdxPath, runtimeJars)
 	return bootJarPath, nil
 }
 
@@ -734,7 +779,7 @@ func packageLayeredDistApp(
 
 	distKey := ""
 	if !noCache {
-		dh := sha256.New()
+		dh := cache.NewKey()
 		dh.Write([]byte("dist:v1\n"))
 		dh.Write([]byte("app=" + appRes.CacheKey + "\n"))
 		dh.Write([]byte("main=" + m.Main + "\n"))
@@ -756,12 +801,11 @@ func packageLayeredDistApp(
 		appRes.JarPath,
 		projJars,
 		externalJars,
-		cache.CowCopy,
+		cache.Copy,
 	); err != nil {
 		return "", err
 	}
 
-	writeDevLaunch(proj, m, appRes.JarPath, springIdxPath, runtimeJars)
 	return distDir, nil
 }
 
@@ -790,32 +834,65 @@ func prepareDevLaunch(
 	store *cache.Store,
 	pool *worker.Pool,
 	noCache bool,
-) (string, error) {
+) (*Launch, error) {
 	appRes := results[m.ID]
 	if appRes == nil || appRes.JarPath == "" {
-		return "", fmt.Errorf("app %s has no compiled JAR", m.ID)
+		return nil, fmt.Errorf("app %s has no compiled JAR", m.ID)
 	}
 	if m.Main == "" {
-		return "", fmt.Errorf("app %s has no main class configured", m.ID)
+		return nil, fmt.Errorf("app %s has no main class configured", m.ID)
 	}
 	runtimeJars, projJars, runtimeKeys, _, err := ComputeClasspath(proj, m, results, mu, deps, "runtime")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	springIdxPath, _, err := ensureSpringIndex(proj, m, appRes, projJars, runtimeKeys, store, pool, noCache)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return writeDevLaunch(proj, m, appRes.JarPath, springIdxPath, runtimeJars), nil
+	return writeDevLaunch(proj, m, appRes.JarPath, springIdxPath, runtimeJars)
 }
 
-func writeDevLaunch(proj *config.Project, m *config.Module, appJar, springIdxPath string, runtimeJars []string) string {
-	dir := filepath.Join(proj.RootDir, ".smie", "dev-launch", safeName(m.ID))
-	_ = os.MkdirAll(dir, 0o755)
+// Launch is a command that starts an application from the worktree. Tools read it from .smie/dev-launch.
+type Launch struct {
+	Dir         string            `json:"-"`
+	Java        string            `json:"java"`
+	Environment map[string]string `json:"environment"`
+	Directory   string            `json:"directory"`
+}
+
+func (l *Launch) argsFile() string { return filepath.Join(l.Dir, "java.args") }
+
+// Exec replaces this process with the application.
+func (l *Launch) Exec(args []string) error {
+	env := os.Environ()
+	for k, v := range l.Environment {
+		if _, set := os.LookupEnv(k); !set {
+			env = append(env, k+"="+v)
+		}
+	}
+	if err := os.Chdir(l.Directory); err != nil {
+		return err
+	}
+	return syscall.Exec(l.Java, append([]string{l.Java, "@" + l.argsFile()}, args...), env)
+}
+
+func writeDevLaunch(proj *config.Project, m *config.Module, appJar, springIdxPath string, runtimeJars []string) (*Launch, error) {
+	jdk, err := worker.FindJDK()
+	if err != nil {
+		return nil, err
+	}
+	launch := &Launch{
+		Dir:         filepath.Join(proj.RootDir, ".smie", "dev-launch", safeName(m.ID)),
+		Java:        jdk.Tool("java"),
+		Environment: map[string]string{},
+		Directory:   proj.RootDir,
+	}
 	var cp []string
 	if springIdxPath != "" {
 		cp = append(cp, filepath.Dir(filepath.Dir(springIdxPath)))
 	}
+	// Resource directories come before the JAR, so edits to templates and static files show without a build.
 	for _, rd := range m.ResourceDirs {
 		abs := filepath.Join(m.Dir, rd)
 		if info, err := os.Stat(abs); err == nil && info.IsDir() {
@@ -828,33 +905,30 @@ func writeDevLaunch(proj *config.Project, m *config.Module, appJar, springIdxPat
 			cp = append(cp, j)
 		}
 	}
-
-	jvmArgs := []string{"--enable-preview", "--enable-native-access=ALL-UNNAMED", "--illegal-native-access=deny"}
-	env := map[string]string{"SPRING_PROFILES_ACTIVE": "dev"}
+	args := []string{"--enable-preview", "--enable-native-access=ALL-UNNAMED", "--illegal-native-access=deny"}
+	if m.Type == "spring-boot" {
+		launch.Environment["SPRING_PROFILES_ACTIVE"] = "dev"
+	}
 	if m.SpringBoot != nil {
-		if len(m.SpringBoot.DevLaunchJVMArgs) > 0 {
-			jvmArgs = append(jvmArgs, m.SpringBoot.DevLaunchJVMArgs...)
-		}
+		args = append(args, m.SpringBoot.DevLaunchJVMArgs...)
 		for k, v := range m.SpringBoot.DevLaunchEnv {
-			env[k] = v
+			launch.Environment[k] = v
 		}
 	}
-	args := append(jvmArgs, "-cp", strings.Join(cp, string(os.PathListSeparator)), m.Main)
-	var lines []string
+	args = append(args, "-cp", strings.Join(cp, string(os.PathListSeparator)), m.Main)
+	var lines strings.Builder
 	for _, a := range args {
-		lines = append(lines, fmt.Sprintf("%q", a))
+		fmt.Fprintf(&lines, "%q\n", a)
 	}
-	_ = os.WriteFile(filepath.Join(dir, "java.args"), []byte(strings.Join(lines, "\n")+"\n"), 0o644)
-
-	launchMeta := map[string]any{
-		"java":        worker.FindJavaTool("java"),
-		"environment": env,
-		"directory":   proj.RootDir,
+	meta, err := json.MarshalIndent(launch, "", "  ")
+	if err != nil {
+		return nil, err
 	}
-	if b, err := json.MarshalIndent(launchMeta, "", "  "); err == nil {
-		_ = os.WriteFile(filepath.Join(dir, "launch.json"), b, 0o644)
-	}
-	return dir
+	return launch, errors.Join(
+		os.MkdirAll(launch.Dir, 0o755),
+		os.WriteFile(launch.argsFile(), []byte(lines.String()), 0o644),
+		os.WriteFile(filepath.Join(launch.Dir, "launch.json"), meta, 0o600),
+	)
 }
 
 // ComputeClasspath gathers all JARs, project dependency JARs, upstream fingerprint string, and Maven hashes.
@@ -995,6 +1069,16 @@ func PluginArtifactCoord(name, kotlinVer string) (string, bool) {
 	}
 }
 
+// TempDir returns a fresh directory for one build step. Steps never write where an earlier build may have written: a
+// request from an interrupted build can still be running in the shared worker.
+func TempDir(proj *config.Project, prefix string) (string, error) {
+	root := filepath.Join(proj.RootDir, ".smie", "tmp")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(root, prefix+"-*")
+}
+
 func errorf(format string, args ...any) error { return fmt.Errorf(format, args...) }
 
 func safeName(id string) string {
@@ -1082,55 +1166,97 @@ func resolveSubgraph(proj *config.Project, targets []string, includeTest bool) (
 	return order, nil
 }
 
-// AffectedModules returns modules that contain changed files or depend on changed modules.
-func AffectedModules(proj *config.Project, changedFiles []string) []string {
-	directlyAffected := make(map[string]bool)
-	for _, f := range changedFiles {
-		absF, err := filepath.Abs(filepath.Join(proj.RootDir, f))
-		if err != nil {
-			absF = f
+// AffectedModules returns the modules whose build or tests can turn out differently after the given files changed, in
+// build order. Paths are absolute.
+func AffectedModules(proj *config.Project, changed []string) []string {
+	affected := map[string]bool{}
+	var queue []string
+	mark := func(id string) {
+		if !affected[id] {
+			affected[id] = true
+			queue = append(queue, id)
 		}
+	}
+	inputs := map[string][]string{}
+	for _, id := range proj.ModuleOrder {
+		inputs[id] = moduleInputs(proj, proj.Modules[id])
+	}
+	for _, f := range changed {
+		if dir, name := filepath.Split(f); filepath.Clean(dir) == proj.RootDir && (name == "smie.toml" || name == "smie.lock" || name == "smie.local.toml") {
+			return append([]string{}, proj.ModuleOrder...)
+		}
+		// A file belongs to the innermost module that contains it, and to every module that names it as an input.
+		owner := ""
 		for _, id := range proj.ModuleOrder {
-			m := proj.Modules[id]
-			rel, err := filepath.Rel(m.Dir, absF)
-			if err == nil && !strings.HasPrefix(rel, "..") {
-				directlyAffected[id] = true
+			if under(proj.Modules[id].Dir, f) && (owner == "" || len(proj.Modules[id].Dir) > len(proj.Modules[owner].Dir)) {
+				owner = id
+			}
+			for _, in := range inputs[id] {
+				if under(in, f) {
+					mark(id)
+				}
 			}
 		}
+		if owner != "" {
+			mark(owner)
+		}
 	}
 
-	revDeps := make(map[string][]string)
+	dependents := map[string][]string{}
 	for _, id := range proj.ModuleOrder {
-		for _, dep := range proj.Modules[id].ProjectDeps {
-			revDeps[dep] = append(revDeps[dep], id)
+		m := proj.Modules[id]
+		deps := [][]string{m.ProjectDeps, m.RuntimeProjectDeps, m.TestProjectDeps}
+		for _, g := range m.Generators {
+			deps = append(deps, g.DependsOnModules)
 		}
-		for _, dep := range proj.Modules[id].RuntimeProjectDeps {
-			revDeps[dep] = append(revDeps[dep], id)
+		for _, list := range deps {
+			for _, d := range list {
+				d = strings.TrimPrefix(d, ":")
+				dependents[d] = append(dependents[d], id)
+			}
 		}
-	}
-
-	affected := make(map[string]bool)
-	var queue []string
-	for id := range directlyAffected {
-		affected[id] = true
-		queue = append(queue, id)
 	}
 	for len(queue) > 0 {
-		cur := queue[0]
+		id := queue[0]
 		queue = queue[1:]
-		for _, nxt := range revDeps[cur] {
-			if !affected[nxt] {
-				affected[nxt] = true
-				queue = append(queue, nxt)
-			}
+		for _, d := range dependents[id] {
+			mark(d)
 		}
 	}
-
-	var out []string
+	out := []string{}
 	for _, id := range proj.ModuleOrder {
 		if affected[id] {
 			out = append(out, id)
 		}
+	}
+	return out
+}
+
+func under(dir, file string) bool {
+	return file == dir || strings.HasPrefix(file, dir+string(filepath.Separator))
+}
+
+// moduleInputs lists the files and directories a module reads that may lie outside its own directory.
+func moduleInputs(proj *config.Project, m *config.Module) []string {
+	var out []string
+	if v := m.Vev; v != nil {
+		out = append(out, resolveRootOrMod(proj, m, v.Migrations), resolveModOrRoot(proj, m, v.Queries))
+		if v.Fixtures != "" {
+			out = append(out, resolveModOrRoot(proj, m, v.Fixtures))
+		}
+	}
+	if t := m.Thim; t != nil {
+		out = append(out, resolveRootOrMod(proj, m, t.Templates), resolveRootOrMod(proj, m, t.Messages))
+	}
+	if r := m.Riss; r != nil {
+		for _, f := range []string{r.LintBannedNamesFile, r.LintBaseline} {
+			if f != "" {
+				out = append(out, resolveRootOrMod(proj, m, f))
+			}
+		}
+	}
+	for _, g := range m.Generators {
+		out = append(out, generators.Inputs(proj, m, g)...)
 	}
 	return out
 }

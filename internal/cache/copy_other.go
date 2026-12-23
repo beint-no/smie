@@ -4,10 +4,4 @@ package cache
 
 import "os"
 
-func cowCopy(src, dst string) error {
-	_ = os.Remove(dst)
-	if err := os.Link(src, dst); err == nil {
-		return nil
-	}
-	return copyFileFallback(src, dst)
-}
+func clone(src, dst string) error { return os.Link(src, dst) }

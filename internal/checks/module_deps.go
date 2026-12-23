@@ -1,7 +1,6 @@
 package checks
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -24,7 +23,7 @@ func runModuleDepsCheck(
 	pool *worker.Pool,
 	noCache bool,
 ) error {
-	h := sha256.New()
+	h := cache.NewKey()
 	h.Write([]byte("module-deps:v1\n"))
 
 	specs := make([]string, 0, len(buildRes.ModuleOrder))
@@ -60,7 +59,7 @@ func runModuleDepsCheck(
 	}
 
 	cacheKey := hex.EncodeToString(h.Sum(nil))
-	if !noCache && store.HasTestPass(cacheKey) {
+	if !noCache && store.Passed(cacheKey) {
 		return nil
 	}
 
@@ -75,6 +74,6 @@ func runModuleDepsCheck(
 		return fmt.Errorf("module dependency check failed")
 	}
 
-	_ = store.PutTestPass(cacheKey, []byte("ok"))
+	_ = store.PutPassed(cacheKey)
 	return nil
 }

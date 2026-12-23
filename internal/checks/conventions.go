@@ -2,7 +2,6 @@ package checks
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -41,7 +40,7 @@ func runConventionsCheck(
 ) error {
 	requireAuth := chk.Config["require_controller_authorization"] == "true"
 
-	h := sha256.New()
+	h := cache.NewKey()
 	h.Write([]byte(fmt.Sprintf("conventions:v2:auth=%v\n", requireAuth)))
 	var jars []string
 	for _, id := range buildRes.ModuleOrder {
@@ -61,7 +60,7 @@ func runConventionsCheck(
 		}
 	}
 	cacheKey := hex.EncodeToString(h.Sum(nil))
-	if !noCache && store.HasTestPass(cacheKey) {
+	if !noCache && store.Passed(cacheKey) {
 		return nil
 	}
 
@@ -185,7 +184,7 @@ func runConventionsCheck(
 
 	wg.Wait()
 	if len(violations) == 0 {
-		_ = store.PutTestPass(cacheKey, []byte("ok"))
+		_ = store.PutPassed(cacheKey)
 		return nil
 	}
 	sort.Strings(violations)
