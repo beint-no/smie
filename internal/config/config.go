@@ -115,25 +115,25 @@ type VevConfig struct {
 }
 
 type ThimConfig struct {
-	Enabled                   bool     `toml:"enabled"`
-	Templates                 string   `toml:"templates"`
-	Messages                  string   `toml:"messages"`
-	DefaultLocale             string   `toml:"default_locale"`
-	SupportedLocales          []string `toml:"supported_locales"`
-	GeneratedPackage          string   `toml:"generated_package"`
-	RegistryName              string   `toml:"registry_name"`
-	ModelPackages             []string `toml:"model_packages"`
-	StrictTemplates           *bool    `toml:"strict_templates"`
-	FailOnUnusedMessages      *bool    `toml:"fail_on_unused_messages"`
-	FailOnUnusedFragments     *bool    `toml:"fail_on_unused_fragments"`
-	ValidateRoutes            *bool    `toml:"validate_routes"`
-	GenerateRoutes            bool     `toml:"generate_routes"`
-	RoutesName                string   `toml:"routes_name"`
-	GenerateMessages          *bool    `toml:"generate_messages"`
-	MessagesName              string   `toml:"messages_name"`
-	TrustedPaths              []string `toml:"trusted_paths"`
-	StrictModels              *bool    `toml:"strict_models"`
-	ForbiddenModelAnnotations []string `toml:"forbidden_model_annotations"`
+	Enabled                    bool     `toml:"enabled"`
+	Templates                  string   `toml:"templates"`
+	Messages                   string   `toml:"messages"`
+	DefaultLocale              string   `toml:"default_locale"`
+	SupportedLocales           []string `toml:"supported_locales"`
+	GeneratedPackage           string   `toml:"generated_package"`
+	RegistryName               string   `toml:"registry_name"`
+	ModelPackages              []string `toml:"model_packages"`
+	StrictTemplates            *bool    `toml:"strict_templates"`
+	FailOnUnusedMessages       *bool    `toml:"fail_on_unused_messages"`
+	FailOnUnusedFragments      *bool    `toml:"fail_on_unused_fragments"`
+	ValidateRoutes             *bool    `toml:"validate_routes"`
+	GenerateRoutes             bool     `toml:"generate_routes"`
+	RoutesName                 string   `toml:"routes_name"`
+	GenerateMessages           *bool    `toml:"generate_messages"`
+	MessagesName               string   `toml:"messages_name"`
+	TrustedPaths               []string `toml:"trusted_paths"`
+	StrictModels               *bool    `toml:"strict_models"`
+	ForbiddenModelAnnotations  []string `toml:"forbidden_model_annotations"`
 	CSS                        string   `toml:"css"`
 	ExternalCSS                []string `toml:"external_css"`
 	CSSUsage                   []string `toml:"css_usage"`
@@ -148,34 +148,34 @@ type ThimConfig struct {
 }
 
 type RissConfig struct {
-	Enabled                    bool              `toml:"enabled"`
-	Catalog                    *bool             `toml:"catalog"`
-	Validation                 *bool             `toml:"validation"`
-	GeneratedPackage           string            `toml:"generated_package"`
-	RegistryName               string            `toml:"registry_name"`
-	ValidatorRegistryName      string            `toml:"validator_registry_name"`
-	SpecName                   string            `toml:"spec_name"`
-	ScanPackages               []string          `toml:"scan_packages"`
-	Paths                      []string          `toml:"paths"`
-	ExcludePaths               []string          `toml:"exclude_paths"`
-	Title                      string            `toml:"title"`
-	Version                    string            `toml:"version"`
-	Strict                     *bool             `toml:"strict"`
-	LintBannedNamesFile        string            `toml:"lint_banned_names_file"`
-	LintBannedNames            map[string]string `toml:"lint_banned_names"`
-	LintBannedNamePatterns     map[string]string `toml:"lint_banned_name_patterns"`
-	LintBannedSchemaSuffixes   []string          `toml:"lint_banned_schema_suffixes"`
-	LintEnumPattern            string            `toml:"lint_enum_pattern"`
-	LintFormatBySuffix         map[string]string `toml:"lint_format_by_suffix"`
-	LintPageSchemaPrefix       string            `toml:"lint_page_schema_prefix"`
-	LintPositiveIDs            bool              `toml:"lint_positive_ids"`
-	LintKebabPaths             bool              `toml:"lint_kebab_paths"`
-	LintRequireSummary         bool              `toml:"lint_require_summary"`
-	LintRequireValidReqBody    bool              `toml:"lint_require_valid_request_body"`
-	LintRequireAuthorization   bool              `toml:"lint_require_authorization"`
-	LintAuthorizationAnns      []string          `toml:"lint_authorization_annotations"`
-	LintPublicPaths            []string          `toml:"lint_public_paths"`
-	LintBaseline               string            `toml:"lint_baseline"`
+	Enabled                  bool              `toml:"enabled"`
+	Catalog                  *bool             `toml:"catalog"`
+	Validation               *bool             `toml:"validation"`
+	GeneratedPackage         string            `toml:"generated_package"`
+	RegistryName             string            `toml:"registry_name"`
+	ValidatorRegistryName    string            `toml:"validator_registry_name"`
+	SpecName                 string            `toml:"spec_name"`
+	ScanPackages             []string          `toml:"scan_packages"`
+	Paths                    []string          `toml:"paths"`
+	ExcludePaths             []string          `toml:"exclude_paths"`
+	Title                    string            `toml:"title"`
+	Version                  string            `toml:"version"`
+	Strict                   *bool             `toml:"strict"`
+	LintBannedNamesFile      string            `toml:"lint_banned_names_file"`
+	LintBannedNames          map[string]string `toml:"lint_banned_names"`
+	LintBannedNamePatterns   map[string]string `toml:"lint_banned_name_patterns"`
+	LintBannedSchemaSuffixes []string          `toml:"lint_banned_schema_suffixes"`
+	LintEnumPattern          string            `toml:"lint_enum_pattern"`
+	LintFormatBySuffix       map[string]string `toml:"lint_format_by_suffix"`
+	LintPageSchemaPrefix     string            `toml:"lint_page_schema_prefix"`
+	LintPositiveIDs          bool              `toml:"lint_positive_ids"`
+	LintKebabPaths           bool              `toml:"lint_kebab_paths"`
+	LintRequireSummary       bool              `toml:"lint_require_summary"`
+	LintRequireValidReqBody  bool              `toml:"lint_require_valid_request_body"`
+	LintRequireAuthorization bool              `toml:"lint_require_authorization"`
+	LintAuthorizationAnns    []string          `toml:"lint_authorization_annotations"`
+	LintPublicPaths          []string          `toml:"lint_public_paths"`
+	LintBaseline             string            `toml:"lint_baseline"`
 }
 
 type PublishConfig struct {
@@ -337,6 +337,23 @@ type Project struct {
 	Modules      map[string]*Module
 	ModuleOrder  []string
 	Checks       []CheckConfig
+}
+
+// Coordinate resolves an alias from [dependencies]; full coordinates are returned as they are.
+func (p *Project) Coordinate(dep string) string {
+	if c, ok := p.Dependencies[dep]; ok {
+		return c
+	}
+	return dep
+}
+
+// ToolRoots returns the coordinates on a java-exec generator's classpath.
+func (g GeneratorConfig) ToolRoots(p *Project) []string {
+	out := make([]string, len(g.ClasspathDeps))
+	for i, d := range g.ClasspathDeps {
+		out[i] = p.Coordinate(d)
+	}
+	return out
 }
 
 func BoolVal(b *bool, def bool) bool {

@@ -30,8 +30,7 @@ var embeddedGraphqlDocumentJava string
 func RunAll(
 	proj *config.Project,
 	m *config.Module,
-	artifacts map[string]*maven.ResolvedArtifact,
-	closures map[string][]string,
+	deps *maven.Resolution,
 	store *cache.Store,
 	sc *cache.StatCache,
 	pool *worker.Pool,
@@ -55,7 +54,7 @@ func RunAll(
 		}
 
 		// Hash all inputs (files or directories)
-		inputHash, err := hashGeneratorInputs(proj, m, gen, artifacts, closures, sc)
+		inputHash, err := hashGeneratorInputs(proj, m, gen, deps, sc)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("generator %s (%s): %w", genName, m.ID, err)
 		}
@@ -80,7 +79,7 @@ func RunAll(
 					return nil, nil, nil, fmt.Errorf("generator %s (%s): %w", genName, m.ID, err)
 				}
 			case "java-exec":
-				if err := runJavaExec(proj, m, gen, outDir, artifacts, closures, pool); err != nil {
+				if err := runJavaExec(proj, m, gen, outDir, deps, pool); err != nil {
 					return nil, nil, nil, fmt.Errorf("generator %s (%s): %w", genName, m.ID, err)
 				}
 			case "exec":
@@ -111,6 +110,12 @@ func RunAll(
 	return ktDirs, javaDirs, resDirs, nil
 }
 
+// generatorsVersion changes whenever the code of a built-in generator does, which invalidates its cached output.
+var generatorsVersion = func() string {
+	sum := sha256.Sum256([]byte(embeddedGraphqlCodegenJava + embeddedGraphqlDocumentJava + smieJsonJava + graphqlMainJava + "quiz:1"))
+	return hex.EncodeToString(sum[:8])
+}()
+
 func resolvePath(proj *config.Project, m *config.Module, p string) string {
 	if filepath.IsAbs(p) {
 		return p
@@ -132,24 +137,21 @@ func hashGeneratorInputs(
 	proj *config.Project,
 	m *config.Module,
 	gen config.GeneratorConfig,
-	artifacts map[string]*maven.ResolvedArtifact,
-	closures map[string][]string,
+	deps *maven.Resolution,
 	sc *cache.StatCache,
 ) (string, error) {
 	h := sha256.New()
-	h.Write([]byte("gen:v1:" + gen.Kind + ":" + gen.Name + ":" + gen.Package + ":" + gen.MainClass + ":" + gen.ResourcesPrefix + "\n"))
+	h.Write([]byte("gen:v2:" + generatorsVersion + ":" + gen.Kind + ":" + gen.Name + ":" + gen.Package + ":" + gen.MainClass + ":" + gen.ResourcesPrefix + "\n"))
 	for _, a := range gen.Args {
 		h.Write([]byte("arg:" + a + "\n"))
 	}
-	for _, dep := range gen.ClasspathDeps {
-		coord := dep
-		if resolved, ok := proj.Dependencies[dep]; ok {
-			coord = resolved
+	if len(gen.ClasspathDeps) > 0 {
+		arts, err := deps.ToolClasspath(gen.ToolRoots(proj)...)
+		if err != nil {
+			return "", err
 		}
-		for _, ga := range closures[coord] {
-			if art, ok := artifacts[ga]; ok {
-				h.Write([]byte("cp:" + ga + "=" + art.SHA256 + "\n"))
-			}
+		for _, a := range arts {
+			h.Write([]byte("cp:" + a.Coord.String() + "=" + a.SHA256 + "\n"))
 		}
 	}
 	inputs := append([]string{}, gen.Inputs...)
@@ -161,7 +163,7 @@ func hashGeneratorInputs(
 		abs := resolvePath(proj, m, in)
 		info, err := os.Stat(abs)
 		if err != nil {
-			continue
+			return "", fmt.Errorf("input %s: %w", in, err)
 		}
 		if info.IsDir() {
 			dh, err := sc.HashDir(abs)
@@ -382,23 +384,16 @@ func runJavaExec(
 	m *config.Module,
 	gen config.GeneratorConfig,
 	outDir string,
-	artifacts map[string]*maven.ResolvedArtifact,
-	closures map[string][]string,
+	deps *maven.Resolution,
 	pool *worker.Pool,
 ) error {
 	var cp []string
-	seen := make(map[string]bool)
-	for _, dep := range gen.ClasspathDeps {
-		coord := dep
-		if resolved, ok := proj.Dependencies[dep]; ok {
-			coord = resolved
-		}
-		for _, ga := range closures[coord] {
-			if art, ok := artifacts[ga]; ok && art.Path != "" && !seen[art.Path] {
-				seen[art.Path] = true
-				cp = append(cp, art.Path)
-			}
-		}
+	arts, err := deps.ToolClasspath(gen.ToolRoots(proj)...)
+	if err != nil {
+		return err
+	}
+	for _, a := range arts {
+		cp = append(cp, a.Path)
 	}
 	args := make([]string, len(gen.Args))
 	for i, a := range gen.Args {

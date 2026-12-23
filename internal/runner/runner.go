@@ -20,11 +20,11 @@ import (
 )
 
 type TestOptions struct {
-	Targets     []string
-	Filter      string
-	Jobs        int
-	NoCache     bool
-	RefreshLock bool
+	Targets []string
+	Filter  string
+	Jobs    int
+	NoCache bool
+	Lock    maven.LockMode
 }
 
 type TestFailure struct {
@@ -73,7 +73,7 @@ func RunTests(proj *config.Project, opts TestOptions) (*TestSuiteResult, error) 
 	buildRes, err := graph.Build(proj, graph.BuildOptions{
 		Targets:     opts.Targets,
 		Jobs:        opts.Jobs,
-		RefreshLock: opts.RefreshLock,
+		Lock:        opts.Lock,
 		NoCache:     opts.NoCache,
 		IncludeTest: true,
 	})
@@ -123,21 +123,20 @@ func RunTests(proj *config.Project, opts TestOptions) (*TestSuiteResult, error) 
 	}
 
 	// 3. Ensure junit-platform-console-standalone is available
-	res := maven.NewResolver(proj.Repositories)
-	junitCoord := maven.Coord{
-		Group:    "org.junit.platform",
-		Artifact: "junit-platform-console-standalone",
-		Version:  proj.JUnit,
-	}
-	junitJar, junitHash, err := res.EnsureArtifact(junitCoord, "jar")
+	junit, err := buildRes.Deps.ToolClasspath(graph.JUnitTool(proj)...)
 	if err != nil {
-		return nil, fmt.Errorf("fetch junit-platform-console-standalone:%s: %w", proj.JUnit, err)
+		return nil, err
+	}
+	junitJar, junitHash := junit[0].Path, junit[0].SHA256
+	compilerCp, err := graph.CompilerClasspath(proj, buildRes.Deps)
+	if err != nil {
+		return nil, err
 	}
 
 	store := cache.NewStore()
 	sc := cache.LoadStatCache(proj.RootDir)
 	defer sc.Save()
-	pool := worker.NewPool(proj.Kotlin, proj.Repositories, opts.Jobs)
+	pool := worker.NewPool(compilerCp, opts.Jobs)
 	defer pool.Close()
 
 	var mu sync.Mutex
@@ -157,40 +156,19 @@ func RunTests(proj *config.Project, opts TestOptions) (*TestSuiteResult, error) 
 			// In "test" mode, ComputeClasspath returns FULL transitive runtime dependency cache keys
 			// (NOT just ABI hashes!) so implementation-only edits in upstream dependencies soundly
 			// invalidate and re-run downstream tests!
-			cpJars, _, runtimeDepKeys, mavenHashes := graph.ComputeClasspath(
-				proj, m, buildRes.Modules, &mu, buildRes.Artifacts, buildRes.Closures, "test",
-			)
-
-			// Wire Kotlin compiler plugins & javac annotation processors identically to main compilation
-			ktArgs := append([]string{}, m.KotlinArgs...)
-			for _, p := range m.Plugins {
-				if coord, ok := graph.PluginArtifactCoord(p, proj.Kotlin); ok {
-					if c, err := maven.ParseCoord(coord); err == nil {
-						if art, ok := buildRes.Artifacts[c.GA()]; ok && art.Path != "" {
-							ktArgs = append(ktArgs, "-Xplugin="+art.Path)
-							mavenHashes[coord] = art.SHA256
-							if strings.EqualFold(p, "spring") || strings.EqualFold(p, "kotlin-spring") {
-								ktArgs = append(ktArgs, "-P", "plugin:org.jetbrains.kotlin.allopen:preset=spring")
-							}
-						}
-					}
-				}
+			fail := func(err error) {
+				modResults[i] = &ModuleTestResult{Module: m.ID, Status: "failed", Error: err.Error(), DurationMs: time.Since(mStart).Milliseconds()}
 			}
-
-			var procCp []string
-			var procHashParts []string
-			seenProc := make(map[string]bool)
-			for _, ap := range m.AnnotationProcessors {
-				for _, ga := range buildRes.Closures[ap] {
-					if art, ok := buildRes.Artifacts[ga]; ok && art.Path != "" && !seenProc[art.Path] {
-						seenProc[art.Path] = true
-						procCp = append(procCp, art.Path)
-						procHashParts = append(procHashParts, ga+"="+art.SHA256)
-					}
-				}
+			cpJars, _, runtimeDepKeys, mavenKey, err := graph.ComputeClasspath(proj, m, buildRes.Modules, &mu, buildRes.Deps, "test")
+			if err != nil {
+				fail(err)
+				return
 			}
-			sort.Strings(procCp)
-			sort.Strings(procHashParts)
+			compiler, err := graph.ModuleCompilerInputs(proj, m, buildRes.Deps)
+			if err != nil {
+				fail(err)
+				return
+			}
 
 			mainRes := buildRes.Modules[m.ID]
 			mainKey := ""
@@ -198,22 +176,20 @@ func RunTests(proj *config.Project, opts TestOptions) (*TestSuiteResult, error) 
 				mainKey = mainRes.CacheKey
 			}
 			components := map[string]string{
-				"v":               "2",
-				"test_module":     m.ID,
-				"main_key":        mainKey,
-				"runtime_deps":    runtimeDepKeys,
-				"junit":           junitHash,
-				"kotlin_args":     strings.Join(ktArgs, "|"),
-				"javac_args":      strings.Join(m.JavacArgs, "|"),
-				"plugins":         strings.Join(m.Plugins, "|"),
-				"ap_cp":           strings.Join(procHashParts, ";"),
-				"test_jvm_args":   strings.Join(m.TestJVMArgs, "|"),
-				"test_workdir":    m.TestWorkingDir,
-				"filter":          opts.Filter,
+				"v":             "2",
+				"test_module":   m.ID,
+				"main_key":      mainKey,
+				"runtime_deps":  runtimeDepKeys,
+				"junit":         junitHash,
+				"kotlin_args":   strings.Join(m.KotlinArgs, "|"),
+				"javac_args":    strings.Join(m.JavacArgs, "|"),
+				"plugins":       compiler.PluginKey,
+				"ap_cp":         compiler.ProcessorKey,
+				"test_jvm_args": strings.Join(m.TestJVMArgs, "|"),
+				"test_workdir":  m.TestWorkingDir,
+				"filter":        opts.Filter,
 			}
-			for k, v := range mavenHashes {
-				components["mvn:"+k] = v
-			}
+			components["maven_deps"] = mavenKey
 
 			allFiles := append([]string{}, tm.ktFiles...)
 			allFiles = append(allFiles, tm.javaFiles...)
@@ -246,8 +222,8 @@ func RunTests(proj *config.Project, opts TestOptions) (*TestSuiteResult, error) 
 				KtFiles:            tm.ktFiles,
 				JavaFiles:          tm.javaFiles,
 				Classpath:          compileCp,
-				ProcessorClasspath: procCp,
-				KotlinArgs:         ktArgs,
+				ProcessorClasspath: compiler.ProcessorCp,
+				KotlinArgs:         compiler.KotlinArgs,
 				JavacArgs:          m.JavacArgs,
 				OutDir:             testClassesDir,
 				ModuleName:         safeID + "_test",
@@ -401,7 +377,10 @@ func RunMain(proj *config.Project, moduleID string, extraArgs []string) error {
 	}
 
 	var mu sync.Mutex
-	cpJars, _, _, _ := graph.ComputeClasspath(proj, m, buildRes.Modules, &mu, buildRes.Artifacts, buildRes.Closures, "runtime")
+	cpJars, _, _, _, err := graph.ComputeClasspath(proj, m, buildRes.Modules, &mu, buildRes.Deps, "runtime")
+	if err != nil {
+		return err
+	}
 	if res := buildRes.Modules[moduleID]; res != nil && res.JarPath != "" {
 		cpJars = append([]string{res.JarPath}, cpJars...)
 	}

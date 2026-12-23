@@ -44,7 +44,11 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 		jobs = 8
 	}
 
-	pool := worker.NewPool(proj.Kotlin, proj.Repositories, jobs)
+	compilerCp, err := graph.CompilerClasspath(proj, buildRes.Deps)
+	if err != nil {
+		return nil, err
+	}
+	pool := worker.NewPool(compilerCp, jobs)
 	defer pool.Close()
 
 	store := cache.NewStore()
@@ -362,14 +366,10 @@ func runVevTableUsage(
 	sh.Write([]byte(pgVer + "\n" + migHash + "\nnone"))
 	dbName := "vev_" + hex.EncodeToString(sh.Sum(nil))[:24]
 
-	vevCoord := "no.beint.vev:compiler:" + proj.Vev
-	var vevCp []string
-	for _, ga := range buildRes.Closures[vevCoord] {
-		if art, ok := buildRes.Artifacts[ga]; ok && art.Path != "" {
-			vevCp = append(vevCp, art.Path)
-		}
+	vevCp, err := toolPaths(buildRes, graph.VevTool(proj))
+	if err != nil {
+		return err
 	}
-	sort.Strings(vevCp)
 
 	pgInfo, err := pgcluster.WithMigratedDatabase(dbName, func(info pgcluster.Info) error {
 		resp, err := pool.RunVev(vevCp, []string{
@@ -427,6 +427,18 @@ func runVevTableUsage(
 	}
 	_ = store.PutTestPass(cacheKey, []byte("ok"))
 	return nil
+}
+
+func toolPaths(buildRes *graph.BuildResult, roots []string) ([]string, error) {
+	arts, err := buildRes.Deps.ToolClasspath(roots...)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, len(arts))
+	for i, a := range arts {
+		paths[i] = a.Path
+	}
+	return paths, nil
 }
 
 func splitCSV(s string) []string {

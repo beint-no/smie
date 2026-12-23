@@ -27,7 +27,7 @@ type PublishArtifact struct {
 
 // PublishLocal publishes compiled modules (JAR + sources JAR + POM + checksums) to both
 // ~/.m2/repository and ~/.smie/repo for immediate local consumption.
-func PublishLocal(proj *config.Project, items []PublishArtifact, artifacts map[string]*ResolvedArtifact) ([]string, error) {
+func PublishLocal(proj *config.Project, items []PublishArtifact, deps *Resolution) ([]string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
@@ -40,7 +40,7 @@ func PublishLocal(proj *config.Project, items []PublishArtifact, artifacts map[s
 	var published []string
 	for _, it := range items {
 		coord := Coord{Group: proj.Group, Artifact: artifactIDForModule(proj, it.Module), Version: proj.Version}
-		pomBytes := generatePOM(proj, it.Module, coord, artifacts)
+		pomBytes := generatePOM(proj, it.Module, coord, deps)
 
 		tmpSources, err := os.CreateTemp("", "smie-sources-*.jar")
 		if err != nil {
@@ -80,7 +80,7 @@ func PublishLocal(proj *config.Project, items []PublishArtifact, artifacts map[s
 
 // CreateCentralBundle creates a Maven Central Portal upload bundle ZIP containing
 // JAR + sources JAR + javadoc JAR + POM + MD5/SHA1/SHA256/SHA512 (+ optional GPG .asc signatures).
-func CreateCentralBundle(proj *config.Project, items []PublishArtifact, artifacts map[string]*ResolvedArtifact, outZip string, signGPG bool) error {
+func CreateCentralBundle(proj *config.Project, items []PublishArtifact, deps *Resolution, outZip string, signGPG bool) error {
 	if err := os.MkdirAll(filepath.Dir(outZip), 0o755); err != nil {
 		return err
 	}
@@ -141,7 +141,7 @@ func CreateCentralBundle(proj *config.Project, items []PublishArtifact, artifact
 
 	for _, it := range items {
 		coord := Coord{Group: proj.Group, Artifact: artifactIDForModule(proj, it.Module), Version: proj.Version}
-		pomBytes := generatePOM(proj, it.Module, coord, artifacts)
+		pomBytes := generatePOM(proj, it.Module, coord, deps)
 
 		jarBytes, err := os.ReadFile(it.JarPath)
 		if err != nil {
@@ -226,7 +226,7 @@ func writeRepoArtifact(repoRoot string, c Coord, classifier, ext string, data []
 	return nil
 }
 
-func generatePOM(proj *config.Project, m *config.Module, coord Coord, artifacts map[string]*ResolvedArtifact) []byte {
+func generatePOM(proj *config.Project, m *config.Module, coord Coord, deps *Resolution) []byte {
 	pub := m.Publish
 	if pub == nil {
 		pub = proj.Publish
@@ -288,7 +288,7 @@ func generatePOM(proj *config.Project, m *config.Module, coord Coord, artifacts 
 	type pomDep struct {
 		g, a, v, scope string
 	}
-	var deps []pomDep
+	var pomDeps []pomDep
 	seen := make(map[string]bool)
 	addDep := func(g, a, v, scope string) {
 		k := g + ":" + a
@@ -296,7 +296,7 @@ func generatePOM(proj *config.Project, m *config.Module, coord Coord, artifacts 
 			return
 		}
 		seen[k] = true
-		deps = append(deps, pomDep{g: g, a: a, v: v, scope: scope})
+		pomDeps = append(pomDeps, pomDep{g: g, a: a, v: v, scope: scope})
 	}
 
 	apiSet := make(map[string]bool)
@@ -331,9 +331,7 @@ func generatePOM(proj *config.Project, m *config.Module, coord Coord, artifacts 
 		}
 		ver := c.Version
 		if ver == "" {
-			if art, ok := artifacts[c.GA()]; ok {
-				ver = art.Coord.Version
-			}
+			ver = deps.Main[c.GA()]
 		}
 		scope := defaultScope
 		if mvnAPISet[c.GA()] {
@@ -351,15 +349,15 @@ func generatePOM(proj *config.Project, m *config.Module, coord Coord, artifacts 
 		addMaven(raw, "runtime")
 	}
 
-	if len(deps) > 0 {
-		sort.Slice(deps, func(i, j int) bool {
-			if deps[i].g != deps[j].g {
-				return deps[i].g < deps[j].g
+	if len(pomDeps) > 0 {
+		sort.Slice(pomDeps, func(i, j int) bool {
+			if pomDeps[i].g != pomDeps[j].g {
+				return pomDeps[i].g < pomDeps[j].g
 			}
-			return deps[i].a < deps[j].a
+			return pomDeps[i].a < pomDeps[j].a
 		})
 		sb.WriteString("  <dependencies>\n")
-		for _, d := range deps {
+		for _, d := range pomDeps {
 			sb.WriteString("    <dependency>\n")
 			sb.WriteString("      <groupId>" + xmlEsc(d.g) + "</groupId>\n")
 			sb.WriteString("      <artifactId>" + xmlEsc(d.a) + "</artifactId>\n")

@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/beint-no/smie/internal/cache"
@@ -76,36 +75,10 @@ func runPgwayVerify(
 		return nil
 	}
 
-	// Reuse workspace-resolved lockfile JARs when available; fall back to resolver if needed
-	var cp []string
-	seen := make(map[string]bool)
-	addRoot := func(coord string) {
-		for _, ga := range buildRes.Closures[coord] {
-			if art, ok := buildRes.Artifacts[ga]; ok && art.Path != "" && !seen[art.Path] {
-				seen[art.Path] = true
-				cp = append(cp, art.Path)
-			}
-		}
+	cp, err := toolPaths(buildRes, graph.PgwayTool(proj))
+	if err != nil {
+		return err
 	}
-	addRoot("no.beint.pgway:core:" + proj.Pgway)
-	addRoot("org.postgresql:postgresql:42.7.15")
-	if len(cp) == 0 {
-		res := maven.NewResolver(proj.Repositories)
-		arts, _, err := res.ResolveAll([]string{
-			"no.beint.pgway:core:" + proj.Pgway,
-			"org.postgresql:postgresql:42.7.15",
-		}, proj.BOMs)
-		if err != nil {
-			return fmt.Errorf("resolve pgway:core:%s: %w", proj.Pgway, err)
-		}
-		for _, a := range arts {
-			if a.Path != "" && !seen[a.Path] {
-				seen[a.Path] = true
-				cp = append(cp, a.Path)
-			}
-		}
-	}
-	sort.Strings(cp)
 
 	// Compile SmiePgwayVerifier + SchemaLinter once into ~/.smie/tools/pgway-verifier-<hash>
 	vh := sha256.New()

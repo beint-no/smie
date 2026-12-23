@@ -465,3 +465,31 @@ func embedSpringBootLoader(zw *zip.Writer, loaderToolsJar string, seen map[strin
 	}
 	return nil
 }
+
+// ManifestValue reads one main attribute of a JAR's manifest, or "" when it is absent.
+func ManifestValue(jar, name string) (string, error) {
+	zr, err := zip.OpenReader(jar)
+	if err != nil {
+		return "", fmt.Errorf("open %s: %w", jar, err)
+	}
+	defer zr.Close()
+	f, err := zr.Open("META-INF/MANIFEST.MF")
+	if err != nil {
+		return "", nil
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return "", err
+	}
+	text := strings.ReplaceAll(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n ", "")
+	for line := range strings.Lines(text) {
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), ":"); ok && strings.EqualFold(k, name) {
+			return strings.TrimSpace(v), nil
+		}
+		if strings.TrimSpace(line) == "" {
+			break
+		}
+	}
+	return "", nil
+}

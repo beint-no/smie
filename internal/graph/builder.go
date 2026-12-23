@@ -24,7 +24,7 @@ import (
 type BuildOptions struct {
 	Targets        []string
 	Jobs           int
-	RefreshLock    bool
+	Lock           maven.LockMode
 	NoCache        bool
 	IncludeTest    bool
 	PackageBoot    bool
@@ -49,16 +49,15 @@ type ModuleResult struct {
 }
 
 type BuildResult struct {
-	OK          bool                               `json:"ok"`
-	DurationMs  int64                              `json:"duration_ms"`
-	ResolveMs   int64                              `json:"resolve_ms"`
-	Built       int                                `json:"built"`
-	Cached      int                                `json:"cached"`
-	Failed      int                                `json:"failed"`
-	Modules     map[string]*ModuleResult           `json:"modules"`
-	ModuleOrder []string                           `json:"module_order"`
-	Artifacts   map[string]*maven.ResolvedArtifact `json:"-"`
-	Closures    map[string][]string                `json:"-"`
+	OK          bool                     `json:"ok"`
+	DurationMs  int64                    `json:"duration_ms"`
+	ResolveMs   int64                    `json:"resolve_ms"`
+	Built       int                      `json:"built"`
+	Cached      int                      `json:"cached"`
+	Failed      int                      `json:"failed"`
+	Modules     map[string]*ModuleResult `json:"modules"`
+	ModuleOrder []string                 `json:"module_order"`
+	Deps        *maven.Resolution        `json:"-"`
 }
 
 // LastBuildTrace is stored in .smie/last-build.json to power `smie explain <module>`.
@@ -75,112 +74,6 @@ type LastBuildModRecord struct {
 	DurationMs   int64  `json:"duration_ms"`
 }
 
-// CollectWorkspaceMavenRoots collects the complete workspace-wide set of Maven roots
-// (main + test + tools + plugins + Pgway) so smie.lock stays 100% invariant regardless
-// of whether the user builds a single module, runs tests, or builds the entire workspace.
-func CollectWorkspaceMavenRoots(proj *config.Project) ([]string, map[string]string) {
-	rootSet := make(map[string]bool)
-	stdlibCoord := "org.jetbrains.kotlin:kotlin-stdlib:" + proj.Kotlin
-	rootSet[stdlibCoord] = true
-
-	pluginCoords := map[string]string{}
-	needKSP := false
-	needVev := false
-	needBootLoader := false
-	needPgway := false
-
-	for _, id := range proj.ModuleOrder {
-		m := proj.Modules[id]
-		for _, c := range m.MavenDeps {
-			rootSet[c] = true
-		}
-		for _, c := range m.MavenAPIDeps {
-			rootSet[c] = true
-		}
-		for _, c := range m.CompileOnlyMaven {
-			rootSet[c] = true
-		}
-		for _, c := range m.RuntimeOnlyMaven {
-			rootSet[c] = true
-		}
-		for _, c := range m.AnnotationProcessors {
-			rootSet[c] = true
-		}
-		for _, c := range m.TestMavenDeps {
-			rootSet[c] = true
-		}
-		for _, c := range m.TestRuntimeOnlyMaven {
-			rootSet[c] = true
-		}
-		for _, p := range m.Plugins {
-			if coord, ok := PluginArtifactCoord(p, proj.Kotlin); ok {
-				pluginCoords[p] = coord
-				rootSet[coord] = true
-			}
-		}
-		if m.Vev != nil && (m.Vev.Enabled || m.Vev.VerifyTableUsage) && proj.Vev != "" {
-			needVev = true
-		}
-		if m.Thim != nil && m.Thim.Enabled && proj.Thim != "" {
-			needKSP = true
-			rootSet["no.beint.thim:compiler:"+proj.Thim] = true
-		}
-		if m.Riss != nil && m.Riss.Enabled && proj.Riss != "" {
-			needKSP = true
-			rootSet["no.beint.riss:compiler:"+proj.Riss] = true
-		}
-		if m.Pgway != nil && m.Pgway.Enabled && proj.Pgway != "" {
-			needPgway = true
-		}
-		if m.KSP != nil && len(m.KSP.Processors) > 0 {
-			needKSP = true
-			for _, p := range m.KSP.Processors {
-				if resolved, ok := proj.Dependencies[p]; ok {
-					rootSet[resolved] = true
-				} else {
-					rootSet[p] = true
-				}
-			}
-		}
-		for _, g := range m.Generators {
-			for _, d := range g.ClasspathDeps {
-				if resolved, ok := proj.Dependencies[d]; ok {
-					rootSet[resolved] = true
-				} else {
-					rootSet[d] = true
-				}
-			}
-		}
-		if m.Type == "spring-boot" && proj.SpringBoot != "" {
-			needBootLoader = true
-		}
-	}
-
-	if needVev {
-		rootSet["no.beint.vev:compiler:"+proj.Vev] = true
-	}
-	if needKSP {
-		rootSet["com.google.devtools.ksp:symbol-processing-aa-embeddable:"+proj.KSP] = true
-		rootSet["com.google.devtools.ksp:symbol-processing-common-deps:"+proj.KSP] = true
-		rootSet["com.google.devtools.ksp:symbol-processing-api:"+proj.KSP] = true
-		rootSet["org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.11.0"] = true
-	}
-	if needBootLoader {
-		rootSet["org.springframework.boot:spring-boot-loader-tools:"+proj.SpringBoot] = true
-	}
-	if needPgway {
-		rootSet["no.beint.pgway:core:"+proj.Pgway] = true
-		rootSet["org.postgresql:postgresql:42.7.15"] = true
-	}
-
-	roots := make([]string, 0, len(rootSet))
-	for r := range rootSet {
-		roots = append(roots, r)
-	}
-	sort.Strings(roots)
-	return roots, pluginCoords
-}
-
 // Build compiles the requested target modules (and their transitive dependencies) in parallel
 // using a critical-path max-heap priority queue scheduler.
 func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
@@ -195,13 +88,11 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 	}
 
 	resStart := time.Now()
-	roots, pluginCoords := CollectWorkspaceMavenRoots(proj)
-
-	artifacts, closures, err := maven.ResolveWithLockfile(proj.RootDir, roots, proj.BOMs, proj.Repositories, opts.RefreshLock)
+	deps, err := maven.ResolveWorkspace(proj.RootDir, WorkspaceRequest(proj), proj.Repositories, opts.Lock)
 	if err != nil {
-		return nil, fmt.Errorf("dependency resolution: %w", err)
+		return nil, fmt.Errorf("dependencies: %w", err)
 	}
-	if err := ApplyLocalOverrides(proj, artifacts, closures, opts); err != nil {
+	if err := ApplyLocalOverrides(proj, deps, opts); err != nil {
 		return nil, err
 	}
 	resolveMs := time.Since(resStart).Milliseconds()
@@ -210,7 +101,11 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 	sc := cache.LoadStatCache(proj.RootDir)
 	defer sc.Save()
 
-	pool := worker.NewPool(proj.Kotlin, proj.Repositories, opts.Jobs)
+	compilerCp, err := CompilerClasspath(proj, deps)
+	if err != nil {
+		return nil, err
+	}
+	pool := worker.NewPool(compilerCp, opts.Jobs)
 	defer pool.Close()
 
 	// Build DAG dependencies within targetOrder (ProjectDeps + RuntimeProjectDeps + generator.DependsOnModules)
@@ -284,7 +179,7 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 				if abort {
 					res = &ModuleResult{ID: item.id, Status: "skipped"}
 				} else {
-					res = buildSingleModule(proj, proj.Modules[item.id], results, &mu, artifacts, closures, pluginCoords, store, sc, pool, opts)
+					res = buildSingleModule(proj, proj.Modules[item.id], results, &mu, deps, store, sc, pool, opts)
 				}
 
 				mu.Lock()
@@ -315,7 +210,7 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 				continue
 			}
 			if opts.PackageBoot && m.Type == "spring-boot" {
-				bootJar, err := packageSpringBootApp(proj, m, results, &mu, artifacts, closures, store, pool, opts.NoCache)
+				bootJar, err := packageSpringBootApp(proj, m, results, &mu, deps, store, pool, opts.NoCache)
 				if err != nil {
 					results[id].Status = "failed"
 					results[id].Error = err.Error()
@@ -325,7 +220,7 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 				}
 			}
 			if opts.PackageDist {
-				distDir, err := packageLayeredDistApp(proj, m, results, &mu, artifacts, closures, store, pool, opts.NoCache)
+				distDir, err := packageLayeredDistApp(proj, m, results, &mu, deps, store, pool, opts.NoCache)
 				if err != nil {
 					results[id].Status = "failed"
 					results[id].Error = err.Error()
@@ -335,7 +230,7 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 				}
 			}
 			if opts.WriteDevLaunch && !opts.PackageBoot && !opts.PackageDist {
-				dlDir, err := prepareDevLaunch(proj, m, results, &mu, artifacts, closures, store, pool, opts.NoCache)
+				dlDir, err := prepareDevLaunch(proj, m, results, &mu, deps, store, pool, opts.NoCache)
 				if err != nil {
 					results[id].Status = "failed"
 					results[id].Error = err.Error()
@@ -355,8 +250,7 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 		ResolveMs:   resolveMs,
 		Modules:     results,
 		ModuleOrder: targetOrder,
-		Artifacts:   artifacts,
-		Closures:    closures,
+		Deps:        deps,
 	}
 	for _, r := range results {
 		switch r.Status {
@@ -473,9 +367,7 @@ func buildSingleModule(
 	m *config.Module,
 	results map[string]*ModuleResult,
 	mu *sync.Mutex,
-	artifacts map[string]*maven.ResolvedArtifact,
-	closures map[string][]string,
-	pluginCoords map[string]string,
+	deps *maven.Resolution,
 	store *cache.Store,
 	sc *cache.StatCache,
 	pool *worker.Pool,
@@ -493,19 +385,22 @@ func buildSingleModule(
 	}
 
 	// Step A: Vev SQL codegen
-	vevKtDir, vevManifest, err := RunModuleVev(proj, m, artifacts, closures, store, sc, pool, opts.NoCache)
+	vevKtDir, vevManifest, err := RunModuleVev(proj, m, deps, store, sc, pool, opts.NoCache)
 	if err != nil {
 		return failMod(err.Error(), nil)
 	}
 
 	// Step B: Module [[generators]] (quiz-data, graphql, java-exec, exec)
-	genKtDirs, genJavaDirs, genResDirs, err := generators.RunAll(proj, m, artifacts, closures, store, sc, pool, opts.NoCache)
+	genKtDirs, genJavaDirs, genResDirs, err := generators.RunAll(proj, m, deps, store, sc, pool, opts.NoCache)
 	if err != nil {
 		return failMod(err.Error(), nil)
 	}
 
 	// Compute compile classpath (Maven + upstream project JARs + upstream ABI hashes)
-	cpJars, projectDepJars, abiInputs, mavenHashes := ComputeClasspath(proj, m, results, mu, artifacts, closures, "compile")
+	cpJars, projectDepJars, abiInputs, mavenKey, err := ComputeClasspath(proj, m, results, mu, deps, "compile")
+	if err != nil {
+		return failMod(err.Error(), nil)
+	}
 
 	// Collect source roots for KSP2 + Kotlin/Java compilation
 	var ktSrcDirs, javaSrcDirs []string
@@ -526,7 +421,7 @@ func buildSingleModule(
 	// Step C: KSP2 (Thim + Riss + generic [ksp])
 	kspOut, kspDiags, err := RunModuleKSP(
 		proj, m, ktSrcDirs, javaSrcDirs, cpJars, projectDepJars,
-		abiInputs, mavenHashes, artifacts, closures, store, sc, pool, opts.NoCache,
+		abiInputs, mavenKey, deps, store, sc, pool, opts.NoCache,
 	)
 	if err != nil {
 		return failMod(err.Error(), kspDiags)
@@ -588,37 +483,10 @@ func buildSingleModule(
 		}
 	}
 
-	// Build Kotlin plugin args (-Xplugin + -P presets)
-	ktArgs := append([]string{}, m.KotlinArgs...)
-	for _, p := range m.Plugins {
-		if coord, ok := pluginCoords[p]; ok {
-			if c, err := maven.ParseCoord(coord); err == nil {
-				if art, ok := artifacts[c.GA()]; ok && art.Path != "" {
-					ktArgs = append(ktArgs, "-Xplugin="+art.Path)
-					mavenHashes[coord] = art.SHA256
-					if strings.EqualFold(p, "spring") || strings.EqualFold(p, "kotlin-spring") {
-						ktArgs = append(ktArgs, "-P", "plugin:org.jetbrains.kotlin.allopen:preset=spring")
-					}
-				}
-			}
-		}
+	compiler, err := ModuleCompilerInputs(proj, m, deps)
+	if err != nil {
+		return failMod(err.Error(), nil)
 	}
-
-	// Collect javac annotation processors classpath
-	var procCp []string
-	var procHashParts []string
-	seenProc := make(map[string]bool)
-	for _, ap := range m.AnnotationProcessors {
-		for _, ga := range closures[ap] {
-			if art, ok := artifacts[ga]; ok && art.Path != "" && !seenProc[art.Path] {
-				seenProc[art.Path] = true
-				procCp = append(procCp, art.Path)
-				procHashParts = append(procHashParts, ga+"="+art.SHA256)
-			}
-		}
-	}
-	sort.Strings(procCp)
-	sort.Strings(procHashParts)
 
 	// Resource exclusions (include Thim template/i18n exclusions automatically!)
 	resExcludes := append([]string{}, m.ResourceExcludes...)
@@ -637,13 +505,13 @@ func buildSingleModule(
 		"kotlin":       proj.Kotlin,
 		"jvm":          config.JVMTarget,
 		"main":         m.Main,
-		"kotlin_args":  strings.Join(ktArgs, "|"),
+		"kotlin_args":  strings.Join(m.KotlinArgs, "|"),
 		"javac_args":   strings.Join(m.JavacArgs, "|"),
-		"plugins":      strings.Join(m.Plugins, "|"),
-		"ap_cp":        strings.Join(procHashParts, ";"),
+		"plugins":      compiler.PluginKey,
+		"ap_cp":        compiler.ProcessorKey,
 		"res_excludes": strings.Join(resExcludes, "|"),
 		"abi_inputs":   abiInputs,
-		"maven_deps":   mavenHashesString(mavenHashes),
+		"maven_deps":   mavenKey,
 	}
 
 	allFiles := make([]string, 0, len(ktFiles)+len(javaFiles)+len(resFiles))
@@ -682,11 +550,11 @@ func buildSingleModule(
 			KtFiles:            ktFiles,
 			JavaFiles:          javaFiles,
 			Classpath:          cpJars,
-			ProcessorClasspath: procCp,
-			KotlinArgs:         ktArgs,
+			ProcessorClasspath: compiler.ProcessorCp,
+			KotlinArgs:         compiler.KotlinArgs,
 			JavacArgs:          m.JavacArgs,
 			OutDir:             classesDir,
-			ModuleName:         safeName(m.ID),
+			ModuleName:         KotlinModuleName(proj, m),
 		})
 		if err != nil {
 			return failMod(err.Error(), nil)
@@ -769,8 +637,7 @@ func packageSpringBootApp(
 	m *config.Module,
 	results map[string]*ModuleResult,
 	mu *sync.Mutex,
-	artifacts map[string]*maven.ResolvedArtifact,
-	closures map[string][]string,
+	deps *maven.Resolution,
 	store *cache.Store,
 	pool *worker.Pool,
 	noCache bool,
@@ -783,21 +650,26 @@ func packageSpringBootApp(
 		return "", fmt.Errorf("spring-boot app %s has no main class configured", m.ID)
 	}
 
-	loaderToolsJar := ""
-	if art, ok := artifacts["org.springframework.boot:spring-boot-loader-tools"]; ok {
-		loaderToolsJar = art.Path
+	loaderTools, err := deps.ToolClasspath(bootLoaderTool(proj)...)
+	if err != nil {
+		return "", err
 	}
-	if loaderToolsJar == "" {
-		return "", fmt.Errorf("spring-boot-loader-tools:%s not resolved", proj.SpringBoot)
-	}
+	loaderToolsJar := loaderTools[0].Path
 
-	runtimeJars, projJars, runtimeKeys, _ := ComputeClasspath(proj, m, results, mu, artifacts, closures, "runtime")
+	runtimeJars, projJars, runtimeKeys, _, err := ComputeClasspath(proj, m, results, mu, deps, "runtime")
+	if err != nil {
+		return "", err
+	}
 
 	springIdxPath, _, err := ensureSpringIndex(proj, m, appRes, projJars, runtimeKeys, store, pool, noCache)
 	if err != nil {
 		return "", err
 	}
 
+	runtimeJars, err = withoutBuildOnlyJars(runtimeJars)
+	if err != nil {
+		return "", err
+	}
 	bootJarPath := filepath.Join(proj.RootDir, ".smie", "out", safeName(m.ID)+"-boot.jar")
 	if err := worker.PackageBootJar(
 		bootJarPath,
@@ -822,8 +694,7 @@ func packageLayeredDistApp(
 	m *config.Module,
 	results map[string]*ModuleResult,
 	mu *sync.Mutex,
-	artifacts map[string]*maven.ResolvedArtifact,
-	closures map[string][]string,
+	deps *maven.Resolution,
 	store *cache.Store,
 	pool *worker.Pool,
 	noCache bool,
@@ -836,7 +707,10 @@ func packageLayeredDistApp(
 		return "", fmt.Errorf("app %s has no main class configured", m.ID)
 	}
 
-	runtimeJars, projJars, runtimeKeys, mavenHashes := ComputeClasspath(proj, m, results, mu, artifacts, closures, "runtime")
+	runtimeJars, projJars, runtimeKeys, mavenKey, err := ComputeClasspath(proj, m, results, mu, deps, "runtime")
+	if err != nil {
+		return "", err
+	}
 	projSet := make(map[string]bool, len(projJars)+1)
 	projSet[appRes.JarPath] = true
 	for _, pj := range projJars {
@@ -847,6 +721,10 @@ func packageLayeredDistApp(
 		if !projSet[rj] {
 			externalJars = append(externalJars, rj)
 		}
+	}
+
+	if externalJars, err = withoutBuildOnlyJars(externalJars); err != nil {
+		return "", err
 	}
 
 	springIdxPath, springIdxKey, err := ensureSpringIndex(proj, m, appRes, projJars, runtimeKeys, store, pool, noCache)
@@ -863,7 +741,7 @@ func packageLayeredDistApp(
 		dh.Write([]byte("ver=" + proj.Version + "\n"))
 		dh.Write([]byte("sidx=" + springIdxKey + "\n"))
 		dh.Write([]byte("proj=" + runtimeKeys + "\n"))
-		dh.Write([]byte("mvn=" + mavenHashesString(mavenHashes) + "\n"))
+		dh.Write([]byte("mvn=" + mavenKey + "\n"))
 		distKey = hex.EncodeToString(dh.Sum(nil))
 	}
 
@@ -887,13 +765,28 @@ func packageLayeredDistApp(
 	return distDir, nil
 }
 
+// withoutBuildOnlyJars drops the JARs Spring Boot marks as not meant for packaging: starters, which are empty, and
+// annotation processors and development tools.
+func withoutBuildOnlyJars(jars []string) ([]string, error) {
+	var out []string
+	for _, j := range jars {
+		kind, err := worker.ManifestValue(j, "Spring-Boot-Jar-Type")
+		if err != nil {
+			return nil, err
+		}
+		if kind == "" {
+			out = append(out, j)
+		}
+	}
+	return out, nil
+}
+
 func prepareDevLaunch(
 	proj *config.Project,
 	m *config.Module,
 	results map[string]*ModuleResult,
 	mu *sync.Mutex,
-	artifacts map[string]*maven.ResolvedArtifact,
-	closures map[string][]string,
+	deps *maven.Resolution,
 	store *cache.Store,
 	pool *worker.Pool,
 	noCache bool,
@@ -905,7 +798,10 @@ func prepareDevLaunch(
 	if m.Main == "" {
 		return "", fmt.Errorf("app %s has no main class configured", m.ID)
 	}
-	runtimeJars, projJars, runtimeKeys, _ := ComputeClasspath(proj, m, results, mu, artifacts, closures, "runtime")
+	runtimeJars, projJars, runtimeKeys, _, err := ComputeClasspath(proj, m, results, mu, deps, "runtime")
+	if err != nil {
+		return "", err
+	}
 	springIdxPath, _, err := ensureSpringIndex(proj, m, appRes, projJars, runtimeKeys, store, pool, noCache)
 	if err != nil {
 		return "", err
@@ -970,46 +866,22 @@ func ComputeClasspath(
 	m *config.Module,
 	results map[string]*ModuleResult,
 	mu *sync.Mutex,
-	artifacts map[string]*maven.ResolvedArtifact,
-	closures map[string][]string,
+	deps *maven.Resolution,
 	mode string,
-) (jars []string, projectDepJars []string, depKeys string, mavenHashes map[string]string) {
+) (jars []string, projectDepJars []string, depKeys string, mavenKey string, err error) {
 	seenJars := make(map[string]bool)
-	mavenHashes = make(map[string]string)
+	var roots []string
 	var keyParts []string
 	isRuntime := mode == "runtime" || mode == "test"
 	isTest := mode == "test"
 
-	isExcluded := func(ga string) bool {
-		grp := ga
-		if idx := strings.IndexByte(ga, ':'); idx >= 0 {
-			grp = ga[:idx]
-		}
-		if m.Exclude[ga] || m.Exclude[grp] || m.Exclude[grp+":*"] {
-			return true
-		}
-		if isRuntime && (m.RuntimeExclude[ga] || m.RuntimeExclude[grp] || m.RuntimeExclude[grp+":*"]) {
-			return true
-		}
-		return false
+	exclude := sortedKeys(m.Exclude)
+	if isRuntime {
+		exclude = append(exclude, sortedKeys(m.RuntimeExclude)...)
 	}
+	addMavenRoot := func(coord string) { roots = append(roots, coord) }
 
-	addMavenRoot := func(coord string) {
-		for _, ga := range closures[coord] {
-			if isExcluded(ga) {
-				continue
-			}
-			if art, ok := artifacts[ga]; ok && art.Path != "" {
-				if !seenJars[art.Path] {
-					seenJars[art.Path] = true
-					jars = append(jars, art.Path)
-				}
-				mavenHashes[ga] = art.SHA256
-			}
-		}
-	}
-
-	addMavenRoot("org.jetbrains.kotlin:kotlin-stdlib:" + proj.Kotlin)
+	addMavenRoot(stdlib(proj))
 	for _, c := range m.MavenDeps {
 		addMavenRoot(c)
 	}
@@ -1096,32 +968,24 @@ func ComputeClasspath(
 
 	sort.Strings(keyParts)
 	sort.Strings(projectDepJars)
-	return jars, projectDepJars, strings.Join(keyParts, ";"), mavenHashes
-}
-
-func mavenHashesString(m map[string]string) string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
+	scope := maven.Compile
+	if isRuntime {
+		scope = maven.Runtime
 	}
-	sort.Strings(keys)
-	var sb strings.Builder
-	for _, k := range keys {
-		sb.WriteString(k)
-		sb.WriteByte('=')
-		sb.WriteString(m[k])
-		sb.WriteByte(';')
+	arts, err := deps.Classpath(roots, scope, exclude, isTest)
+	if err != nil {
+		return nil, nil, "", "", fmt.Errorf("module %s: %w", m.ID, err)
 	}
-	return sb.String()
+	return append(artifactPaths(arts), jars...), projectDepJars, strings.Join(keyParts, ";"), artifactsKey(arts), nil
 }
 
 func PluginArtifactCoord(name, kotlinVer string) (string, bool) {
-	switch strings.ToLower(name) {
-	case "spring", "allopen", "kotlin-spring", "kotlin-allopen":
+	switch name {
+	case "spring":
 		return "org.jetbrains.kotlin:kotlin-allopen-compiler-plugin-embeddable:" + kotlinVer, true
-	case "noarg", "jpa", "kotlin-noarg":
+	case "noarg":
 		return "org.jetbrains.kotlin:kotlin-noarg-compiler-plugin-embeddable:" + kotlinVer, true
-	case "serialization", "kotlinx-serialization":
+	case "serialization":
 		return "org.jetbrains.kotlin:kotlin-serialization-compiler-plugin-embeddable:" + kotlinVer, true
 	default:
 		if strings.Contains(name, ":") {
@@ -1130,6 +994,8 @@ func PluginArtifactCoord(name, kotlinVer string) (string, bool) {
 		return "", false
 	}
 }
+
+func errorf(format string, args ...any) error { return fmt.Errorf(format, args...) }
 
 func safeName(id string) string {
 	return strings.ReplaceAll(id, ":", "__")

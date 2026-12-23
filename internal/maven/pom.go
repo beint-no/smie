@@ -26,37 +26,52 @@ func (c Coord) String() string {
 	return c.Group + ":" + c.Artifact + ":" + c.Version
 }
 
+// ParseCoord parses "group:artifact" or "group:artifact:version". Classifiers are not accepted: nothing we depend
+// on needs one directly, and silently dropping it would put the wrong JAR on the classpath.
 func ParseCoord(s string) (Coord, error) {
 	parts := strings.Split(strings.TrimSpace(s), ":")
+	for _, p := range parts {
+		if p == "" || strings.ContainsAny(p, "/\\ @") {
+			return Coord{}, fmt.Errorf("invalid Maven coordinate %q", s)
+		}
+	}
 	switch len(parts) {
 	case 2:
 		return Coord{Group: parts[0], Artifact: parts[1]}, nil
 	case 3:
 		return Coord{Group: parts[0], Artifact: parts[1], Version: parts[2]}, nil
-	default:
-		// Handle group:artifact:version@ext or group:artifact:classifier:version
-		if len(parts) >= 3 {
-			return Coord{Group: parts[0], Artifact: parts[1], Version: parts[2]}, nil
-		}
-		return Coord{}, fmt.Errorf("invalid Maven coordinate %q", s)
 	}
+	return Coord{}, fmt.Errorf("invalid Maven coordinate %q (want group:artifact or group:artifact:version)", s)
 }
 
-func (c Coord) RepoPath(ext string) string {
-	groupPath := strings.ReplaceAll(c.Group, ".", "/")
-	return fmt.Sprintf("%s/%s/%s/%s-%s.%s", groupPath, c.Artifact, c.Version, c.Artifact, c.Version, ext)
+func (c Coord) fileName(classifier, ext string) string {
+	if classifier != "" {
+		classifier = "-" + classifier
+	}
+	return c.Artifact + "-" + c.Version + classifier + "." + ext
+}
+
+func (c Coord) dirPath() string {
+	return strings.ReplaceAll(c.Group, ".", "/") + "/" + c.Artifact + "/" + c.Version
 }
 
 type xmlPOM struct {
-	XMLName              xml.Name          `xml:"project"`
-	GroupID              string            `xml:"groupId"`
-	ArtifactID           string            `xml:"artifactId"`
-	Version              string            `xml:"version"`
-	Packaging            string            `xml:"packaging"`
-	Parent               *xmlParent        `xml:"parent"`
-	Properties           xmlProperties     `xml:"properties"`
-	DependencyManagement []xmlDependency   `xml:"dependencyManagement>dependencies>dependency"`
-	Dependencies         []xmlDependency   `xml:"dependencies>dependency"`
+	XMLName              xml.Name        `xml:"project"`
+	GroupID              string          `xml:"groupId"`
+	ArtifactID           string          `xml:"artifactId"`
+	Version              string          `xml:"version"`
+	Packaging            string          `xml:"packaging"`
+	Parent               *xmlParent      `xml:"parent"`
+	Properties           xmlProperties   `xml:"properties"`
+	DependencyManagement []xmlDependency `xml:"dependencyManagement>dependencies>dependency"`
+	Dependencies         []xmlDependency `xml:"dependencies>dependency"`
+	Relocation           *xmlRelocation  `xml:"distributionManagement>relocation"`
+}
+
+type xmlRelocation struct {
+	GroupID    string `xml:"groupId"`
+	ArtifactID string `xml:"artifactId"`
+	Version    string `xml:"version"`
 }
 
 type xmlParent struct {
@@ -71,6 +86,7 @@ type xmlDependency struct {
 	Version    string         `xml:"version"`
 	Scope      string         `xml:"scope"`
 	Type       string         `xml:"type"`
+	Classifier string         `xml:"classifier"`
 	Optional   string         `xml:"optional"`
 	Exclusions []xmlExclusion `xml:"exclusions>exclusion"`
 }

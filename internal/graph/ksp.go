@@ -2,8 +2,6 @@ package graph
 
 import (
 	"bufio"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -31,9 +29,8 @@ func RunModuleKSP(
 	cpJars []string,
 	projectDepJars []string,
 	abiInputs string,
-	mavenHashes map[string]string,
-	artifacts map[string]*maven.ResolvedArtifact,
-	closures map[string][]string,
+	mavenKey string,
+	deps *maven.Resolution,
 	store *cache.Store,
 	sc *cache.StatCache,
 	pool *worker.Pool,
@@ -55,33 +52,14 @@ func RunModuleKSP(
 	cachesDir := filepath.Join(proj.RootDir, ".smie", "ksp-caches", safeMod)
 
 	// 1. Collect processor JARs & KSP2 runtime JARs
-	var procRoots []string
-	if hasThim {
-		procRoots = append(procRoots, "no.beint.thim:compiler:"+proj.Thim)
+	kspRuntimeCp, kspRuntimeHash, err := toolClasspath(deps, kspTool(proj))
+	if err != nil {
+		return nil, nil, err
 	}
-	if hasRiss {
-		procRoots = append(procRoots, "no.beint.riss:compiler:"+proj.Riss)
+	procCp, procHash, err := toolClasspath(deps, processorTool(proj, m))
+	if err != nil {
+		return nil, nil, err
 	}
-	if hasGeneric {
-		for _, p := range m.KSP.Processors {
-			if resolved, ok := proj.Dependencies[p]; ok {
-				procRoots = append(procRoots, resolved)
-			} else {
-				procRoots = append(procRoots, p)
-			}
-		}
-	}
-
-	kspRuntimeRoots := []string{
-		"com.google.devtools.ksp:symbol-processing-aa-embeddable:" + proj.KSP,
-		"com.google.devtools.ksp:symbol-processing-common-deps:" + proj.KSP,
-		"com.google.devtools.ksp:symbol-processing-api:" + proj.KSP,
-		"org.jetbrains.kotlin:kotlin-stdlib:" + proj.Kotlin,
-		"org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.11.0",
-	}
-
-	kspRuntimeCp, kspRuntimeHash := collectCpAndHash(kspRuntimeRoots, artifacts, closures)
-	procCp, procHash := collectCpAndHash(procRoots, artifacts, closures)
 
 	// 2. Build processor options + auxiliary inputs
 	procOpts := make(map[string]string)
@@ -239,13 +217,13 @@ func RunModuleKSP(
 
 	// Compute deterministic cache key
 	components := map[string]string{
-		"ksp":         "v1:" + proj.KSP + ":" + proj.Kotlin,
-		"module":      m.ID,
-		"runtime_cp":  kspRuntimeHash,
-		"proc_cp":     procHash,
-		"abi_inputs":  abiInputs,
-		"maven_deps":  mavenHashesString(mavenHashes),
-		"proc_opts":   stableOptsKey(procOpts),
+		"ksp":        "v1:" + proj.KSP + ":" + proj.Kotlin,
+		"module":     m.ID,
+		"runtime_cp": kspRuntimeHash,
+		"proc_cp":    procHash,
+		"abi_inputs": abiInputs,
+		"maven_deps": mavenKey,
+		"proc_opts":  stableOptsKey(procOpts),
 	}
 	for k, v := range extraInputHashes {
 		components["extra:"+k] = v
@@ -280,7 +258,7 @@ func RunModuleKSP(
 	resp, err := pool.RunKSP(worker.KSPRequest{
 		KSPRuntimeCp:      kspRuntimeCp,
 		ProcessorCp:       procCp,
-		ModuleName:        safeMod,
+		ModuleName:        KotlinModuleName(proj, m),
 		SourceRoots:       existingKtRoots,
 		JavaSourceRoots:   existingJavaRoots,
 		Libraries:         cpJars,
@@ -326,25 +304,6 @@ func syncRissSpec(proj *config.Project, safeMod, outRes string, hasRiss bool) {
 		}
 		return nil
 	})
-}
-
-func collectCpAndHash(roots []string, artifacts map[string]*maven.ResolvedArtifact, closures map[string][]string) ([]string, string) {
-	seen := make(map[string]bool)
-	var cp []string
-	var parts []string
-	for _, r := range roots {
-		for _, ga := range closures[r] {
-			if art, ok := artifacts[ga]; ok && art.Path != "" && !seen[art.Path] {
-				seen[art.Path] = true
-				cp = append(cp, art.Path)
-				parts = append(parts, ga+"="+art.SHA256)
-			}
-		}
-	}
-	sort.Strings(cp)
-	sort.Strings(parts)
-	h := sha256.Sum256([]byte(strings.Join(parts, ";")))
-	return cp, hex.EncodeToString(h[:])
 }
 
 func stableOptsKey(opts map[string]string) string {

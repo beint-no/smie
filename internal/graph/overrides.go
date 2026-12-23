@@ -24,8 +24,7 @@ import (
 //   - "no.beint.vev:runtime"    -> matches the exact group:artifact
 func ApplyLocalOverrides(
 	proj *config.Project,
-	artifacts map[string]*maven.ResolvedArtifact,
-	closures map[string][]string,
+	deps *maven.Resolution,
 	opts BuildOptions,
 ) error {
 	if len(proj.Overrides) == 0 {
@@ -76,7 +75,7 @@ func ApplyLocalOverrides(
 		var targetMods []string
 		seenMod := make(map[string]bool)
 
-		for ga := range artifacts {
+		for _, ga := range deps.Modules() {
 			parts := strings.SplitN(ga, ":", 2)
 			if len(parts) != 2 {
 				continue
@@ -119,10 +118,10 @@ func ApplyLocalOverrides(
 		sort.Strings(targetMods)
 
 		extRes, err := Build(extProj, BuildOptions{
-			Targets:     targetMods,
-			Jobs:        opts.Jobs,
-			NoCache:     opts.NoCache,
-			RefreshLock: opts.RefreshLock,
+			Targets: targetMods,
+			Jobs:    opts.Jobs,
+			NoCache: opts.NoCache,
+			Lock:    opts.Lock,
 		})
 		if err != nil {
 			return fmt.Errorf("build override %s: %w", ot.dir, err)
@@ -145,13 +144,7 @@ func ApplyLocalOverrides(
 			if err != nil {
 				return fmt.Errorf("hash override jar %s: %w", jarPath, err)
 			}
-			old := artifacts[ga]
-			artifacts[ga] = &maven.ResolvedArtifact{
-				Coord:  old.Coord,
-				Path:   jarPath,
-				SHA256: sha,
-				Deps:   old.Deps,
-			}
+			deps.Override(ga, jarPath, sha)
 		}
 	}
 	return nil

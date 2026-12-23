@@ -97,9 +97,8 @@ type CompileResponse = Response
 // Pool manages a connection to the shared stateless Unix-socket SmieWorker JVM
 // (or an ephemeral stdin/stdout SmieWorker when SMIE_NO_DAEMON=1).
 type Pool struct {
-	kotlinVersion string
-	repos         []string
-	jobs          int
+	compilerCp []string
+	jobs       int
 
 	mu      sync.Mutex
 	started bool
@@ -111,13 +110,9 @@ type Pool struct {
 	err     error
 }
 
-func NewPool(kotlinVersion string, repos []string, jobs int) *Pool {
-	return &Pool{
-		kotlinVersion: kotlinVersion,
-		repos:         repos,
-		jobs:          jobs,
-		pending:       make(map[string]chan Response),
-	}
+// NewPool returns a client for the worker that runs the Kotlin compiler found on compilerCp.
+func NewPool(compilerCp []string, jobs int) *Pool {
+	return &Pool{compilerCp: compilerCp, jobs: jobs, pending: make(map[string]chan Response)}
 }
 
 func (p *Pool) ensureStarted() error {
@@ -134,33 +129,19 @@ func (p *Pool) ensureStarted() error {
 		return err
 	}
 
-	res := maven.NewResolver(p.repos)
-	arts, _, err := res.ResolveAll([]string{"org.jetbrains.kotlin:kotlin-compiler-embeddable:" + p.kotlinVersion}, nil)
-	if err != nil {
-		p.err = fmt.Errorf("resolve kotlin-compiler-embeddable:%s: %w", p.kotlinVersion, err)
-		return p.err
-	}
-	var cpPaths []string
-	for _, a := range arts {
-		if a.Path != "" {
-			cpPaths = append(cpPaths, a.Path)
-		}
-	}
-	sort.Strings(cpPaths)
-
 	javaBin := FindJavaTool("java")
 	baseArgs := []string{
 		"-Xmx4g",
 		"-XX:+UseParallelGC",
 		"--sun-misc-unsafe-memory-access=allow",
-		"-Dsmie.compiler.cp=" + strings.Join(cpPaths, string(os.PathListSeparator)),
+		"-Dsmie.compiler.cp=" + strings.Join(p.compilerCp, string(os.PathListSeparator)),
 	}
 	if p.jobs > 0 {
 		baseArgs = append(baseArgs, "-Dsmie.jobs="+strconv.Itoa(p.jobs))
 	}
 
 	if os.Getenv("SMIE_NO_DAEMON") != "1" {
-		sockPath := SocketPath(p.kotlinVersion)
+		sockPath := SocketPath(strings.Join(p.compilerCp, ":"))
 		if conn, ok := connectOrStartSocketWorker(javaBin, baseArgs, workerDir, sockPath); ok {
 			p.conn = conn
 			p.stdin = conn

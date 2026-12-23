@@ -57,6 +57,8 @@ func Run(args []string) int {
 		return cmdTest(rest)
 	case "run", "r":
 		return cmdRun(rest)
+	case "lock":
+		return cmdLock(rest)
 	case "explain":
 		return cmdExplain(rest)
 	case "doctor":
@@ -135,6 +137,34 @@ Common flags (may appear before or after targets):
 `)
 }
 
+func cmdLock(args []string) int {
+	fs := flag.NewFlagSet("lock", flag.ContinueOnError)
+	refresh := fs.Bool("refresh", false, "resolve again even when smie.lock is up to date")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	proj, err := loadProject()
+	if err != nil {
+		return fail(false, err)
+	}
+	deps, err := maven.ResolveWorkspace(proj.RootDir, graph.WorkspaceRequest(proj), proj.Repositories, lockMode(*refresh, false))
+	if err != nil {
+		return fail(false, err)
+	}
+	fmt.Printf("smie.lock is up to date (%d modules)\n", len(deps.Nodes))
+	return 0
+}
+
+func lockMode(refresh, locked bool) maven.LockMode {
+	switch {
+	case refresh:
+		return maven.RefreshLock
+	case locked:
+		return maven.RequireLock
+	}
+	return maven.UpdateLock
+}
+
 func defaultJobs() int {
 	n := runtime.NumCPU()
 	if n < 2 {
@@ -190,7 +220,8 @@ func cmdBuild(args []string, forceBoot, forceDist, forceDevLaunch bool) int {
 	fs.IntVar(jobs, "jobs", defaultJobs(), "parallel jobs")
 	noCache := fs.Bool("no-cache", false, "bypass build cache")
 	noDaemon := fs.Bool("no-daemon", false, "disable shared stateless compiler worker")
-	refresh := fs.Bool("refresh", false, "refresh smie.lock")
+	refresh := fs.Bool("refresh", false, "resolve dependencies again")
+	locked := fs.Bool("locked", false, "fail if smie.lock is out of date")
 	boot := fs.Bool("boot", forceBoot, "package Spring Boot BootJar")
 	dist := fs.Bool("dist", forceDist, "assemble layered distribution (Docker/jlink-ready)")
 	devLaunch := fs.Bool("dev-launch", forceDevLaunch, "write dev-launch metadata")
@@ -234,7 +265,7 @@ func cmdBuild(args []string, forceBoot, forceDist, forceDevLaunch bool) int {
 		Targets:        targets,
 		Jobs:           *jobs,
 		NoCache:        *noCache,
-		RefreshLock:    *refresh,
+		Lock:           lockMode(*refresh, *locked),
 		PackageBoot:    *boot || forceBoot,
 		PackageDist:    *dist || forceDist,
 		WriteDevLaunch: *devLaunch || forceDevLaunch,
@@ -289,7 +320,8 @@ func cmdCheck(args []string) int {
 	jobs := fs.Int("j", defaultJobs(), "parallel jobs")
 	fs.IntVar(jobs, "jobs", defaultJobs(), "parallel jobs")
 	noCache := fs.Bool("no-cache", false, "bypass build and check caches")
-	refresh := fs.Bool("refresh", false, "refresh smie.lock")
+	refresh := fs.Bool("refresh", false, "resolve dependencies again")
+	locked := fs.Bool("locked", false, "fail if smie.lock is out of date")
 	var overrides stringSliceFlag
 	fs.Var(&overrides, "override", "local override group=../path")
 	if err := fs.Parse(args); err != nil {
@@ -305,10 +337,10 @@ func cmdCheck(args []string) int {
 	}
 
 	buildRes, err := graph.Build(proj, graph.BuildOptions{
-		Targets:     fs.Args(),
-		Jobs:        *jobs,
-		NoCache:     *noCache,
-		RefreshLock: *refresh,
+		Targets: fs.Args(),
+		Jobs:    *jobs,
+		NoCache: *noCache,
+		Lock:    lockMode(*refresh, *locked),
 	})
 	if err != nil {
 		return fail(*jsonOut, err)
@@ -362,7 +394,8 @@ func cmdTest(args []string) int {
 	fs.IntVar(jobs, "jobs", defaultJobs(), "parallel jobs")
 	noCache := fs.Bool("no-cache", false, "bypass cache")
 	noDaemon := fs.Bool("no-daemon", false, "disable shared stateless compiler worker")
-	refresh := fs.Bool("refresh", false, "refresh smie.lock")
+	refresh := fs.Bool("refresh", false, "resolve dependencies again")
+	locked := fs.Bool("locked", false, "fail if smie.lock is out of date")
 	filter := fs.String("filter", "", "test classname regex filter")
 	affected := fs.Bool("affected", false, "only test git-affected modules")
 	baseRef := fs.String("base", "HEAD", "git base ref for --affected")
@@ -401,11 +434,11 @@ func cmdTest(args []string) int {
 	}
 
 	suite, err := runner.RunTests(proj, runner.TestOptions{
-		Targets:     targets,
-		Filter:      *filter,
-		Jobs:        *jobs,
-		NoCache:     *noCache,
-		RefreshLock: *refresh,
+		Targets: targets,
+		Filter:  *filter,
+		Jobs:    *jobs,
+		NoCache: *noCache,
+		Lock:    lockMode(*refresh, *locked),
 	})
 	if err != nil {
 		return fail(*jsonOut, err)
@@ -623,25 +656,18 @@ func cmdDoctor(args []string) int {
 	if proj, err := loadProject(); err == nil {
 		kotlinVer = proj.Kotlin
 		add("workspace", true, fmt.Sprintf("%s (%d modules, kotlin=%s, overrides=%d)", proj.Name, len(proj.ModuleOrder), proj.Kotlin, len(proj.Overrides)))
-		if lf, lerr := maven.LoadLockfile(proj.RootDir); lerr == nil {
-			roots, _ := graph.CollectWorkspaceMavenRoots(proj)
-			wantHash := maven.ComputeInputHash(roots, proj.BOMs, proj.Repositories)
-			fresh := lf.InputHash == wantHash
-			detail := fmt.Sprintf("format v%d, %d artifacts, fresh=%v", lf.FormatVersion, len(lf.Artifacts), fresh)
-			if *verifyChecksums {
-				checked, mismatches, verr := maven.VerifyLockfileChecksums(proj.RootDir, proj.Repositories)
-				if verr != nil {
-					add("lockfile", false, verr.Error())
-				} else if len(mismatches) > 0 {
-					add("lockfile", false, fmt.Sprintf("%d checksum mismatch(es): %s", len(mismatches), strings.Join(mismatches, "; ")))
-				} else {
-					add("lockfile", fresh, fmt.Sprintf("%s, verified %d SHA-256 checksums", detail, checked))
-				}
-			} else {
-				add("lockfile", fresh, detail)
+		deps, err := maven.ResolveWorkspace(proj.RootDir, graph.WorkspaceRequest(proj), proj.Repositories, maven.RequireLock)
+		switch {
+		case err != nil:
+			add("lockfile", false, err.Error())
+		case *verifyChecksums:
+			checked, problems, err := maven.VerifyLock(proj.RootDir, proj.Repositories)
+			if err != nil {
+				problems = append(problems, err.Error())
 			}
-		} else {
-			add("lockfile", true, "no smie.lock yet (will be created on first build)")
+			add("lockfile", len(problems) == 0, strings.Join(append([]string{fmt.Sprintf("verified %d JARs", checked)}, problems...), "; "))
+		default:
+			add("lockfile", true, fmt.Sprintf("up to date, %d modules", len(deps.Nodes)))
 		}
 	}
 
@@ -763,7 +789,7 @@ func cmdPublish(args []string) int {
 			items = append(items, maven.PublishArtifact{Module: proj.Modules[id], JarPath: mr.JarPath})
 		}
 	}
-	published, err := maven.PublishLocal(proj, items, res.Artifacts)
+	published, err := maven.PublishLocal(proj, items, res.Deps)
 	if err != nil {
 		return fail(false, err)
 	}
@@ -804,7 +830,7 @@ func cmdBundle(args []string) int {
 	if dest == "" {
 		dest = filepath.Join(proj.RootDir, ".smie", fmt.Sprintf("bundle-%s-%s.zip", proj.Name, proj.Version))
 	}
-	if err := maven.CreateCentralBundle(proj, items, res.Artifacts, dest, *sign); err != nil {
+	if err := maven.CreateCentralBundle(proj, items, res.Deps, dest, *sign); err != nil {
 		return fail(false, err)
 	}
 	fmt.Printf("BUNDLE %s (%d module(s))\n", dest, len(items))

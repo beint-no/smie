@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/beint-no/smie/internal/cache"
@@ -21,8 +20,7 @@ import (
 func RunModuleVev(
 	proj *config.Project,
 	m *config.Module,
-	artifacts map[string]*maven.ResolvedArtifact,
-	closures map[string][]string,
+	deps *maven.Resolution,
 	store *cache.Store,
 	sc *cache.StatCache,
 	pool *worker.Pool,
@@ -66,23 +64,15 @@ func RunModuleVev(
 		return "", "", fmt.Errorf("hash queries %s: %w", queriesDir, err)
 	}
 
-	// Build Vev compiler classpath
-	vevCoord := "no.beint.vev:compiler:" + proj.Vev
-	var vevCp []string
-	var vevHashParts []string
-	for _, ga := range closures[vevCoord] {
-		if art, ok := artifacts[ga]; ok && art.Path != "" {
-			vevCp = append(vevCp, art.Path)
-			vevHashParts = append(vevHashParts, ga+"="+art.SHA256)
-		}
+	vevCp, vevKey, err := toolClasspath(deps, VevTool(proj))
+	if err != nil {
+		return "", "", err
 	}
-	sort.Strings(vevCp)
-	sort.Strings(vevHashParts)
 
 	kh := sha256.New()
 	kh.Write([]byte("vev:v1\n"))
 	kh.Write([]byte("pg=" + pgVer + "\n"))
-	kh.Write([]byte("vev=" + strings.Join(vevHashParts, ";") + "\n"))
+	kh.Write([]byte("vev=" + vevKey + "\n"))
 	kh.Write([]byte("mig=" + migHash + "\n"))
 	kh.Write([]byte("fix=" + fixHash + "\n"))
 	kh.Write([]byte("qry=" + qHash + "\n"))
