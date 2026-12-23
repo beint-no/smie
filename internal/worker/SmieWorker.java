@@ -180,6 +180,7 @@ public class SmieWorker {
                     List<Diag> diags = new ArrayList<>();
                     boolean ok;
                     String err = null;
+                    String dataJson = null;
 
                     switch (op) {
                         case "compile" -> ok = handleCompile(req, slotLocal, diags);
@@ -251,6 +252,10 @@ public class SmieWorker {
                             );
                             ok = err == null;
                         }
+                        case "analyze" -> {
+                            dataJson = SmieAnalyzer.analyze(req);
+                            ok = true;
+                        }
                         case "java_exec" -> ok = handleJavaExec(req, diags);
                         default -> {
                             ok = false;
@@ -258,7 +263,7 @@ public class SmieWorker {
                         }
                     }
 
-                    emitResponse(out, outLock, id, ok, diags, err);
+                    emitResponse(out, outLock, id, ok, diags, err, dataJson);
                 } catch (Throwable t) {
                     Throwable cause = t;
                     if (cause instanceof java.lang.reflect.InvocationTargetException ite && ite.getCause() != null) {
@@ -266,7 +271,7 @@ public class SmieWorker {
                     }
                     StringWriter sw = new StringWriter();
                     cause.printStackTrace(new PrintWriter(sw));
-                    emitResponse(out, outLock, id, false, Collections.emptyList(), cause.getMessage() != null ? cause.getMessage() + "\n" + sw : sw.toString());
+                    emitResponse(out, outLock, id, false, Collections.emptyList(), cause.getMessage() != null ? cause.getMessage() + "\n" + sw : sw.toString(), null);
                 } finally {
                     ACTIVE.decrementAndGet();
                 }
@@ -670,11 +675,14 @@ public class SmieWorker {
         }
     }
 
-    private static void emitResponse(PrintStream out, Object lock, String id, boolean ok, List<Diag> diags, String error) {
+    private static void emitResponse(PrintStream out, Object lock, String id, boolean ok, List<Diag> diags, String error, String dataJson) {
         StringBuilder sb = new StringBuilder();
         sb.append("{\"id\":\"").append(esc(id)).append("\",\"ok\":").append(ok);
         if (error != null) {
             sb.append(",\"error\":\"").append(esc(error)).append("\"");
+        }
+        if (dataJson != null) {
+            sb.append(",\"data\":").append(dataJson);
         }
         sb.append(",\"diagnostics\":[");
         for (int i = 0; i < diags.size(); i++) {

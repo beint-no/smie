@@ -11,6 +11,7 @@ logic. Each module has a `smie.toml` with its dependencies and little else.
 smie import-gradle      # create smie.toml files and list what could not be converted
 smie build              # compile and package
 smie check              # build, then run every check and every test
+smie analyze --rank     # static analysis over compiled bytecode and Kotlin sources (works on Smie and Gradle repos)
 smie test core          # tests of one module
 smie run web-app        # start an application with its [dev] settings
 smie dist               # layers for a container image in .smie/dist/<module>/
