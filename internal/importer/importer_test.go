@@ -39,6 +39,7 @@ val devEnvironment = mapOf(
     "KEY_PEM" to credentials.file("key.pem").asFile.readText(),
 )
 tasks.named<BootRun>("bootRun") {
+    environment("SPRING_PROFILES_ACTIVE", "dev")
     jvmArgs("-XX:+UseSerialGC", "-Xmx1g", "--enable-preview")
 }
 dependencies {
@@ -82,6 +83,9 @@ dependencies {
 		t.Errorf("jvm args = %s", got)
 	}
 	if app.Dev.Env["KEY_FILE"] != "$ROOT/dev-credentials/key.p12" || app.Dev.Env["KEY_PEM"] != "@$ROOT/dev-credentials/key.pem" {
+		t.Errorf("env = %v", app.Dev.Env)
+	}
+	if app.Dev.Env["SPRING_PROFILES_ACTIVE"] != "dev" {
 		t.Errorf("env = %v", app.Dev.Env)
 	}
 	if got := strings.Join(app.MavenDeps, " "); !strings.Contains(got, "org.jetbrains.kotlin:kotlin-reflect:") {

@@ -11,6 +11,7 @@ var (
 	reJVMArgs      = regexp.MustCompile(`(?s)jvmArgs\((.*?)\n?\s*\)`)
 	reDirVal       = regexp.MustCompile(`(?m)^\s*val\s+(\w+)(?:\s*:\s*\w+)?\s*=[^"\n]*(?:\.dir|file)\("([^"]+)"\)`)
 	reFileEnv      = regexp.MustCompile(`"(\w+)"\s+to\s+(\w+)\.file\("([^"]+)"\)\.asFile\.(absolutePath|readText\(\)|toURI\(\)\.toString\(\))`)
+	reEnv          = regexp.MustCompile(`environment\(\s*"(\w+)"\s*,\s*"([^"$]*)"\s*\)`)
 	reDevClasspath = regexp.MustCompile(`classpath\s*=\s*files\([^"\n]*\.dir\("([^"]+)"\)\)\s*\+\s*classpath`)
 )
 
@@ -68,6 +69,9 @@ func writeDevTable(sb *strings.Builder, text string, deps []string) {
 		dirs[m[1]] = m[2]
 	}
 	env := map[string]string{}
+	for _, m := range reEnv.FindAllStringSubmatch(run, -1) {
+		env[m[1]] = m[2]
+	}
 	for _, m := range reFileEnv.FindAllStringSubmatch(text, -1) {
 		dir, ok := dirs[m[2]]
 		if !ok {
