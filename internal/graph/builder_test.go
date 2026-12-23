@@ -138,6 +138,8 @@ modules = ["lib", "caller"]
 object Lib {
     const val MAGIC: Int = 10
     inline fun tag(x: String): String = "v1:$x"
+}
+object Plain {
     fun normal(x: Int): Int = x + 1
 }
 `)
@@ -145,7 +147,8 @@ object Lib {
 `)
 	writeFile(t, filepath.Join(tmp, "caller", "src", "main", "kotlin", "Caller.kt"), `package caller
 import abi.Lib
-fun run(): String = "${Lib.MAGIC}-${Lib.tag("ok")}-${Lib.normal(1)}"
+import abi.Plain
+fun run(): String = "${Lib.MAGIC}-${Lib.tag("ok")}-${Plain.normal(1)}"
 `)
 
 	proj, err := config.Load(tmp)
@@ -162,6 +165,8 @@ fun run(): String = "${Lib.MAGIC}-${Lib.tag("ok")}-${Lib.normal(1)}"
 object Lib {
     const val MAGIC: Int = 10
     inline fun tag(x: String): String = "v1:$x"
+}
+object Plain {
     fun normal(x: Int): Int = x + 999
 }
 `)
@@ -175,6 +180,8 @@ object Lib {
 object Lib {
     const val MAGIC: Int = 42
     inline fun tag(x: String): String = "v1:$x"
+}
+object Plain {
     fun normal(x: Int): Int = x + 999
 }
 `)
@@ -188,6 +195,8 @@ object Lib {
 object Lib {
     const val MAGIC: Int = 42
     inline fun tag(x: String): String = "v2:$x"
+}
+object Plain {
     fun normal(x: Int): Int = x + 999
 }
 `)
@@ -211,7 +220,7 @@ unknown_typo_key = "oops"
 		t.Fatalf("expected unknown_typo_key error, got: %v", err)
 	}
 
-	// 2. Valid workspace produces portable v2 smie.lock with NO absolute machine paths
+	// 2. Valid workspace produces portable smie.lock with NO absolute machine paths
 	writeFile(t, filepath.Join(tmp, "smie.toml"), `[workspace]
 name = "lock-ws"
 kotlin = "2.5.20-Beta1"
@@ -235,8 +244,8 @@ modules = ["a", "b"]
 		t.Fatalf("missing smie.lock: %v", err)
 	}
 	lockText := string(lockBytes)
-	if !strings.Contains(lockText, "format_version = 2") {
-		t.Fatalf("expected format_version = 2 in smie.lock:\n%s", lockText)
+	if !strings.Contains(lockText, "format_version = 3") {
+		t.Fatalf("expected format_version = 3 in smie.lock:\n%s", lockText)
 	}
 	if strings.Contains(lockText, "path = ") || strings.Contains(lockText, tmp) {
 		t.Fatalf("smie.lock must NOT contain machine-local absolute paths:\n%s", lockText)
