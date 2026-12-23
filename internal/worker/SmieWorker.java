@@ -82,12 +82,11 @@ public class SmieWorker {
         String socketPath = System.getProperty("smie.socket", "");
         if (!socketPath.isEmpty()) {
             serveUnixSocket(socketPath, pool, slotLocal);
-            pool.shutdown();
-            return;
+            System.exit(0);
         }
         BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         handleStream(reader, System.out, pool, slotLocal);
-        pool.shutdown();
+        System.exit(0); // the Kotlin compiler leaves threads behind that would keep this process alive
     }
 
     private static void serveUnixSocket(String socketPath, ExecutorService pool, ThreadLocal<CompilerSlot> slotLocal) throws Exception {
