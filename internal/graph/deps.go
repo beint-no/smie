@@ -90,6 +90,7 @@ func WorkspaceRequest(proj *config.Project) maven.Request {
 			req.Main = append(req.Main, list...)
 		}
 		req.Test = append(append(req.Test, m.TestMavenDeps...), m.TestRuntimeOnlyMaven...)
+		req.Test = append(req.Test, m.DevMaven...) // like test dependencies, these never decide what ships
 		tool(m.AnnotationProcessors)
 		for _, p := range m.Plugins {
 			if coord, ok := PluginArtifactCoord(p, proj.Kotlin); ok {

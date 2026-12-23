@@ -59,6 +59,7 @@ type WorkspaceConfig struct {
 	Pgway                *PgwayConfig      `toml:"pgway"`
 	KSP                  *KSPConfig        `toml:"ksp"`
 	SpringBoot           *SpringBootConfig `toml:"spring_boot"`
+	Dev                  *DevConfig        `toml:"dev"`
 	Generators           []GeneratorConfig `toml:"generators"`
 }
 
@@ -207,12 +208,20 @@ type KSPConfig struct {
 }
 
 type SpringBootConfig struct {
-	Enabled               bool              `toml:"enabled"`
-	Main                  string            `toml:"main"`
-	SpringComponentsIndex *bool             `toml:"spring_components_index"`
-	DevLaunchEnv          map[string]string `toml:"dev_launch_env"`
-	DevLaunchJVMArgs      []string          `toml:"dev_launch_jvm_args"`
-	RuntimeExcludes       []string          `toml:"runtime_excludes"`
+	Enabled               bool     `toml:"enabled"`
+	Main                  string   `toml:"main"`
+	SpringComponentsIndex *bool    `toml:"spring_components_index"`
+	RuntimeExcludes       []string `toml:"runtime_excludes"`
+}
+
+// DevConfig is what `smie run` and `smie dev-launch` add when they start an application from the worktree. Nothing in it
+// reaches a JAR or a distribution.
+type DevConfig struct {
+	Deps       []string          `toml:"deps"`
+	JVMArgs    []string          `toml:"jvm_args"`
+	Classpath  []string          `toml:"classpath"`   // directories that come first on the class path
+	WorkingDir string            `toml:"working_dir"` // default: the module directory
+	Env        map[string]string `toml:"env"`         // "$ROOT" is the workspace, "@path" is the content of a file
 }
 
 type GeneratorConfig struct {
@@ -268,6 +277,7 @@ type ModuleConfig struct {
 	Pgway                *PgwayConfig      `toml:"pgway"`
 	KSP                  *KSPConfig        `toml:"ksp"`
 	SpringBoot           *SpringBootConfig `toml:"spring_boot"`
+	Dev                  *DevConfig        `toml:"dev"`
 	Publish              *PublishConfig    `toml:"publish"`
 	Generators           []GeneratorConfig `toml:"generators"`
 	Checks               []CheckConfig     `toml:"checks"`
@@ -310,6 +320,8 @@ type Module struct {
 	Pgway                *PgwayConfig
 	KSP                  *KSPConfig
 	SpringBoot           *SpringBootConfig
+	Dev                  *DevConfig
+	DevMaven             []string
 	Publish              *PublishConfig
 	Generators           []GeneratorConfig
 	Checks               []CheckConfig
@@ -533,6 +545,7 @@ func Load(rootDir string) (*Project, error) {
 			Pgway:                ws.Pgway,
 			KSP:                  ws.KSP,
 			SpringBoot:           ws.SpringBoot,
+			Dev:                  ws.Dev,
 			Publish:              ws.Publish,
 			Generators:           ws.Generators,
 			Checks:               ws.Checks,
@@ -750,6 +763,7 @@ func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig, p
 		Pgway:            mc.Pgway,
 		KSP:              mc.KSP,
 		SpringBoot:       mc.SpringBoot,
+		Dev:              mc.Dev,
 		Publish:          mc.Publish,
 		Generators:       mc.Generators,
 		Checks:           mc.Checks,
@@ -854,6 +868,14 @@ func buildModule(id, dir, relDir string, mc ModuleConfig, ws *WorkspaceConfig, p
 	for _, d := range append(append([]string{}, ws.Defaults.TestRuntimeOnlyDeps...), mc.TestRuntimeOnlyDeps...) {
 		if err := classifyDep(d, nil, &m.TestRuntimeOnlyMaven); err != nil {
 			return nil, err
+		}
+	}
+
+	if m.Dev != nil {
+		for _, d := range m.Dev.Deps {
+			if err := classifyDep(d, nil, &m.DevMaven); err != nil {
+				return nil, err
+			}
 		}
 	}
 

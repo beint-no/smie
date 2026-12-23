@@ -860,6 +860,21 @@ func prepareDevLaunch(
 	if err != nil {
 		return nil, err
 	}
+	if len(m.DevMaven) > 0 {
+		shipped := map[string]bool{}
+		for _, j := range runtimeJars {
+			shipped[artifactDir(j)] = true
+		}
+		arts, err := deps.Classpath(m.DevMaven, maven.Runtime, sortedKeys(m.Exclude), true)
+		if err != nil {
+			return nil, fmt.Errorf("module %s: dev dependencies: %w", m.ID, err)
+		}
+		for _, p := range artifactPaths(arts) {
+			if !shipped[artifactDir(p)] {
+				runtimeJars = append(runtimeJars, p)
+			}
+		}
+	}
 	return writeDevLaunch(proj, m, appRes.JarPath, springIdxPath, runtimeJars)
 }
 
@@ -887,18 +902,51 @@ func (l *Launch) Exec(args []string) error {
 	return syscall.Exec(l.Java, append([]string{l.Java, "@" + l.argsFile()}, args...), env)
 }
 
+// artifactDir identifies a library regardless of its version: <repo>/<group>/<artifact>.
+func artifactDir(jar string) string { return filepath.Dir(filepath.Dir(jar)) }
+
 func writeDevLaunch(proj *config.Project, m *config.Module, appJar, springIdxPath string, runtimeJars []string) (*Launch, error) {
 	jdk, err := worker.FindJDK()
 	if err != nil {
 		return nil, err
 	}
+	dev := m.Dev
+	if dev == nil {
+		dev = &config.DevConfig{}
+	}
 	launch := &Launch{
 		Dir:         filepath.Join(proj.RootDir, ".smie", "dev-launch", safeName(m.ID)),
 		Java:        jdk.Tool("java"),
 		Environment: map[string]string{},
-		Directory:   proj.RootDir,
+		Directory:   m.Dir,
 	}
+	expand := func(s string) string { return strings.ReplaceAll(s, "$ROOT", proj.RootDir) }
+	if dev.WorkingDir != "" {
+		launch.Directory = filepath.Clean(expand(dev.WorkingDir))
+	}
+	if m.Type == "spring-boot" {
+		launch.Environment["SPRING_PROFILES_ACTIVE"] = "dev"
+	}
+	for k, v := range dev.Env {
+		v = expand(v)
+		if path, ok := strings.CutPrefix(v, "@"); ok {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return nil, fmt.Errorf("module %s: dev.env.%s: %w", m.ID, k, err)
+			}
+			v = string(b)
+		}
+		launch.Environment[k] = v
+	}
+
 	var cp []string
+	for _, dir := range dev.Classpath {
+		dir = filepath.Clean(expand(dir))
+		if _, err := os.Stat(dir); err != nil {
+			return nil, fmt.Errorf("module %s: dev.classpath: %w", m.ID, err)
+		}
+		cp = append(cp, dir)
+	}
 	if springIdxPath != "" {
 		cp = append(cp, filepath.Dir(filepath.Dir(springIdxPath)))
 	}
@@ -915,16 +963,7 @@ func writeDevLaunch(proj *config.Project, m *config.Module, appJar, springIdxPat
 			cp = append(cp, j)
 		}
 	}
-	args := []string{"--enable-preview", "--enable-native-access=ALL-UNNAMED", "--illegal-native-access=deny"}
-	if m.Type == "spring-boot" {
-		launch.Environment["SPRING_PROFILES_ACTIVE"] = "dev"
-	}
-	if m.SpringBoot != nil {
-		args = append(args, m.SpringBoot.DevLaunchJVMArgs...)
-		for k, v := range m.SpringBoot.DevLaunchEnv {
-			launch.Environment[k] = v
-		}
-	}
+	args := append([]string{"--enable-preview", "--enable-native-access=ALL-UNNAMED", "--illegal-native-access=deny"}, dev.JVMArgs...)
 	args = append(args, "-cp", strings.Join(cp, string(os.PathListSeparator)), m.Main)
 	var lines strings.Builder
 	for _, a := range args {

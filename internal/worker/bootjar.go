@@ -33,7 +33,7 @@ func PackageBootJar(
 	if err != nil {
 		return err
 	}
-	zw := zip.NewWriter(f)
+	zw := newJarWriter(f)
 	fixedTime := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	seen := make(map[string]bool)
 
@@ -303,7 +303,7 @@ func PackageLayeredDist(
 	if err != nil {
 		return err
 	}
-	zw := zip.NewWriter(f)
+	zw := newJarWriter(f)
 	fixedTime := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	seen := make(map[string]bool)
 
@@ -410,7 +410,7 @@ func writeWrappedManifestHeader(sb *strings.Builder, name, value string) {
 	sb.WriteString("\r\n")
 }
 
-func embedSpringBootLoader(zw *zip.Writer, loaderToolsJar string, seen map[string]bool, fixedTime time.Time) error {
+func embedSpringBootLoader(zw *jarWriter, loaderToolsJar string, seen map[string]bool, fixedTime time.Time) error {
 	outer, err := zip.OpenReader(loaderToolsJar)
 	if err != nil {
 		return fmt.Errorf("open spring-boot-loader-tools jar: %w", err)

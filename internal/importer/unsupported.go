@@ -27,7 +27,7 @@ var knownPlugins = map[string]bool{
 // Task configuration the importer reads, or that only wires Gradle's own tasks together.
 var knownTasks = []string{
 	"generateVev", "verifyVevTableUsage", "verifyVevCallGraph", "verifyVevUsage", "generateGraphql", "compileMcpCatalog",
-	"VerifyAgentsApiLinks", "verifyAgentsApiLinks", "printReleaseVersion", "useJUnitPlatform",
+	"VerifyAgentsApiLinks", "verifyAgentsApiLinks", "bootRun", "writeDevLaunch", "printReleaseVersion", "useJUnitPlatform",
 }
 
 // unsupported lists what a build file asks for that the generated smie.toml does not do. Without this list a migration
@@ -88,7 +88,7 @@ func unsupported(file, text string) []string {
 				continue
 			}
 			switch {
-			case m[1] == "exclude", m[1] == "because", rePlatformDep.MatchString(line) && !strings.Contains(line, "$"):
+			case m[1] == "exclude", m[1] == "because", strings.Contains(line, "SpringBootPlugin.BOM_COORDINATES"), rePlatformDep.MatchString(line) && !strings.Contains(line, "$"):
 			case strings.Contains(line, "$"):
 				add("dependency with a computed name: %s", line)
 			case reProjDep.MatchString(line), reLibDep.MatchString(line), reStrDep.MatchString(line), reAddDep.MatchString(line):

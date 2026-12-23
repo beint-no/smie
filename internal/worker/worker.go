@@ -432,7 +432,7 @@ func PackageJar(outJar, classesDir string, resourceDirs []string, resourceExclud
 	if err != nil {
 		return err
 	}
-	zw := zip.NewWriter(f)
+	zw := newJarWriter(f)
 
 	seen := make(map[string]bool)
 	fixedTime := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
