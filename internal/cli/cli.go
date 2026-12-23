@@ -1022,11 +1022,17 @@ func cmdImportGradle(args []string) int {
 	if fs.NArg() > 0 {
 		dir = fs.Arg(0)
 	}
-	count, err := importer.ImportGradle(dir, *force)
+	count, skipped, err := importer.ImportGradle(dir, *force)
 	if err != nil {
 		return fail(false, err)
 	}
 	fmt.Printf("Generated %d smie.toml file(s)\n", count)
+	if len(skipped) > 0 {
+		fmt.Printf("\nNot converted (%d). Check that nothing here is needed before removing Gradle:\n", len(skipped))
+		for _, s := range skipped {
+			fmt.Println("  " + s)
+		}
+	}
 	return 0
 }
 
