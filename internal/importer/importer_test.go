@@ -1,6 +1,7 @@
 package importer
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -120,6 +121,38 @@ func TestPathInModuleOrWorkspace(t *testing.T) {
 		}
 		if got != filepath.Join(root, want) {
 			t.Errorf("Path(%s) = %s, want %s", in, got, want)
+		}
+	}
+}
+
+func TestImportKeepsVevVerificationSettings(t *testing.T) {
+	dir := t.TempDir()
+	testkit.Write(t, dir, map[string]string{
+		"settings.gradle.kts": "rootProject.name = \"shop\"\ninclude(\"app\")\n",
+		"build.gradle.kts":    "allprojects { group = \"com.example\" }\n",
+		"app/build.gradle.kts": `plugins { id("no.beint.vev") }
+tasks.named<no.beint.vev.gradle.VerifyCallGraph>("verifyVevCallGraph") {
+    packagePrefixes.set(setOf("com.example"))
+    tenantBinders.set(setOf("com.example.Tenant.with"))
+    brandNew.set(true)
+}
+`,
+	})
+	_, skipped, err := ImportGradle(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(skipped, "\n"); !strings.Contains(got, "verifyVevCallGraph setting brandNew") || strings.Contains(got, "packagePrefixes") {
+		t.Errorf("report: %s", got)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "app", "smie.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(raw)
+	for _, want := range []string{"call_graph_packages = [\n  \"com.example\",", "tenant_binders = [\n  \"com.example.Tenant.with\","} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %s in\n%s", want, got)
 		}
 	}
 }

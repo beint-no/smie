@@ -623,20 +623,30 @@ func (r *Resolver) ensureFile(c Coord, file string) (string, string, error) {
 	var lastErr error
 	for _, repo := range r.Repos {
 		url := strings.TrimRight(repo, "/") + "/" + c.dirPath() + "/" + file
-		for attempt := range 8 {
-			r.waitForPause()
-			sum, retry, err := r.fetch(url, dst, attempt)
-			if err == nil {
-				return dst, sum, nil
-			}
-			lastErr = err
-			if !retry {
-				break
-			}
-			time.Sleep(min(time.Duration(250<<attempt)*time.Millisecond, 8*time.Second))
+		sum, err := r.fetchRetrying(url, dst)
+		if err == nil {
+			return dst, sum, nil
 		}
+		lastErr = err
 	}
 	return "", "", fmt.Errorf("%s: %w", c, lastErr)
+}
+
+func (r *Resolver) fetchRetrying(url, dst string) (string, error) {
+	var lastErr error
+	for attempt := range 8 {
+		r.waitForPause()
+		sum, retry, err := r.fetch(url, dst, attempt)
+		if err == nil {
+			return sum, nil
+		}
+		lastErr = err
+		if !retry {
+			break
+		}
+		time.Sleep(min(time.Duration(250<<attempt)*time.Millisecond, 8*time.Second))
+	}
+	return "", lastErr
 }
 
 // copyFromGradle copies a file from Gradle's cache, where each file sits in a directory named after its SHA-1.

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -18,16 +19,18 @@ import (
 	"github.com/beint-no/smie/internal/checks"
 	"github.com/beint-no/smie/internal/config"
 	"github.com/beint-no/smie/internal/graph"
+	"github.com/beint-no/smie/internal/ide"
 	"github.com/beint-no/smie/internal/importer"
 	"github.com/beint-no/smie/internal/maven"
 	"github.com/beint-no/smie/internal/pgcluster"
+	"github.com/beint-no/smie/internal/publish"
 	"github.com/beint-no/smie/internal/runner"
 	"github.com/beint-no/smie/internal/worker"
 )
 
 // Version is set by the release build, which also sets released.
 var (
-	Version  = "2.1.1"
+	Version  = "2.2.0"
 	released = ""
 )
 
@@ -74,15 +77,19 @@ func Run(args []string) int {
 	case "cache":
 		return cmdCache(rest)
 	case "publish":
-		return cmdPublish(rest)
+		return cmdPublish("publish", rest)
 	case "bundle":
-		return cmdBundle(rest)
+		return cmdPublish("bundle", rest)
 	case "graph":
 		return cmdGraph(rest)
 	case "affected":
 		return cmdAffected(rest)
 	case "init":
 		return cmdInit(rest)
+	case "idea":
+		return cmdIdea(rest)
+	case "outdated":
+		return cmdOutdated(rest)
 	case "import-gradle":
 		return cmdImportGradle(rest)
 	case "clean":
@@ -114,7 +121,7 @@ Build:
   build, b        Compile modules and package JARs
   dist            Build the application as layers for a container image (.smie/dist/<module>/)
   boot-jar        Build one executable Spring Boot JAR
-  run, r          Build and start an application with its [dev] settings
+  run, r          Build and start an application with its [dev] settings (--main CLASS for another main class)
   dev-launch      Write the files another tool can start the application from (.smie/dev-launch/<module>/)
 
 Verify:
@@ -127,11 +134,13 @@ Verify:
 
 Dependencies:
   lock            Update smie.lock after changing dependencies (--refresh resolves everything again)
-  publish         Publish library modules to ~/.m2
-  bundle          Create an upload file for the Maven Central Portal (--out, --sign)
+  outdated        List newer versions of what smie.toml names
+  bundle          Check everything and pack the [publish] modules as a Maven repository (.smie/bundle/)
+  publish         Do the same, then sign and release on Maven Central (--local installs in ~/.m2 instead)
 
 Setup:
   init            Create smie.toml
+  idea            Write IntelliJ IDEA project files. Run it again after changing smie.toml
   import-gradle   Create smie.toml files from a Gradle build and list what could not be converted
   doctor          Check JDK 27, PostgreSQL 19, the worker, the cache and smie.lock
   cache           Show or shrink the shared cache (stats | gc)
@@ -165,6 +174,58 @@ func cmdLock(args []string) int {
 		return fail(false, err)
 	}
 	fmt.Printf("smie.lock is up to date (%d modules)\n", len(deps.Nodes))
+	return 0
+}
+
+func cmdOutdated(args []string) int {
+	fs := flag.NewFlagSet("outdated", flag.ContinueOnError)
+	jsonOut := fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "JSON output")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	proj, err := loadProject()
+	if err != nil {
+		return fail(*jsonOut, err)
+	}
+	updates, err := maven.NewResolver(proj.Repositories).Outdated(graph.NamedVersions(proj))
+	if err != nil {
+		return fail(*jsonOut, err)
+	}
+	if *jsonOut {
+		printJSON(map[string]any{"updates": updates})
+		return 0
+	}
+	for _, u := range updates {
+		fmt.Printf("%s %s -> %s\n", u.Module, u.Current, u.Latest)
+	}
+	if len(updates) == 0 {
+		fmt.Println("Everything in smie.toml is up to date")
+	}
+	return 0
+}
+
+func cmdIdea(args []string) int {
+	o := newOptions("idea")
+	if !o.parse(args) {
+		return 2
+	}
+	proj, _, unlock, err := o.open()
+	if err != nil {
+		return fail(*o.json, err)
+	}
+	defer unlock()
+	build, err := graph.Build(proj, graph.BuildOptions{Jobs: *o.jobs, NoCache: *o.noCache, Lock: lockMode(*o.refresh, *o.locked)})
+	if err != nil {
+		return fail(*o.json, err)
+	}
+	if !build.OK {
+		printBuild(build)
+		return 1
+	}
+	if err := ide.WriteIdea(proj, build); err != nil {
+		return fail(*o.json, err)
+	}
+	fmt.Printf("Wrote %s for %d modules\n", filepath.Join(proj.RootDir, ".idea"), len(proj.ModuleOrder))
 	return 0
 }
 
@@ -260,7 +321,7 @@ func (o *options) withAffected() *options {
 }
 
 func (o *options) parse(args []string) bool {
-	args = reorderFlags(args, map[string]bool{"j": true, "jobs": true, "base": true, "override": true, "filter": true})
+	args = reorderFlags(args, map[string]bool{"j": true, "jobs": true, "base": true, "override": true, "filter": true, "main": true})
 	if o.fs.Parse(args) != nil {
 		return false
 	}
@@ -451,12 +512,18 @@ func cmdCheck(args []string) int {
 		return fail(*o.json, err)
 	}
 	defer unlock()
+	_, code := checkWorkspace(o, proj, false)
+	return code
+}
+
+// checkWorkspace builds everything, runs every check and test, and prints the outcome.
+func checkWorkspace(o *options, proj *config.Project, scratch bool) (*graph.BuildResult, int) {
 	start := time.Now()
 	build, err := graph.Build(proj, graph.BuildOptions{
-		Jobs: *o.jobs, NoCache: *o.noCache, Lock: lockMode(*o.refresh, *o.locked), IncludeTest: true,
+		Jobs: *o.jobs, NoCache: *o.noCache, Lock: lockMode(*o.refresh, *o.locked), IncludeTest: true, Scratch: scratch,
 	})
 	if err != nil {
-		return fail(*o.json, err)
+		return nil, fail(*o.json, err)
 	}
 	defer cache.NewStore().AutoGC()
 	if !build.OK {
@@ -466,20 +533,20 @@ func cmdCheck(args []string) int {
 			printBuild(build)
 			fmt.Printf("smie check FAILED in %dms (the build failed, so no checks or tests ran)\n", build.DurationMs)
 		}
-		return 1
+		return nil, 1
 	}
 	chk, err := checks.RunAll(proj, build, *o.jobs, *o.noCache)
 	if err != nil {
-		return fail(*o.json, err)
+		return nil, fail(*o.json, err)
 	}
 	suite, err := runner.RunTests(proj, runner.TestOptions{Jobs: *o.jobs, NoCache: *o.noCache, Build: build})
 	if err != nil {
-		return fail(*o.json, err)
+		return nil, fail(*o.json, err)
 	}
 	word, code := status(chk.OK && suite.OK)
 	if *o.json {
 		printJSON(map[string]any{"ok": code == 0, "checks": chk, "tests": suite})
-		return code
+		return build, code
 	}
 	printBuild(build)
 	for _, r := range chk.Results {
@@ -490,7 +557,7 @@ func cmdCheck(args []string) int {
 	printTests(suite)
 	fmt.Printf("smie check %s in %dms (build: %dms, checks: %d passed, %d failed, tests: %d passed, %d failed, %d skipped)\n",
 		word, time.Since(start).Milliseconds(), build.DurationMs, chk.Passed, chk.Failed, suite.Passed, suite.Failed, suite.Skipped)
-	return code
+	return build, code
 }
 
 func cmdAnalyze(args []string) int {
@@ -653,8 +720,16 @@ func writeReportJSON(path string, report *analyzer.Report) error {
 func cmdTest(args []string) int {
 	o := newOptions("test").withAffected()
 	filter := o.fs.String("filter", "", "regular expression for test class names")
+	mainClass := o.fs.String("main", "", "run this main class from the test sources; its arguments follow --")
+	var mainArgs []string
+	if i := slices.Index(args, "--"); i >= 0 {
+		args, mainArgs = args[:i], args[i+1:]
+	}
 	if !o.parse(args) {
 		return 2
+	}
+	if *mainClass != "" && o.fs.NArg() != 1 {
+		return fail(*o.json, errors.New("--main needs exactly one module"))
 	}
 	proj, targets, unlock, err := o.open()
 	if err != nil {
@@ -665,7 +740,7 @@ func cmdTest(args []string) int {
 		return nothingAffected(*o.json)
 	}
 	suite, err := runner.RunTests(proj, runner.TestOptions{
-		Targets: targets, Filter: *filter, Jobs: *o.jobs, NoCache: *o.noCache, Lock: lockMode(*o.refresh, *o.locked),
+		Targets: targets, Filter: *filter, Main: *mainClass, Args: mainArgs, Jobs: *o.jobs, NoCache: *o.noCache, Lock: lockMode(*o.refresh, *o.locked),
 	})
 	if err != nil {
 		return fail(*o.json, err)
@@ -674,6 +749,9 @@ func cmdTest(args []string) int {
 		return fail(*o.json, fmt.Errorf("no test class matches %q", *filter))
 	}
 	word, code := status(suite.OK)
+	if *mainClass != "" && suite.OK {
+		return 0
+	}
 	if *o.json {
 		printJSON(suite)
 		return code
@@ -966,95 +1044,125 @@ func cmdCache(args []string) int {
 	return 2
 }
 
-func cmdPublish(args []string) int {
-	args = reorderFlags(args, map[string]bool{"j": true, "jobs": true})
-	fs := flag.NewFlagSet("publish", flag.ContinueOnError)
-	local := fs.Bool("local", true, "publish to ~/.m2/repository and ~/.smie/repo")
-	jobs := fs.Int("j", defaultJobs(), "parallel jobs")
-	if err := fs.Parse(args); err != nil {
+// cmdPublish covers publish and bundle. Both check the whole workspace first, because a release cannot be replaced.
+func cmdPublish(command string, args []string) int {
+	o := newOptions(command)
+	local := false
+	if command == "publish" {
+		o.fs.BoolVar(&local, "local", false, "install in ~/.m2/repository instead, without checks")
+	}
+	if !o.parse(args) {
 		return 2
 	}
-	if !*local {
-		fmt.Fprintln(os.Stderr, "use `smie bundle --sign` for Maven Central upload bundles")
-		return 2
+	if o.fs.NArg() > 0 {
+		return fail(false, fmt.Errorf("the modules to publish are listed under [publish] in smie.toml"))
 	}
-	proj, unlock, err := openWorkspace()
+	release := command == "publish" && !local
+	var creds publish.Credentials
+	var key *publish.Key
+	if release {
+		var err error
+		if creds, err = publish.CredentialsFromEnv(); err != nil {
+			return fail(false, err)
+		}
+		if key, err = publish.NewKey(creds.Key, creds.KeyPassword); err != nil {
+			return fail(false, err)
+		}
+		defer key.Close()
+	}
+	proj, _, unlock, err := o.open()
 	if err != nil {
 		return fail(false, err)
 	}
 	defer unlock()
-	res, err := graph.Build(proj, graph.BuildOptions{Targets: fs.Args(), Jobs: *jobs})
-	if err != nil {
-		return fail(false, err)
-	}
-	if !res.OK {
-		return fail(false, fmt.Errorf("build failed; aborting publish"))
-	}
-	var items []maven.PublishArtifact
-	for _, id := range res.ModuleOrder {
-		mr := res.Modules[id]
-		if mr != nil && mr.JarPath != "" {
-			items = append(items, maven.PublishArtifact{Module: proj.Modules[id], JarPath: mr.JarPath})
+	if release {
+		if err := releasable(proj); err != nil {
+			return fail(false, err)
 		}
 	}
-	published, err := maven.PublishLocal(proj, items, res.Deps)
+	var build *graph.BuildResult
+	if local {
+		if build, err = graph.Build(proj, graph.BuildOptions{Jobs: *o.jobs, NoCache: *o.noCache, Lock: lockMode(*o.refresh, *o.locked), Scratch: true}); err != nil {
+			return fail(false, err)
+		}
+		if !build.OK {
+			printBuild(build)
+			return 1
+		}
+	} else if b, code := checkWorkspace(o, proj, true); code != 0 {
+		return code
+	} else {
+		build = b
+	}
+	artifacts, err := publish.Artifacts(proj, build)
 	if err != nil {
 		return fail(false, err)
 	}
-	for _, coord := range published {
-		fmt.Printf("PUBLISHED %s\n", coord)
+	if local {
+		if err := publish.Local(artifacts); err != nil {
+			return fail(false, err)
+		}
+		for _, a := range artifacts {
+			fmt.Printf("INSTALLED %s\n", a.Coord)
+		}
+		return 0
 	}
+	name := proj.Name + "-" + proj.Version
+	zip := filepath.Join(proj.RootDir, ".smie", "bundle", name+".zip")
+	if err := publish.Bundle(artifacts, key, zip); err != nil {
+		return fail(false, err)
+	}
+	for _, a := range artifacts {
+		fmt.Printf("  %s\n", a.Coord)
+	}
+	fmt.Printf("BUNDLE %s\n", zip)
+	if !release {
+		return 0
+	}
+	if err := publish.Upload(zip, name, creds, func(s string) { fmt.Println("  " + s) }); err != nil {
+		return fail(false, err)
+	}
+	fmt.Printf("PUBLISHED %s\n", name)
 	return 0
 }
 
-func cmdBundle(args []string) int {
-	args = reorderFlags(args, map[string]bool{"j": true, "jobs": true, "out": true})
-	fs := flag.NewFlagSet("bundle", flag.ContinueOnError)
-	outZip := fs.String("out", "", "output ZIP bundle path (default .smie/bundle-<name>-<version>.zip)")
-	sign := fs.Bool("sign", false, "sign artifacts with gpg --detach-sign")
-	jobs := fs.Int("j", defaultJobs(), "parallel jobs")
-	if err := fs.Parse(args); err != nil {
-		return 2
+// releasable makes sure that the released version can be found in Git again.
+func releasable(proj *config.Project) error {
+	git := func(args ...string) (string, error) {
+		out, err := exec.Command("git", append([]string{"-C", proj.RootDir}, args...)...).Output()
+		return strings.TrimSpace(string(out)), err
 	}
-	proj, unlock, err := openWorkspace()
+	if strings.HasSuffix(proj.Version, "-SNAPSHOT") {
+		return fmt.Errorf("%s is a snapshot", proj.Version)
+	}
+	if dirty, err := git("status", "--porcelain"); err != nil || dirty != "" {
+		return errors.Join(errors.New("commit everything before publishing"), err)
+	}
+	tags, err := git("tag", "--points-at", "HEAD")
 	if err != nil {
-		return fail(false, err)
+		return err
 	}
-	defer unlock()
-	res, err := graph.Build(proj, graph.BuildOptions{Targets: fs.Args(), Jobs: *jobs})
-	if err != nil {
-		return fail(false, err)
-	}
-	if !res.OK {
-		return fail(false, fmt.Errorf("build failed; aborting bundle"))
-	}
-	var items []maven.PublishArtifact
-	for _, id := range res.ModuleOrder {
-		mr := res.Modules[id]
-		if mr != nil && mr.JarPath != "" {
-			items = append(items, maven.PublishArtifact{Module: proj.Modules[id], JarPath: mr.JarPath})
+	for _, tag := range strings.Fields(tags) {
+		if strings.HasSuffix(tag, "v"+proj.Version) {
+			return nil
 		}
 	}
-	dest := *outZip
-	if dest == "" {
-		dest = filepath.Join(proj.RootDir, ".smie", fmt.Sprintf("bundle-%s-%s.zip", proj.Name, proj.Version))
-	}
-	if err := maven.CreateCentralBundle(proj, items, res.Deps, dest, *sign); err != nil {
-		return fail(false, err)
-	}
-	fmt.Printf("BUNDLE %s (%d module(s))\n", dest, len(items))
-	return 0
+	return fmt.Errorf("tag this commit v%s before publishing", proj.Version)
 }
 
 func cmdRun(args []string) int {
-	var modID string
+	var modID, mainClass string
 	var extraArgs []string
-	for i, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if a == "--" {
-			extraArgs = args[i+1:]
+			extraArgs = append(extraArgs, args[i+1:]...)
 			break
 		}
-		if modID == "" && !strings.HasPrefix(a, "-") {
+		if a == "--main" && i+1 < len(args) {
+			i++
+			mainClass = args[i]
+		} else if modID == "" && !strings.HasPrefix(a, "-") {
 			modID = a
 		} else {
 			extraArgs = append(extraArgs, a)
@@ -1064,7 +1172,7 @@ func cmdRun(args []string) int {
 	if err != nil {
 		return fail(false, err)
 	}
-	err = runner.RunMain(proj, modID, extraArgs, defaultJobs())
+	err = runner.RunMain(proj, modID, mainClass, extraArgs, defaultJobs())
 	if failed, ok := errors.AsType[*runner.BuildFailed](err); ok {
 		printBuild(failed.Result)
 	}

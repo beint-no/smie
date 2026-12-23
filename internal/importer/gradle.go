@@ -317,11 +317,11 @@ func ImportGradle(dir string, overwrite bool) (int, []string, error) {
 		sb.WriteString("]\n")
 		sb.WriteString("javac_args = [\"--enable-preview\", \"-parameters\", \"-Xlint:all\", \"-Werror\"]\n")
 		sb.WriteString("vev_migrations = \"db/src/main/resources/db/migration\"\n")
-		if isUtin {
-			sb.WriteString("vev_call_graph_packages = [\"no.utin\"]\n")
-		} else {
-			sb.WriteString("vev_call_graph_packages = [\"no.reai\"]\n")
-			sb.WriteString("vev_tenant_binders = [\"no.reai.ctx.TenantIdOverride.withTenant\", \"no.reai.db.CurrentTenantResolver.withTenant\"]\n")
+		if packages := extractStringListSet(rootBuildText, "packagePrefixes"); len(packages) > 0 {
+			writeTomlList(&sb, "vev_call_graph_packages", packages)
+		}
+		if binders := extractStringListSet(rootBuildText, "tenantBinders"); len(binders) > 0 {
+			writeTomlList(&sb, "vev_tenant_binders", binders)
 		}
 	} else if isEteoConventions {
 		sb.WriteString("\n[defaults]\n")
@@ -615,6 +615,13 @@ func writeModuleToml(rootDir, modID, modDir string, isReai, isEteo bool, rootPro
 		}
 		if strings.Contains(cleanText, "verifyVevCallGraph") {
 			msb.WriteString("verify_call_graph = true\n")
+			block := extractNamedTaskBlock(cleanText, "verifyVevCallGraph")
+			if packages := extractStringListSet(block, "packagePrefixes"); len(packages) > 0 {
+				writeTomlList(&msb, "call_graph_packages", packages)
+			}
+			if binders := extractStringListSet(block, "tenantBinders"); len(binders) > 0 {
+				writeTomlList(&msb, "tenant_binders", binders)
+			}
 		}
 	}
 

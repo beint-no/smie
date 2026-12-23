@@ -23,6 +23,7 @@ import (
 )
 
 type BuildOptions struct {
+	Scratch        bool // compile everything from scratch, as packaging does
 	Targets        []string
 	Jobs           int
 	Lock           maven.LockMode
@@ -112,7 +113,7 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 	pool := worker.NewPool(compilerCp, opts.Jobs)
 	defer pool.Close()
 
-	// Build DAG dependencies within targetOrder (ProjectDeps + RuntimeProjectDeps + generator.DependsOnModules)
+	// Build DAG dependencies within targetOrder
 	inDegree := make(map[string]int, len(targetOrder))
 	dependents := make(map[string][]string, len(targetOrder))
 	inSubgraph := make(map[string]bool, len(targetOrder))
@@ -136,10 +137,8 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 		for _, dep := range m.RuntimeProjectDeps {
 			addEdge(dep)
 		}
-		for _, g := range m.Generators {
-			for _, dep := range g.DependsOnModules {
-				addEdge(dep)
-			}
+		for _, dep := range m.ToolModules() {
+			addEdge(dep)
 		}
 	}
 
@@ -216,7 +215,7 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 		for _, id := range targetOrder {
 			m := proj.Modules[id]
 			isApp := m.Type == "spring-boot" || m.Type == "app"
-			if !isApp && (!opts.WriteDevLaunch || m.Main == "") {
+			if !isApp && (!opts.WriteDevLaunch || m.LaunchMain == "") {
 				continue
 			}
 			if opts.PackageBoot && m.Type == "spring-boot" {
@@ -403,7 +402,8 @@ func buildSingleModule(
 	}
 
 	// Step B: Module [[generators]] (quiz-data, graphql, java-exec, exec)
-	genKtDirs, genJavaDirs, genResDirs, err := generators.RunAll(proj, m, deps, store, sc, pool, opts.NoCache)
+	tool := func(roots []string) ([]string, string, error) { return ToolPath(proj, results, mu, deps, roots) }
+	genKtDirs, genJavaDirs, genResDirs, err := generators.RunAll(proj, m, tool, store, sc, pool, opts.NoCache)
 	if err != nil {
 		return failMod(err.Error(), nil)
 	}
@@ -432,13 +432,13 @@ func buildSingleModule(
 
 	// What ships is always compiled from scratch. Packaged applications use neither incremental compilation nor
 	// generated code from sources that merely declare the same.
-	scratch := opts.PackageDist || opts.PackageBoot
+	scratch := opts.Scratch || opts.PackageDist || opts.PackageBoot
 
 	// Step C: KSP2 (Thim + Riss + generic [ksp])
 	routeJars, routeKey := routeSources(proj, m, results, mu)
 	kspOut, kspDiags, err := RunModuleKSP(
 		proj, m, ktSrcDirs, javaSrcDirs, cpJars, routeJars, routeKey,
-		abiInputs, mavenKey, deps, store, sc, pool, opts.NoCache, scratch,
+		abiInputs, mavenKey, tool, store, sc, pool, opts.NoCache, scratch,
 	)
 	if err != nil {
 		return failMod(err.Error(), kspDiags)
@@ -496,7 +496,7 @@ func buildSingleModule(
 	resFiles = append(resFiles, generatedRes...)
 	resFiles = uniqueSorted(resFiles)
 
-	if len(ktFiles) == 0 && len(javaFiles) == 0 && len(resFiles) == 0 {
+	if len(ktFiles) == 0 && len(javaFiles) == 0 && len(resFiles) == 0 && len(m.ResourcePaths) == 0 {
 		return &ModuleResult{
 			ID:              m.ID,
 			Status:          "empty",
@@ -505,7 +505,7 @@ func buildSingleModule(
 		}
 	}
 
-	compiler, err := ModuleCompilerInputs(proj, m, deps)
+	compiler, err := ModuleCompilerInputs(proj, m, deps, tool)
 	if err != nil {
 		return failMod(err.Error(), nil)
 	}
@@ -520,6 +520,35 @@ func buildSingleModule(
 	}
 
 	outJar := filepath.Join(proj.RootDir, ".smie", "out", safeName(m.ID)+".jar")
+	jar := worker.JarOptions{Main: m.Main, Paths: map[string]string{}}
+	for from, to := range m.ResourcePaths {
+		jar.Paths[proj.Path(m, from)] = to
+	}
+	if m.Published {
+		// Users of a library get its version, licence and small downloads. Everything else is packed for speed.
+		jar.Title, jar.Version, jar.Compress = proj.ArtifactTitle(m), proj.Version, true
+		for _, name := range []string{"LICENSE", "NOTICE"} {
+			path := filepath.Join(proj.RootDir, name)
+			if _, err := os.Stat(path); err == nil {
+				jar.Paths[path] = "META-INF/" + name
+			}
+		}
+	}
+	jarKey := fmt.Sprint(jar.Title, "|", jar.Version, "|", jar.Compress)
+	for _, from := range sortedKeys(jar.Paths) {
+		files, err := cache.CollectFiles(from, []string{"."}, nil)
+		if info, statErr := os.Stat(from); statErr != nil {
+			return failMod("resource_paths: "+statErr.Error(), nil)
+		} else if !info.IsDir() {
+			files, err = []string{from}, nil
+		}
+		if err != nil {
+			return failMod(err.Error(), nil)
+		}
+		resFiles = append(resFiles, files...)
+		rel, _ := filepath.Rel(proj.RootDir, from)
+		jarKey += "|" + rel + "=" + jar.Paths[from]
+	}
 
 	components := map[string]string{
 		"v":            "2",
@@ -532,6 +561,7 @@ func buildSingleModule(
 		"plugins":      compiler.PluginKey,
 		"ap_cp":        compiler.ProcessorKey,
 		"res_excludes": strings.Join(resExcludes, "|"),
+		"jar":          jarKey,
 		"abi_inputs":   abiInputs,
 		"maven_deps":   mavenKey,
 	}
@@ -629,7 +659,7 @@ func buildSingleModule(
 	for _, rd := range m.ResourceDirs {
 		absResDirs = append(absResDirs, filepath.Join(m.Dir, rd))
 	}
-	if err := worker.PackageJar(outJar, classesDirs, absResDirs, resExcludes, extraResDirs, m.Main); err != nil {
+	if err := worker.PackageJar(outJar, classesDirs, absResDirs, resExcludes, extraResDirs, jar); err != nil {
 		return failMod(err.Error(), nil)
 	}
 
@@ -907,7 +937,7 @@ func prepareDevLaunch(
 	if appRes == nil || appRes.JarPath == "" {
 		return nil, fmt.Errorf("app %s has no compiled JAR", m.ID)
 	}
-	if m.Main == "" {
+	if m.LaunchMain == "" {
 		return nil, fmt.Errorf("app %s has no main class configured", m.ID)
 	}
 	runtimeJars, projJars, runtimeKeys, _, err := ComputeClasspath(proj, m, results, mu, deps, "runtime")
@@ -1022,7 +1052,7 @@ func writeDevLaunch(proj *config.Project, m *config.Module, appJar, springIdxPat
 		}
 	}
 	args := append([]string{"--enable-preview", "--enable-native-access=ALL-UNNAMED", "--illegal-native-access=deny"}, dev.JVMArgs...)
-	args = append(args, "-cp", strings.Join(cp, string(os.PathListSeparator)), m.Main)
+	args = append(args, "-cp", strings.Join(cp, string(os.PathListSeparator)), m.LaunchMain)
 	var lines strings.Builder
 	for _, a := range args {
 		fmt.Fprintf(&lines, "%q\n", a)
@@ -1235,11 +1265,9 @@ func resolveSubgraph(proj *config.Project, targets []string, includeTest bool) (
 				return err
 			}
 		}
-		for _, g := range m.Generators {
-			for _, dep := range g.DependsOnModules {
-				if err := visit(dep, stack); err != nil {
-					return err
-				}
+		for _, dep := range m.ToolModules() {
+			if err := visit(dep, stack); err != nil {
+				return err
 			}
 		}
 		delete(stack, id)
@@ -1312,10 +1340,7 @@ func AffectedModules(proj *config.Project, changed []string) []string {
 	dependents := map[string][]string{}
 	for _, id := range proj.ModuleOrder {
 		m := proj.Modules[id]
-		deps := [][]string{m.ProjectDeps, m.RuntimeProjectDeps, m.TestProjectDeps}
-		for _, g := range m.Generators {
-			deps = append(deps, g.DependsOnModules)
-		}
+		deps := [][]string{m.ProjectDeps, m.RuntimeProjectDeps, m.TestProjectDeps, m.ToolModules()}
 		for _, list := range deps {
 			for _, d := range list {
 				d = strings.TrimPrefix(d, ":")
@@ -1364,6 +1389,17 @@ func moduleInputs(proj *config.Project, m *config.Module) []string {
 	}
 	for _, g := range m.Generators {
 		out = append(out, generators.Inputs(proj, m, g)...)
+	}
+	if m.KSP != nil {
+		for _, in := range m.KSP.Inputs {
+			out = append(out, proj.Path(m, in))
+		}
+	}
+	for _, in := range m.TestInputs {
+		out = append(out, proj.Path(m, in))
+	}
+	for from := range m.ResourcePaths {
+		out = append(out, proj.Path(m, from))
 	}
 	return out
 }
