@@ -423,8 +423,8 @@ func cmdBuild(args []string, forceBoot, forceDist, forceDevLaunch bool) int {
 			fmt.Printf("DEV  %s -> %s\n", id, mr.DevLaunchDir)
 		}
 	}
-	fmt.Printf("smie build %s in %dms (resolve: %dms, built: %d, cached: %d, failed: %d)\n",
-		word, res.DurationMs, res.ResolveMs, res.Built, res.Cached, res.Failed)
+	fmt.Printf("smie build %s in %dms (resolve: %dms, built: %d, cached: %d, failed: %d, skipped: %d)\n",
+		word, res.DurationMs, res.ResolveMs, res.Built, res.Cached, res.Failed, res.Skipped)
 	return code
 }
 

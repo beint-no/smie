@@ -201,7 +201,8 @@ func (sc *StatCache) CheckUnchanged(files []string, dirs ...string) error {
 	return nil
 }
 
-// HashDir hashes the names and contents of all files under dir, once per build. A missing directory hashes as empty.
+// HashDir hashes the names and contents of all files under dir, once per build. A missing directory is an error: a check
+// of a directory that is not there would always pass.
 func (sc *StatCache) HashDir(dir string) (string, error) {
 	sc.mu.RLock()
 	sum, ok := sc.dirs[dir]
@@ -220,6 +221,11 @@ func (sc *StatCache) HashDir(dir string) (string, error) {
 }
 
 func (sc *StatCache) hashDir(dir string) (string, error) {
+	if info, err := os.Stat(dir); err != nil {
+		return "", err
+	} else if !info.IsDir() {
+		return "", errors.New(dir + " is not a directory")
+	}
 	files, err := CollectFiles(dir, []string{"."}, nil)
 	if err != nil {
 		return "", err

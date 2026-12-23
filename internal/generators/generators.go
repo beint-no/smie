@@ -127,16 +127,6 @@ var generatorsVersion = func() string {
 	return hex.EncodeToString(sum[:8])
 }()
 
-func resolvePath(proj *config.Project, m *config.Module, p string) string {
-	if filepath.IsAbs(p) {
-		return p
-	}
-	if strings.HasPrefix(p, "$ROOT/") {
-		return filepath.Join(proj.RootDir, strings.TrimPrefix(p, "$ROOT/"))
-	}
-	return filepath.Join(m.Dir, p)
-}
-
 func expandVars(proj *config.Project, m *config.Module, outDir, s string) string {
 	s = strings.ReplaceAll(s, "$ROOT", proj.RootDir)
 	s = strings.ReplaceAll(s, "$MODULE", m.Dir)
@@ -166,7 +156,7 @@ func hashGeneratorInputs(
 		}
 	}
 	for _, in := range declaredInputs(gen) {
-		abs := resolvePath(proj, m, in)
+		abs := proj.Path(m, in)
 		info, err := os.Stat(abs)
 		if err != nil {
 			return "", fmt.Errorf("input %s: %w", in, err)
@@ -199,7 +189,7 @@ func declaredInputs(gen config.GeneratorConfig) []string {
 
 func generatorInputs(proj *config.Project, m *config.Module, gen config.GeneratorConfig) (files, dirs []string) {
 	for _, in := range declaredInputs(gen) {
-		abs := resolvePath(proj, m, in)
+		abs := proj.Path(m, in)
 		if info, err := os.Stat(abs); err == nil && info.IsDir() {
 			dirs = append(dirs, abs)
 		} else {
@@ -220,7 +210,7 @@ func runQuizData(proj *config.Project, m *config.Module, gen config.GeneratorCon
 	if len(gen.Inputs) == 0 {
 		return fmt.Errorf("quiz-data generator requires inputs directory")
 	}
-	srcDir := resolvePath(proj, m, gen.Inputs[0])
+	srcDir := proj.Path(m, gen.Inputs[0])
 	targetDir := outDir
 	if gen.ResourcesPrefix != "" {
 		targetDir = filepath.Join(outDir, gen.ResourcesPrefix)
@@ -371,8 +361,8 @@ func runGraphQL(proj *config.Project, m *config.Module, gen config.GeneratorConf
 	if err != nil {
 		return err
 	}
-	schemaPath := resolvePath(proj, m, gen.Schema)
-	docsDir := resolvePath(proj, m, gen.Inputs[0])
+	schemaPath := proj.Path(m, gen.Schema)
+	docsDir := proj.Path(m, gen.Inputs[0])
 	resp, err := pool.JavaExec([]string{runnerDir}, "smie.graphql.SmieGraphqlMain", []string{schemaPath, docsDir, gen.Package, outDir})
 	if err != nil {
 		return err

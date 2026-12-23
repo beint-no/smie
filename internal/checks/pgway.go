@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/beint-no/smie/internal/cache"
@@ -33,18 +32,7 @@ func runPgwayVerify(
 	if m.Pgway == nil || !m.Pgway.Enabled || proj.Pgway == "" {
 		return nil
 	}
-	migDir := m.Pgway.Migrations
-	if !filepath.IsAbs(migDir) {
-		cand := filepath.Join(m.Dir, migDir)
-		if _, err := os.Stat(cand); err == nil {
-			migDir = cand
-		} else {
-			migDir = filepath.Join(proj.RootDir, migDir)
-		}
-	}
-	if info, err := os.Stat(migDir); err != nil || !info.IsDir() {
-		return nil
-	}
+	migDir := proj.Path(m, m.Pgway.Migrations)
 
 	_, pgVer, err := pgcluster.FindPostgres19Bin()
 	if err != nil {

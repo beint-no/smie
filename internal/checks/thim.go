@@ -145,10 +145,10 @@ func collectThimAssetInputs(proj *config.Project) thimAssetInputs {
 		failBrokenIDs := config.BoolVal(t.FailOnBrokenIDReferences, true)
 
 		for _, u := range t.CSSUsage {
-			addUsageDir(resolveThimPath(proj, m, u))
+			addUsageDir(proj.Path(m, u))
 		}
 
-		cssDir := resolveThimPath(proj, m, t.CSS)
+		cssDir := proj.Path(m, t.CSS)
 		localCSS := collectCSSFiles(cssDir, true)
 		if failUnusedCSS {
 			for _, f := range localCSS {
@@ -175,7 +175,7 @@ func collectThimAssetInputs(proj *config.Project) thimAssetInputs {
 		}
 		sort.Strings(extCSS)
 
-		tplDir := resolveThimPath(proj, m, t.Templates)
+		tplDir := proj.Path(m, t.Templates)
 		tplFiles := collectHTMLFiles(tplDir)
 		for _, f := range tplFiles {
 			if !extraSeen[f] {
@@ -233,15 +233,24 @@ func runThimCssUsage(proj *config.Project, inputs thimAssetInputs, store *cache.
 		h.Write([]byte("spec:" + sp + "\n"))
 	}
 	for _, f := range inputs.cssFiles {
-		fh, _ := sc.HashFile(f)
+		fh, err := sc.HashFile(f)
+		if err != nil {
+			return err
+		}
 		h.Write([]byte("css:" + f + "=" + fh + "\n"))
 	}
 	for _, f := range inputs.extraFiles {
-		fh, _ := sc.HashFile(f)
+		fh, err := sc.HashFile(f)
+		if err != nil {
+			return err
+		}
 		h.Write([]byte("ext:" + f + "=" + fh + "\n"))
 	}
 	for _, f := range inputs.usageFiles {
-		fh, _ := sc.HashFile(f)
+		fh, err := sc.HashFile(f)
+		if err != nil {
+			return err
+		}
 		h.Write([]byte("use:" + f + "=" + fh + "\n"))
 	}
 	ck := hex.EncodeToString(h.Sum(nil))
@@ -273,7 +282,10 @@ func runThimIdReferences(proj *config.Project, inputs thimAssetInputs, store *ca
 		h.Write([]byte("spec:" + sp + "\n"))
 	}
 	for _, f := range inputs.usageFiles {
-		fh, _ := sc.HashFile(f)
+		fh, err := sc.HashFile(f)
+		if err != nil {
+			return err
+		}
 		h.Write([]byte("use:" + f + "=" + fh + "\n"))
 	}
 	ck := hex.EncodeToString(h.Sum(nil))
@@ -293,16 +305,6 @@ func runThimIdReferences(proj *config.Project, inputs thimAssetInputs, store *ca
 	}
 	_ = store.PutPassed(ck)
 	return nil
-}
-
-func resolveThimPath(proj *config.Project, m *config.Module, raw string) string {
-	if filepath.IsAbs(raw) {
-		return filepath.Clean(raw)
-	}
-	if strings.HasPrefix(raw, "$ROOT/") {
-		return filepath.Clean(filepath.Join(proj.RootDir, strings.TrimPrefix(raw, "$ROOT/")))
-	}
-	return filepath.Clean(filepath.Join(m.Dir, raw))
 }
 
 func collectCSSFiles(dir string, skipVendor bool) []string {
@@ -373,7 +375,7 @@ func hasIconSVGs(tplDir string) bool {
 
 // expandExternalCSSPattern supports concrete files, directories, single-star globs, and recursive `**` globs.
 func expandExternalCSSPattern(proj *config.Project, m *config.Module, raw string) []string {
-	abs := resolveThimPath(proj, m, raw)
+	abs := proj.Path(m, raw)
 	if !strings.ContainsAny(abs, "*?[") {
 		if info, err := os.Stat(abs); err == nil {
 			if info.IsDir() {

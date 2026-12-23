@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -68,8 +69,8 @@ func RunModuleKSP(
 
 	if hasThim {
 		t := m.Thim
-		templatesDir := resolveRootOrMod(proj, m, t.Templates)
-		messagesDir := resolveRootOrMod(proj, m, t.Messages)
+		templatesDir := proj.Path(m, t.Templates)
+		messagesDir := proj.Path(m, t.Messages)
 
 		extRoutesFile := filepath.Join(proj.RootDir, ".smie", "thim", safeMod, "external-routes.tsv")
 		if err := extractRoutes(pool, store, routeJars, routeKey, extRoutesFile, noCache); err != nil {
@@ -100,8 +101,11 @@ func RunModuleKSP(
 		procOpts["thim.forbiddenModelAnnotations"] = strings.Join(t.ForbiddenModelAnnotations, ",")
 		procOpts["thim.externalRoutes"] = extRoutesFile
 
-		watchedDirs = append(watchedDirs, templatesDir, messagesDir)
 		for name, path := range map[string]string{"thim.templates": templatesDir, "thim.messages": messagesDir} {
+			if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+				continue // a module may have only one of them
+			}
+			watchedDirs = append(watchedDirs, path)
 			if extraInputHashes[name], err = sc.HashDir(path); err != nil {
 				return nil, nil, err
 			}
@@ -130,7 +134,7 @@ func RunModuleKSP(
 				bannedNames[k] = v
 			}
 			if r.LintBannedNamesFile != "" {
-				bf := resolveRootOrMod(proj, m, r.LintBannedNamesFile)
+				bf := proj.Path(m, r.LintBannedNamesFile)
 				names, err := loadJavaProperties(bf)
 				if err != nil {
 					return nil, nil, fmt.Errorf("module %s: %w", m.ID, err)
@@ -146,7 +150,7 @@ func RunModuleKSP(
 
 			baselinePath := ""
 			if r.LintBaseline != "" {
-				baselinePath = resolveRootOrMod(proj, m, r.LintBaseline)
+				baselinePath = proj.Path(m, r.LintBaseline)
 				if extraInputHashes["riss.baseline"], err = sc.HashFile(baselinePath); err != nil {
 					return nil, nil, err
 				}

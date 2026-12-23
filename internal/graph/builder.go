@@ -35,7 +35,8 @@ type BuildOptions struct {
 
 type ModuleResult struct {
 	ID              string              `json:"id"`
-	Status          string              `json:"status"` // "cached", "built", "empty", "failed", "skipped"
+	Status          string              `json:"status"`               // "cached", "built", "empty", "failed", "skipped"
+	BlockedBy       string              `json:"blocked_by,omitempty"` // the failed module that caused a skip
 	DurationMs      int64               `json:"duration_ms"`
 	CacheKey        string              `json:"cache_key,omitempty"`
 	ABISHA256       string              `json:"abi_sha256,omitempty"`
@@ -57,6 +58,7 @@ type BuildResult struct {
 	Built       int                      `json:"built"`
 	Cached      int                      `json:"cached"`
 	Failed      int                      `json:"failed"`
+	Skipped     int                      `json:"skipped"`
 	Modules     map[string]*ModuleResult `json:"modules"`
 	ModuleOrder []string                 `json:"module_order"`
 	Deps        *maven.Resolution        `json:"-"`
@@ -147,6 +149,8 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 	results := make(map[string]*ModuleResult, len(targetOrder))
 	var mu sync.Mutex
 	var failedAny bool
+	// Modules that do not depend on a failed one are still built, so one run reports everything that is wrong.
+	blockedBy := map[string]string{}
 
 	pq := &priorityQueue{}
 	heap.Init(pq)
@@ -174,12 +178,12 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 					return
 				}
 				item := heap.Pop(pq).(pqItem)
-				abort := failedAny
+				blocked := blockedBy[item.id]
 				mu.Unlock()
 
 				var res *ModuleResult
-				if abort {
-					res = &ModuleResult{ID: item.id, Status: "skipped"}
+				if blocked != "" {
+					res = &ModuleResult{ID: item.id, Status: "skipped", BlockedBy: blocked}
 				} else {
 					res = buildSingleModule(proj, proj.Modules[item.id], results, &mu, deps, store, sc, pool, opts)
 				}
@@ -188,9 +192,13 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 				results[item.id] = res
 				if res.Status == "failed" {
 					failedAny = true
+					blocked = item.id
 				}
 				remaining--
 				for _, nextID := range dependents[item.id] {
+					if blocked != "" {
+						blockedBy[nextID] = blocked
+					}
 					inDegree[nextID]--
 					if inDegree[nextID] == 0 {
 						heap.Push(pq, pqItem{id: nextID, priority: critWeight[nextID]})
@@ -262,6 +270,8 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 			out.Cached++
 		case "failed":
 			out.Failed++
+		case "skipped":
+			out.Skipped++
 		}
 	}
 	return out, nil
@@ -1240,18 +1250,18 @@ func under(dir, file string) bool {
 func moduleInputs(proj *config.Project, m *config.Module) []string {
 	var out []string
 	if v := m.Vev; v != nil {
-		out = append(out, resolveRootOrMod(proj, m, v.Migrations), resolveModOrRoot(proj, m, v.Queries))
+		out = append(out, proj.Path(m, v.Migrations), proj.Path(m, v.Queries))
 		if v.Fixtures != "" {
-			out = append(out, resolveModOrRoot(proj, m, v.Fixtures))
+			out = append(out, proj.Path(m, v.Fixtures))
 		}
 	}
 	if t := m.Thim; t != nil {
-		out = append(out, resolveRootOrMod(proj, m, t.Templates), resolveRootOrMod(proj, m, t.Messages))
+		out = append(out, proj.Path(m, t.Templates), proj.Path(m, t.Messages))
 	}
 	if r := m.Riss; r != nil {
 		for _, f := range []string{r.LintBannedNamesFile, r.LintBaseline} {
 			if f != "" {
-				out = append(out, resolveRootOrMod(proj, m, f))
+				out = append(out, proj.Path(m, f))
 			}
 		}
 	}

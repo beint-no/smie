@@ -20,7 +20,12 @@ var reAgentsAPILink = regexp.MustCompile(`\b(?:GET|POST|PUT|PATCH|DELETE) /(?:ap
 // *.agents.json catalogs (100% parity with VerifyAgentsApiLinks.java, pure Go in < 2 ms).
 func runAgentsAPILinksCheck(proj *config.Project, chk config.CheckConfig, store *cache.Store, sc *cache.StatCache, noCache bool) error {
 	var specFiles []string
-	roots := []string{filepath.Join(proj.RootDir, ".smie", "riss-spec")}
+	var roots []string
+	for _, id := range proj.ModuleOrder {
+		if r := proj.Modules[id].Riss; r != nil && r.Enabled {
+			roots = append(roots, filepath.Join(proj.RootDir, ".smie", "riss-spec", strings.ReplaceAll(id, ":", "__")))
+		}
+	}
 	for _, in := range chk.Inputs {
 		p := in
 		if !filepath.IsAbs(p) {

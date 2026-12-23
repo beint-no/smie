@@ -30,20 +30,23 @@ func RunModuleVev(
 		return "", "", nil
 	}
 
-	queriesDir := resolveModOrRoot(proj, m, m.Vev.Queries)
+	queriesDir := proj.Path(m, m.Vev.Queries)
 	if info, err := os.Stat(queriesDir); err != nil || !info.IsDir() {
-		return "", "", nil
+		return "", "", fmt.Errorf("module %s: Vev is enabled, but there is no query directory %s", m.ID, queriesDir)
 	}
 	// Check if there are any .sql files
 	sqlFiles, err := cache.CollectFiles(queriesDir, []string{"."}, []string{".sql"})
-	if err != nil || len(sqlFiles) == 0 {
-		return "", "", nil
+	if err != nil {
+		return "", "", err
+	}
+	if len(sqlFiles) == 0 {
+		return "", "", fmt.Errorf("module %s: Vev is enabled, but %s has no .sql files", m.ID, queriesDir)
 	}
 
-	migrationsDir := resolveRootOrMod(proj, m, m.Vev.Migrations)
+	migrationsDir := proj.Path(m, m.Vev.Migrations)
 	fixturesDir := ""
 	if m.Vev.Fixtures != "" {
-		fixturesDir = resolveModOrRoot(proj, m, m.Vev.Fixtures)
+		fixturesDir = proj.Path(m, m.Vev.Fixtures)
 	}
 
 	_, pgVer, err := pgcluster.FindPostgres19Bin()
@@ -161,39 +164,6 @@ func RunModuleVev(
 		return "", "", err
 	}
 	return srcOut, relOut, nil
-}
-
-func resolveModOrRoot(proj *config.Project, m *config.Module, p string) string {
-	if filepath.IsAbs(p) {
-		return p
-	}
-	if strings.HasPrefix(p, "$ROOT/") {
-		return filepath.Join(proj.RootDir, strings.TrimPrefix(p, "$ROOT/"))
-	}
-	cand := filepath.Join(m.Dir, p)
-	if _, err := os.Stat(cand); err == nil {
-		return cand
-	}
-	return cand
-}
-
-func resolveRootOrMod(proj *config.Project, m *config.Module, p string) string {
-	if filepath.IsAbs(p) {
-		return p
-	}
-	if strings.HasPrefix(p, "$ROOT/") {
-		return filepath.Join(proj.RootDir, strings.TrimPrefix(p, "$ROOT/"))
-	}
-	// Check module-relative first, then workspace-root-relative (e.g. "db/src/main/resources/db/migration")
-	modCand := filepath.Join(m.Dir, p)
-	if _, err := os.Stat(modCand); err == nil {
-		return modCand
-	}
-	rootCand := filepath.Join(proj.RootDir, p)
-	if _, err := os.Stat(rootCand); err == nil {
-		return rootCand
-	}
-	return rootCand
 }
 
 func formatRespError(resp worker.Response) string {

@@ -116,7 +116,7 @@ func runConventionsCheck(
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			_ = filepath.WalkDir(dir, func(p string, de os.DirEntry, err error) error {
+			err := filepath.WalkDir(dir, func(p string, de os.DirEntry, err error) error {
 				if err != nil || de.IsDir() {
 					return err
 				}
@@ -128,7 +128,7 @@ func runConventionsCheck(
 				}
 				raw, err := os.ReadFile(p)
 				if err != nil {
-					return nil
+					return err
 				}
 				rel, _ := filepath.Rel(proj.RootDir, p)
 				rel = filepath.ToSlash(rel)
@@ -179,6 +179,9 @@ func runConventionsCheck(
 				}
 				return nil
 			})
+			if err != nil {
+				addViolation(err.Error())
+			}
 		}(m, mainDir)
 	}
 

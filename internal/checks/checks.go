@@ -75,7 +75,7 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 		}
 		m := proj.Modules[id]
 		if m.Vev != nil && m.Vev.Enabled && config.BoolVal(m.Vev.VerifyQueryUsage, true) && mr != nil && mr.JarPath != "" {
-			qDir := filepath.Join(m.Dir, m.Vev.Queries)
+			qDir := proj.Path(m, m.Vev.Queries)
 			if info, err := os.Stat(qDir); err == nil && info.IsDir() {
 				jarPath := mr.JarPath
 				if mr.CachedJarPath != "" {
@@ -89,7 +89,11 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 					defer func() { <-sem }()
 					t0 := time.Now()
 
-					qh, _ := sc.HashDir(queriesDir)
+					qh, err := sc.HashDir(queriesDir)
+					if err != nil {
+						addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "failed", Error: err.Error()})
+						return
+					}
 					ck := cache.Key("vev-usage", jk, qh, mod.Vev.Package, mod.Vev.ClassName)
 					if !noCache && store.Passed(ck) {
 						addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "cached", DurationMs: time.Since(t0).Milliseconds()})
@@ -325,15 +329,7 @@ func runVevTableUsage(
 	if err != nil {
 		return err
 	}
-	migDir := m.Vev.Migrations
-	if !filepath.IsAbs(migDir) {
-		cand := filepath.Join(proj.RootDir, migDir)
-		if _, err := os.Stat(cand); err == nil {
-			migDir = cand
-		} else {
-			migDir = filepath.Join(m.Dir, migDir)
-		}
-	}
+	migDir := proj.Path(m, m.Vev.Migrations)
 	migHash, err := sc.HashDir(migDir)
 	if err != nil {
 		return err
@@ -353,7 +349,10 @@ func runVevTableUsage(
 	kh.Write([]byte("schemas=" + strings.Join(schemas, ",") + "\n"))
 	kh.Write([]byte("ignore=" + strings.Join(m.Vev.IgnoredTables, ",") + "\n"))
 	for _, mf := range manifests {
-		mh, _ := sc.HashFile(mf)
+		mh, err := sc.HashFile(mf)
+		if err != nil {
+			return err
+		}
 		kh.Write([]byte(filepath.Base(filepath.Dir(mf)) + "=" + mh + "\n"))
 	}
 	cacheKey := hex.EncodeToString(kh.Sum(nil))
@@ -423,6 +422,13 @@ func runVevTableUsage(
 			return fmt.Errorf("%s", resp.Diagnostics[0].Message)
 		}
 		return fmt.Errorf("vev verify-tables failed")
+	}
+	report, err := os.ReadFile(reportFile)
+	if err != nil {
+		return err
+	}
+	if strings.HasPrefix(string(report), "tables=0\n") {
+		return fmt.Errorf("found no tables in schema %s after running %s, so nothing was checked", strings.Join(schemas, ", "), migDir)
 	}
 	_ = store.PutPassed(cacheKey)
 	return nil

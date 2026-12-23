@@ -1064,3 +1064,21 @@ func withArg(args []string, arg string) []string {
 	}
 	return append(slices.Clone(args), arg)
 }
+
+// Path returns the absolute form of a path in a module's smie.toml. "$ROOT/" starts at the workspace. Anything else is
+// looked up in the module first and then in the workspace.
+func (p *Project) Path(m *Module, path string) string {
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	if rest, ok := strings.CutPrefix(path, "$ROOT/"); ok {
+		return filepath.Join(p.RootDir, rest)
+	}
+	inModule, inRoot := filepath.Join(m.Dir, path), filepath.Join(p.RootDir, path)
+	if _, err := os.Stat(inModule); err != nil {
+		if _, err := os.Stat(inRoot); err == nil {
+			return inRoot
+		}
+	}
+	return inModule
+}
