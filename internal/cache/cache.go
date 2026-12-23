@@ -1,0 +1,260 @@
+package cache
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/beint-no/smie/internal/maven"
+)
+
+// Store manages the content-addressable build cache under ~/.smie/cache.
+type Store struct {
+	Dir string
+}
+
+func NewStore() *Store {
+	return &Store{
+		Dir: filepath.Join(maven.SmieHome(), "cache"),
+	}
+}
+
+// EntryMeta records metadata about a cached build output for `smie explain`.
+type EntryMeta struct {
+	Key        string            `json:"key"`
+	ModuleID   string            `json:"module_id"`
+	ABISHA256  string            `json:"abi_sha256"`
+	CreatedAt  time.Time         `json:"created_at"`
+	Components map[string]string `json:"components"`
+}
+
+// ComputeKey computes a deterministic SHA-256 cache key from named components
+// and a sorted list of source/resource files.
+func ComputeKey(components map[string]string, files []string) (string, error) {
+	h := sha256.New()
+	keys := make([]string, 0, len(components))
+	for k := range components {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		h.Write([]byte(k))
+		h.Write([]byte{'='})
+		h.Write([]byte(components[k]))
+		h.Write([]byte{'\n'})
+	}
+
+	sortedFiles := append([]string{}, files...)
+	sort.Strings(sortedFiles)
+	for _, f := range sortedFiles {
+		fh, err := hashFile(f)
+		if err != nil {
+			return "", err
+		}
+		h.Write([]byte(filepath.ToSlash(f)))
+		h.Write([]byte{':'})
+		h.Write([]byte(fh))
+		h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ComputeKeyWithRelFiles hashes files using their relative path (so cache keys are
+// portable across git worktrees!).
+func ComputeKeyWithRelFiles(components map[string]string, baseDir string, files []string) (string, error) {
+	h := sha256.New()
+	keys := make([]string, 0, len(components))
+	for k := range components {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		h.Write([]byte(k))
+		h.Write([]byte{'='})
+		h.Write([]byte(components[k]))
+		h.Write([]byte{'\n'})
+	}
+
+	type relFile struct {
+		rel string
+		abs string
+	}
+	rfiles := make([]relFile, 0, len(files))
+	for _, f := range files {
+		rel, err := filepath.Rel(baseDir, f)
+		if err != nil {
+			rel = f
+		}
+		rfiles = append(rfiles, relFile{rel: filepath.ToSlash(rel), abs: f})
+	}
+	sort.Slice(rfiles, func(i, j int) bool {
+		return rfiles[i].rel < rfiles[j].rel
+	})
+	for _, rf := range rfiles {
+		fh, err := hashFile(rf.abs)
+		if err != nil {
+			return "", err
+		}
+		h.Write([]byte(rf.rel))
+		h.Write([]byte{':'})
+		h.Write([]byte(fh))
+		h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (s *Store) JarPath(key string) string {
+	return filepath.Join(s.Dir, key[:2], key, "output.jar")
+}
+
+func (s *Store) MetaPath(key string) string {
+	return filepath.Join(s.Dir, key[:2], key, "meta.json")
+}
+
+func (s *Store) TestPassPath(key string) string {
+	return filepath.Join(s.Dir, key[:2], key, "test.ok")
+}
+
+// GetJar checks if key is in the cache, copies it to destJar, and returns its ABI hash.
+func (s *Store) GetJar(key, destJar string) (abiHash string, hit bool) {
+	cachedJar := s.JarPath(key)
+	if _, err := os.Stat(cachedJar); err != nil {
+		return "", false
+	}
+	metaBytes, err := os.ReadFile(s.MetaPath(key))
+	if err != nil {
+		return "", false
+	}
+	var meta EntryMeta
+	if err := json.Unmarshal(metaBytes, &meta); err != nil {
+		return "", false
+	}
+	if err := copyFile(cachedJar, destJar); err != nil {
+		return "", false
+	}
+	return meta.ABISHA256, true
+}
+
+// PutJar stores destJar and its metadata atomically into the CAS cache.
+func (s *Store) PutJar(key, moduleID, srcJar, abiHash string, components map[string]string) error {
+	dir := filepath.Join(s.Dir, key[:2], key)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if err := copyFile(srcJar, s.JarPath(key)); err != nil {
+		return err
+	}
+	meta := EntryMeta{
+		Key:        key,
+		ModuleID:   moduleID,
+		ABISHA256:  abiHash,
+		CreatedAt:  time.Now().UTC(),
+		Components: components,
+	}
+	data, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.tmp.%d", s.MetaPath(key), time.Now().UnixNano())
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.MetaPath(key))
+}
+
+func (s *Store) HasTestPass(key string) bool {
+	_, err := os.Stat(s.TestPassPath(key))
+	return err == nil
+}
+
+func (s *Store) PutTestPass(key string, summary []byte) error {
+	dir := filepath.Join(s.Dir, key[:2], key)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(s.TestPassPath(key), summary, 0o644)
+}
+
+func (s *Store) GetTestPass(key string) ([]byte, bool) {
+	b, err := os.ReadFile(s.TestPassPath(key))
+	if err != nil {
+		return nil, false
+	}
+	return b, true
+}
+
+func hashFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func copyFile(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp := fmt.Sprintf("%s.tmp.%d", dst, time.Now().UnixNano())
+	out, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+// CollectFiles walks the given directories (relative to baseDir) and returns matching files.
+func CollectFiles(baseDir string, dirs []string, exts []string) ([]string, error) {
+	var out []string
+	extSet := make(map[string]bool, len(exts))
+	for _, e := range exts {
+		extSet[strings.ToLower(e)] = true
+	}
+	for _, d := range dirs {
+		absDir := filepath.Join(baseDir, d)
+		info, err := os.Stat(absDir)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		err = filepath.WalkDir(absDir, func(path string, de os.DirEntry, err error) error {
+			if err != nil || de.IsDir() {
+				return err
+			}
+			if len(extSet) == 0 || extSet[strings.ToLower(filepath.Ext(de.Name()))] {
+				out = append(out, path)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
