@@ -24,6 +24,9 @@ import (
 //go:embed SmieWorker.java
 var smieWorkerJava string
 
+//go:embed SmieIncremental.java
+var smieIncrementalJava string
+
 //go:embed SmieBytecodeTools.java
 var smieBytecodeToolsJava string
 
@@ -52,6 +55,11 @@ type CompileRequest struct {
 	JavacArgs          []string `json:"javac_args"`
 	OutDir             string   `json:"out_dir"`
 	ModuleName         string   `json:"module_name"`
+
+	// Set to compile Kotlin incrementally. Its classes then end up in StateDir/classes instead of OutDir.
+	StateDir  string   `json:"state_dir"`
+	RootDir   string   `json:"root_dir"`
+	Snapshots []string `json:"snapshots"`
 }
 
 type KSPRequest struct {
@@ -259,7 +267,19 @@ func (p *Pool) Compile(req CompileRequest) (Response, error) {
 		"javac_args":          nonNil(req.JavacArgs),
 		"out_dir":             req.OutDir,
 		"module_name":         req.ModuleName,
+		"state_dir":           req.StateDir,
+		"root_dir":            req.RootDir,
+		"snapshots":           nonNil(req.Snapshots),
 	})
+}
+
+// SnapshotClasspath writes the signatures of a JAR, down to the members or only per class.
+func (p *Pool) SnapshotClasspath(jar, output string, members bool) error {
+	resp, err := p.call(map[string]any{"op": "snapshot", "input": jar, "output": output, "members": strconv.FormatBool(members)})
+	if err == nil && !resp.OK {
+		err = fmt.Errorf("snapshot %s: %s", jar, resp.Error)
+	}
+	return err
 }
 
 func (p *Pool) RunKSP(req KSPRequest) (Response, error) {
@@ -423,7 +443,7 @@ func nonNil(s []string) []string {
 }
 
 // PackageJar packs classesDir, resourceDirs (honoring exclusions), and extraDirs into an uncompressed deterministic JAR.
-func PackageJar(outJar, classesDir string, resourceDirs []string, resourceExcludes []string, extraResourceDirs []string, mainClass string) error {
+func PackageJar(outJar string, classesDirs []string, resourceDirs []string, resourceExcludes []string, extraResourceDirs []string, mainClass string) error {
 	if err := os.MkdirAll(filepath.Dir(outJar), 0o755); err != nil {
 		return err
 	}
@@ -472,32 +492,32 @@ func PackageJar(outJar, classesDir string, resourceDirs []string, resourceExclud
 		return false
 	}
 
-	addTree := func(root string, checkExcludes bool) error {
-		if root == "" {
-			return nil
-		}
-		info, err := os.Stat(root)
-		if err != nil || !info.IsDir() {
-			return nil
-		}
-		var files []string
-		err = filepath.WalkDir(root, func(p string, de os.DirEntry, err error) error {
-			if err != nil || de.IsDir() {
-				return err
+	// addTrees adds the files of several directories in one sorted sequence.
+	addTrees := func(roots []string, checkExcludes bool) error {
+		var names []string
+		paths := make(map[string]string)
+		for _, root := range roots {
+			if info, err := os.Stat(root); root == "" || err != nil || !info.IsDir() {
+				continue
 			}
-			files = append(files, p)
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		sort.Strings(files)
-		for _, p := range files {
-			rel, err := filepath.Rel(root, p)
+			err := filepath.WalkDir(root, func(p string, de os.DirEntry, err error) error {
+				if err != nil || de.IsDir() {
+					return err
+				}
+				rel, err := filepath.Rel(root, p)
+				if name := filepath.ToSlash(rel); err == nil && paths[name] == "" {
+					paths[name] = p
+					names = append(names, name)
+				}
+				return err
+			})
 			if err != nil {
 				return err
 			}
-			zipName := filepath.ToSlash(rel)
+		}
+		sort.Strings(names)
+		for _, zipName := range names {
+			p := paths[zipName]
 			if checkExcludes && isExcluded(zipName) {
 				continue
 			}
@@ -527,14 +547,14 @@ func PackageJar(outJar, classesDir string, resourceDirs []string, resourceExclud
 		return nil
 	}
 
-	if err := addTree(classesDir, false); err != nil {
+	if err := addTrees(classesDirs, false); err != nil {
 		zw.Close()
 		f.Close()
 		os.Remove(tmp)
 		return err
 	}
 	for _, rd := range extraResourceDirs {
-		if err := addTree(rd, false); err != nil {
+		if err := addTrees([]string{rd}, false); err != nil {
 			zw.Close()
 			f.Close()
 			os.Remove(tmp)
@@ -542,7 +562,7 @@ func PackageJar(outJar, classesDir string, resourceDirs []string, resourceExclud
 		}
 	}
 	for _, rd := range resourceDirs {
-		if err := addTree(rd, true); err != nil {
+		if err := addTrees([]string{rd}, true); err != nil {
 			zw.Close()
 			f.Close()
 			os.Remove(tmp)

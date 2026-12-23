@@ -17,7 +17,10 @@ const (
 // The functions below name the tool sets a workspace uses. Each one is resolved on its own and pinned in smie.lock.
 
 func compilerTool(proj *config.Project) []string {
-	return []string{"org.jetbrains.kotlin:kotlin-compiler-embeddable:" + proj.Kotlin}
+	return []string{
+		"org.jetbrains.kotlin:kotlin-compiler-embeddable:" + proj.Kotlin,
+		"org.jetbrains.kotlin:kotlin-build-tools-impl:" + proj.Kotlin,
+	}
 }
 
 func JUnitTool(proj *config.Project) []string {

@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public class SmieWorker {
     private static URL[] compilerURLs;
+    private static URLClassLoader sharedCL;
     private static final long START_TIME_MS = System.currentTimeMillis();
     private static final AtomicLong TOTAL_REQUESTS = new AtomicLong();
     private static final AtomicInteger ACTIVE = new AtomicInteger();
@@ -67,7 +68,7 @@ public class SmieWorker {
         }
 
         ExecutorService pool = Executors.newFixedThreadPool(threads);
-        final URLClassLoader sharedCL = compilerURLs != null && compilerURLs.length > 0
+        sharedCL = compilerURLs != null && compilerURLs.length > 0
                 ? new URLClassLoader(compilerURLs, ClassLoader.getPlatformClassLoader())
                 : null;
         ThreadLocal<CompilerSlot> slotLocal = ThreadLocal.withInitial(() -> {
@@ -183,6 +184,10 @@ public class SmieWorker {
 
                     switch (op) {
                         case "compile" -> ok = handleCompile(req, slotLocal, diags);
+                        case "snapshot" -> {
+                            incremental().snapshot(asString(req.get("input")), asString(req.get("output")), "true".equals(asString(req.get("members"))));
+                            ok = true;
+                        }
                         case "ksp" -> ok = handleKsp(req, diags);
                         case "vev" -> ok = handleVev(req, diags);
                         case "thim_routes" -> {
@@ -277,6 +282,28 @@ public class SmieWorker {
         }
     }
 
+    private static final class Incremental {
+        static final SmieIncremental INSTANCE;
+
+        static {
+            try {
+                INSTANCE = new SmieIncremental(sharedCL);
+            } catch (Exception e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+    }
+
+    private static SmieIncremental incremental() { return Incremental.INSTANCE; }
+
+    private static List<String> kotlinArgs(List<String> classpath, List<String> extraArgs, String moduleName) {
+        List<String> args = new ArrayList<>(List.of("-no-stdlib", "-no-reflect", "-jvm-target", "27"));
+        if (!moduleName.isEmpty()) args.addAll(List.of("-module-name", moduleName));
+        if (!classpath.isEmpty()) args.addAll(List.of("-classpath", String.join(File.pathSeparator, classpath)));
+        args.addAll(extraArgs);
+        return args;
+    }
+
     private static boolean handleCompile(Map<String, Object> req, ThreadLocal<CompilerSlot> slotLocal, List<Diag> diags) throws Exception {
         List<String> ktFiles = asStringList(req.get("kt_files"));
         List<String> javaFiles = asStringList(req.get("java_files"));
@@ -291,8 +318,20 @@ public class SmieWorker {
         boolean ok = true;
 
         if (!ktFiles.isEmpty()) {
-            CompilerSlot slot = slotLocal.get();
-            ok = slot.compileKotlin(ktFiles, javaFiles, classpath, ktArgs, outDir, "27", moduleName, diags);
+            String stateDir = asString(req.get("state_dir"));
+            if (stateDir.isEmpty()) {
+                List<String> args = kotlinArgs(classpath, ktArgs, moduleName);
+                args.addAll(List.of("-d", outDir));
+                args.addAll(ktFiles);
+                args.addAll(javaFiles);
+                ok = slotLocal.get().compileKotlin(args, diags);
+            } else {
+                List<String> sources = new ArrayList<>(ktFiles);
+                sources.addAll(javaFiles);
+                ok = incremental().compile(sources, kotlinArgs(classpath, ktArgs, moduleName),
+                        asStringList(req.get("snapshots")), stateDir, asString(req.get("root_dir")), diags);
+                classpath.addFirst(Paths.get(stateDir, "classes").toString());
+            }
         }
 
         if (ok && !javaFiles.isEmpty()) {
@@ -569,35 +608,7 @@ public class SmieWorker {
             this.parseArgsMethod = foundParse;
         }
 
-        boolean compileKotlin(
-                List<String> ktFiles,
-                List<String> javaFiles,
-                List<String> classpath,
-                List<String> extraArgs,
-                String outDir,
-                String jvmTarget,
-                String moduleName,
-                List<Diag> diags
-        ) throws Exception {
-            List<String> args = new ArrayList<>();
-            args.add("-d");
-            args.add(outDir);
-            args.add("-no-stdlib");
-            args.add("-no-reflect");
-            args.add("-jvm-target");
-            args.add(jvmTarget);
-            if (!moduleName.isEmpty()) {
-                args.add("-module-name");
-                args.add(moduleName);
-            }
-            if (!classpath.isEmpty()) {
-                args.add("-classpath");
-                args.add(String.join(File.pathSeparator, classpath));
-            }
-            args.addAll(extraArgs);
-            args.addAll(ktFiles);
-            args.addAll(javaFiles);
-
+        boolean compileKotlin(List<String> args, List<Diag> diags) throws Exception {
             Object k2Args = argsClass.getDeclaredConstructor().newInstance();
             parseArgsMethod.invoke(compiler, args.toArray(new String[0]), k2Args);
 

@@ -153,6 +153,19 @@ func (s *Store) PutBlob(key, srcPath string) error {
 	return s.put(key, func(dir string) error { return store(srcPath, filepath.Join(dir, "blob")) })
 }
 
+// Blob returns the path of a cached file inside the store, creating it first when it is missing.
+func (s *Store) Blob(key string, create func(path string) error) (string, error) {
+	path := filepath.Join(s.entry(key), "blob")
+	if s.hit(key) {
+		return path, nil
+	}
+	err := s.put(key, func(dir string) error {
+		tmp := filepath.Join(dir, "blob")
+		return errors.Join(create(tmp), os.Chmod(tmp, 0o444))
+	})
+	return path, err
+}
+
 // GetDir replaces destDir with a cached directory tree.
 func (s *Store) GetDir(key, destDir string) bool {
 	if !s.hit(key) {

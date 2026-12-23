@@ -47,6 +47,7 @@ def main():
     gradle = [args.gradlew, "--offline", "-q", "--console=plain"]
     package = [*gradle, ":web-app:bootJar"] if args.tool == "gradle" else [args.smie, "dist"]
     check = [*gradle, "check"] if args.tool == "gradle" else [args.smie, "check"]
+    dev = [*gradle, ":web-app:writeDevLaunch"] if args.tool == "gradle" else [args.smie, "dev-launch"]
     results = {}
 
     def measure(name, command, before=lambda _: None):
@@ -57,14 +58,19 @@ def main():
         results[name] = round(statistics.median(times), 2)
 
     timed(package, args.checkout)
-    measure("no change", package)
+    timed(dev, args.checkout)
+    measure("no change", dev)
     for kind, files, edit in (("body", args.body, body_edit), ("api", args.api, api_edit)):
         for file in files:
             path = args.checkout / file
             original = path.read_text()
             try:
                 stamp = time.time_ns()
-                measure(f"{kind} edit {file.name}", package, lambda n: path.write_text(edit(original, stamp + n)))
+                path.write_text(edit(original, stamp - 1))
+                timed(dev, args.checkout)  # the first edit only prepares incremental compilation
+                measure(f"{kind} edit {file.name}", dev, lambda n: path.write_text(edit(original, stamp + n)))
+                if file == args.body[0] and kind == "body":
+                    results[f"body edit {file.name}, packaged"] = round(timed(package, args.checkout), 2)
             finally:
                 path.write_text(original)
     if args.check:

@@ -542,7 +542,17 @@ func buildSingleModule(
 		return failMod(err.Error(), nil)
 	}
 
-	if !opts.NoCache {
+	// What ships is always compiled from scratch: packaged applications ignore modules that were compiled incrementally.
+	keys := []string{key}
+	if !opts.PackageDist && !opts.PackageBoot {
+		keys = append(keys, cache.Key("incremental", key))
+	}
+	_, statErr := os.Stat(outJar)
+	edited := statErr == nil // built in this checkout before, so this is an edit
+	for _, key := range keys {
+		if opts.NoCache {
+			break
+		}
 		if abiHash, hit := store.GetJar(key, outJar); hit {
 			return &ModuleResult{
 				ID:              m.ID,
@@ -564,8 +574,10 @@ func buildSingleModule(
 	defer os.RemoveAll(classesDir)
 
 	var warnings []worker.Diagnostic
+	classesDirs := []string{classesDir}
+	var inc *incremental
 	if len(ktFiles) > 0 || len(javaFiles) > 0 {
-		resp, err := pool.Compile(worker.CompileRequest{
+		req := worker.CompileRequest{
 			KtFiles:            ktFiles,
 			JavaFiles:          javaFiles,
 			Classpath:          cpJars,
@@ -574,11 +586,33 @@ func buildSingleModule(
 			JavacArgs:          m.JavacArgs,
 			OutDir:             classesDir,
 			ModuleName:         KotlinModuleName(proj, m),
-		})
+		}
+		if edited && len(keys) > 1 && !opts.NoCache && len(ktFiles) >= incrementalMinFiles {
+			settings := cache.Key("incremental", worker.CodeID(), proj.Kotlin, req.ModuleName, compiler.PluginKey, strings.Join(req.KotlinArgs, "\x00"))
+			if inc, err = takeIncremental(proj, m, settings); err != nil {
+				return failMod(err.Error(), nil)
+			}
+		}
+		if inc != nil {
+			defer inc.close()
+			req.StateDir, req.RootDir = inc.dir, proj.RootDir
+			if req.Snapshots, err = classpathSnapshots(proj, pool, store, sc, cpJars); err != nil {
+				return failMod(err.Error(), nil)
+			}
+			key = keys[1]
+			classesDirs = append(classesDirs, inc.classes())
+		}
+		resp, err := pool.Compile(req)
 		if err != nil {
 			return failMod(err.Error(), nil)
 		}
 		if !resp.OK {
+			if inc != nil && resp.Error == "" {
+				// The compiler has put back the classes from before the error, so the next edit is incremental too.
+				if err := inc.keep(); err != nil {
+					return failMod(err.Error(), nil)
+				}
+			}
 			errMsg := resp.Error
 			if errMsg == "" {
 				errMsg = "compilation failed"
@@ -592,8 +626,14 @@ func buildSingleModule(
 	for _, rd := range m.ResourceDirs {
 		absResDirs = append(absResDirs, filepath.Join(m.Dir, rd))
 	}
-	if err := worker.PackageJar(outJar, classesDir, absResDirs, resExcludes, extraResDirs, m.Main); err != nil {
+	if err := worker.PackageJar(outJar, classesDirs, absResDirs, resExcludes, extraResDirs, m.Main); err != nil {
 		return failMod(err.Error(), nil)
+	}
+
+	if inc != nil {
+		if err := inc.keep(); err != nil {
+			return failMod(err.Error(), nil)
+		}
 	}
 
 	abiHash, err := abi.HashJarABI(outJar)
