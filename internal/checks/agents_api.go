@@ -17,7 +17,7 @@ import (
 var reAgentsAPILink = regexp.MustCompile(`\b(?:GET|POST|PUT|PATCH|DELETE) /(?:api|site)/[\w{}/.-]+`)
 
 // runAgentsAPILinksCheck verifies explicit same-host HTTP references across all generated
-// *.agents.json catalogs (100% parity with VerifyAgentsApiLinks.java, pure Go in < 2 ms).
+// *.agents.json catalogs.
 func runAgentsAPILinksCheck(proj *config.Project, chk config.CheckConfig, store *cache.Store, sc *cache.StatCache, noCache bool) error {
 	var specFiles []string
 	var roots []string

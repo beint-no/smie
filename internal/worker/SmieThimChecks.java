@@ -8,7 +8,7 @@ import java.util.regex.Pattern;
 
 /**
  * Pure JDK 27 implementation of all 4 Thim build-wide verification gates
- * (zero Gradle dependency, runs in-process inside SmieWorker):
+ * (runs inside SmieWorker):
  * 1. thim-message-usage  (ThimMessageUsageCheck)
  * 2. thim-icon-usage     (ThimIconUsageCheck)
  * 3. thim-css-usage      (ThimCssUsageCheck: !important, unused classes/#ids/--vars, unstyled HTML classes)

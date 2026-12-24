@@ -15,9 +15,6 @@ import (
 	"github.com/beint-no/smie/internal/maven"
 )
 
-// The heap has to hold compilers for every worktree that builds at the same time.
-const workerHeap = "6g"
-
 func runDir() string { return filepath.Join(maven.SmieHome(), "run") }
 
 // socketPath returns where a worker listens. Unix socket paths are limited to about 100 bytes, so a long SMIE_HOME

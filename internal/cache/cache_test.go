@@ -241,3 +241,36 @@ func TestGCKeepsWhatIsUsed(t *testing.T) {
 		t.Error("removed the wrong entry")
 	}
 }
+
+// Another worktree can read an entry while a build without a cache writes it again.
+func TestOverwrittenEntryIsNeverMissing(t *testing.T) {
+	s := &Store{Dir: t.TempDir()}
+	key := Key("m")
+	src := [2]string{write(t, filepath.Join(t.TempDir(), "a"), "one"), write(t, filepath.Join(t.TempDir(), "b"), "two")}
+	if err := s.PutJar(key, "m", src[0], "abi", nil); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		for i := range 300 {
+			if err := s.Overwrite(true).PutJar(key, "m", src[(i+1)%2], "abi", nil); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	for {
+		if b, err := os.ReadFile(s.JarPath(key)); err != nil || (string(b) != "one" && string(b) != "two") {
+			t.Fatalf("%q %v", b, err)
+		}
+		select {
+		case err := <-done:
+			if err != nil || read(t, s.JarPath(key)) != "one" {
+				t.Fatalf("the last build did not win: %v", err)
+			}
+			return
+		default:
+		}
+	}
+}

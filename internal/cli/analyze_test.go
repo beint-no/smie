@@ -12,11 +12,12 @@ import (
 )
 
 func TestAnalyzeCLI_OutDiffRankAndFailOn(t *testing.T) {
+	testkit.Home(t)
 	dir := t.TempDir()
 	testkit.Write(t, dir, map[string]string{
-		"settings.gradle.kts": `include("mod-a")
-include("mod-b")
-`,
+		"smie.toml":       "[workspace]\nname = \"w\"\nmodules = [\"mod-a\", \"mod-b\"]\n",
+		"mod-a/smie.toml": "",
+		"mod-b/smie.toml": "",
 		"mod-a/src/main/kotlin/a/A.kt": `package a
 import java.util.Date
 fun a(flag: Boolean) {
@@ -30,7 +31,7 @@ fun b() { println("b") }
 	})
 
 	out1 := filepath.Join(t.TempDir(), "baseline.json")
-	code := cli.Run([]string{"analyze", "--gradle", "--rank", "--out", out1, dir})
+	code := cli.Run([]string{"analyze", "--rank", "--out", out1, dir})
 	if code != 0 {
 		t.Fatalf("default audit mode (--fail-on none) must exit 0, got %d", code)
 	}
@@ -48,13 +49,13 @@ fun b() { println("b") }
 	}
 
 	// --fail-on warning must exit 1
-	if code := cli.Run([]string{"analyze", "--gradle", "--rank", "--fail-on", "warning", dir}); code != 1 {
+	if code := cli.Run([]string{"analyze", "--rank", "--fail-on", "warning", dir}); code != 1 {
 		t.Fatalf("expected exit 1 with --fail-on warning, got %d", code)
 	}
 
 	// --module mod-a scopes to mod-a only
 	outModA := filepath.Join(t.TempDir(), "moda.json")
-	if code := cli.Run([]string{"analyze", "--gradle", "--module", "mod-a", "--out", outModA, dir}); code != 0 {
+	if code := cli.Run([]string{"analyze", "--module", "mod-a", "--out", outModA, dir}); code != 0 {
 		t.Fatalf("module scoped analyze failed: %d", code)
 	}
 	rawA, _ := os.ReadFile(outModA)
@@ -81,11 +82,11 @@ fun b() { println("b") }
 `,
 	})
 	// --diff with --fail-on warning should fail because URI is a NEW warning
-	if code := cli.Run([]string{"analyze", "--gradle", "--diff", out1, "--fail-on", "warning", dir}); code != 1 {
+	if code := cli.Run([]string{"analyze", "--diff", out1, "--fail-on", "warning", dir}); code != 1 {
 		t.Fatalf("expected exit 1 on new warning in --diff, got %d", code)
 	}
 	// --diff with --fail-on error should exit 0 (new finding is warning, not error)
-	if code := cli.Run([]string{"analyze", "--gradle", "--diff", out1, "--fail-on", "error", dir}); code != 0 {
+	if code := cli.Run([]string{"analyze", "--diff", out1, "--fail-on", "error", dir}); code != 0 {
 		t.Fatalf("expected exit 0 on --diff --fail-on error, got %d", code)
 	}
 }

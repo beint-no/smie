@@ -1,7 +1,7 @@
 # Smie
 
-A build tool for Kotlin and Java applications and libraries on JDK 27. It replaces Gradle: Eteo, ReAI, Utin
-and our libraries are built with it.
+A fast build tool for Kotlin and Java applications and libraries. It follows the latest JDK and Kotlin and supports no
+older versions.
 
 Smie knows our stack (Kotlin, KSP, Vev, Thim, Riss, Pgway, Spring Boot), so an application needs no plugins and no build
 logic. Each module has a `smie.toml` with its dependencies and little else.
@@ -9,10 +9,9 @@ logic. Each module has a `smie.toml` with its dependencies and little else.
 ## Use
 
 ```sh
-smie import-gradle      # create smie.toml files and list what could not be converted
 smie build              # compile and package
 smie check              # build, then run every check and every test
-smie analyze --rank     # static analysis over compiled bytecode and Kotlin sources (works on Smie and Gradle repos)
+smie analyze --rank     # static analysis over compiled bytecode and Kotlin sources
 smie test core          # tests of one module
 smie run web-app        # start an application with its [dev] settings
 smie dist               # layers for a container image in .smie/dist/<module>/
@@ -30,7 +29,7 @@ Every command takes `--json`. Use `--locked` in CI and deployments: it fails whe
 ## Install
 
 Download a binary and `SHA256SUMS` from the [latest release](https://github.com/beint-no/smie/releases/latest), or run
-`make install` in a checkout. Smie needs JDK 27, Kotlin 2.5.20-Beta1 or newer, and PostgreSQL 19 for modules that use Vev or Pgway.
+`make install` in a checkout. Smie needs the latest JDK, and the latest PostgreSQL for modules that use Vev or Pgway.
 
 ## Configuration
 
@@ -39,7 +38,6 @@ Download a binary and `SHA256SUMS` from the [latest release](https://github.com/
 [workspace]
 name = "shop"
 group = "com.example"
-kotlin = "2.5.20-Beta1"
 spring_boot = "4.2.1"
 modules = ["core", "web-app"]
 
@@ -64,8 +62,9 @@ KEY_FILE = "$ROOT/dev-credentials/key.p12"
 KEY_PEM = "@$ROOT/dev-credentials/key.pem"   # the content of the file
 ```
 
-Unknown keys are errors. `api_deps`, `compile_only`, `runtime_only`, `test_deps` and `test_runtime_only` work as in Gradle.
-Kotlin's own libraries need no version; they follow the compiler.
+Unknown keys are errors. `api_deps`, `compile_only`, `runtime_only`, `test_deps` and `test_runtime_only` work like the
+configurations of the same names in Gradle.
+Smie brings the latest Kotlin; `kotlin` in `[workspace]` picks another version. Kotlin's own libraries follow the compiler.
 
 Modules can also say how they differ from the usual layout:
 
@@ -138,7 +137,7 @@ CMD ["java", "-jar", "/app/application.jar"]
   Run it before `smie check` in a deployment, so that the checks reuse those classes instead of compiling once more.
 - Dependency versions are resolved the way Gradle does it, and `smie.lock` pins every file by SHA-256, including the
   compiler and all tools.
-- Checks run against a shared PostgreSQL 19 in `~/.smie/pg19`, separate from any database you use.
+- Checks run against a shared PostgreSQL in `~/.smie`, separate from any database you use.
 
 ## What `smie check` covers
 
@@ -147,32 +146,20 @@ references; build conventions; unused module dependencies; AgentsAPI links; imag
 
 A check that finds nothing to look at fails.
 
-## What Smie does not do
-
-- Android apps.
-- Gradle plugins, and tests that start Gradle.
-
-These stay on Gradle. `smie import-gradle` lists what it could not convert.
+Smie does not build Android apps.
 
 ## Speed
 
-`bench/compare.py` times both tools on two checkouts of the same application.
+Seconds for an application with 216 modules and 130,000 lines of Kotlin, on an 18-core Mac:
 
-Seconds on an 18-core Mac in December 2026, with both tools warmed up:
-
-| | ReAI, Gradle | ReAI, Smie | Eteo, Gradle | Eteo, Smie |
-|---|---:|---:|---:|---:|
-| Start the app after an edit in a function in `web-app` | 9.9 | 3.1 | 1.6 | 0.7 |
-| The same in a central module | 3.7 | 0.3 | | |
-| Start the app after adding a function to a central module | 14.4 | 11.7 | | |
-| Nothing changed | 3.3 | 0.1 | 0.5 | 0.04 |
-| `check` with nothing changed | 3.3 | 0.2 | 0.5 | 0.4 |
-| A new worktree of a commit built before | 23.4 | 0.9 | | |
-| Everything, without a cache | 66 | 41 | 19.6 | 3.2 |
-| Package for deployment after an edit in `web-app` | 14.7 | 12.0 | 6.3 | 1.3 |
-
-Gradle packages incrementally compiled classes in the last row. Smie compiles them from scratch, on all cores and while
-the symbol processors still run. The first edit of `web-app` in a checkout takes Smie about 12 seconds.
+| | |
+|---|---:|
+| Nothing changed | 0.1 |
+| `check` with nothing changed | 0.2 |
+| Start the app after an edit in a function | 0.3 to 3.1 |
+| A new worktree of a commit built before | 0.9 |
+| Package for deployment after an edit in the largest module | 12 |
+| Everything, without a cache | 41 |
 
 ## Work on Smie
 

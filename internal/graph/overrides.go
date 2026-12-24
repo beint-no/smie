@@ -51,7 +51,7 @@ func ApplyLocalOverrides(
 		}
 		absDir = filepath.Clean(absDir)
 		if _, err := os.Stat(filepath.Join(absDir, "smie.toml")); err != nil {
-			return fmt.Errorf("override %q -> %s: missing smie.toml (run `smie import-gradle` in %s first)", pat, absDir, absDir)
+			return fmt.Errorf("override %q -> %s: missing smie.toml", pat, absDir)
 		}
 		ot, ok := byDir[absDir]
 		if !ok {

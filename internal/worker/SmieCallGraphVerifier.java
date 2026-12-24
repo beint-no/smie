@@ -10,7 +10,7 @@ import java.util.jar.JarFile;
 
 /**
  * Pure JDK 27 Class-File API verifier for cross-service Vev {@code Db} transaction boundaries
- * and multi-tenant isolation (zero Gradle dependency, reads compiled module JARs or directories).
+ * and multi-tenant isolation (reads compiled module JARs or directories).
  *
  * Enforces all 8 Vev call-graph rules:
  * 1. READ->WRITE

@@ -175,8 +175,6 @@ func (p *Pool) start() error {
 		return err
 	}
 	args := []string{
-		"-Xmx" + workerHeap,
-		"-XX:+UseParallelGC",
 		// The compiler, KSP and the checks need far more than the default 240 MB for compiled code. When it is full the JVM
 		// throws code away and runs interpreted.
 		"-XX:ReservedCodeCacheSize=1g",
@@ -185,7 +183,15 @@ func (p *Pool) start() error {
 		"-Dsmie.compiler.cp=" + strings.Join(p.compilerCp, string(os.PathListSeparator)),
 	}
 
-	if os.Getenv("SMIE_NO_DAEMON") != "1" {
+	if os.Getenv("SMIE_NO_DAEMON") == "1" {
+		args = append([]string{"-Xmx6g", "-XX:+UseParallelGC"}, args...) // one build, so throughput is all that counts
+	} else {
+		// One worker holds the compilers of every worktree that builds at the same time. G1 is given a lot of the machine and
+		// returns what it does not use after a few idle seconds. Parallel GC never does.
+		args = append([]string{
+			"-XX:MaxRAMPercentage=40", "-XX:+UseG1GC", "-XX:GCTimeRatio=9",
+			"-XX:MinHeapFreeRatio=10", "-XX:MaxHeapFreeRatio=30", "-XX:G1PeriodicGCInterval=10000",
+		}, args...)
 		// Everything that decides how the worker behaves is in its address, so a changed compiler, JDK or worker gets a
 		// new process while other worktrees keep using the old one.
 		sum := sha256.Sum256([]byte(strings.Join(append(args, code, jdk.ID), "\x00")))

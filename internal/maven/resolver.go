@@ -1,7 +1,6 @@
 package maven
 
 import (
-	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -30,12 +29,10 @@ var ClientName = "smie"
 // Resolver downloads Maven modules into SMIE_HOME/repo and resolves dependency graphs.
 //
 // ~/.m2 is never read: it may hold a local build published under a released version, which would make one machine
-// build something different from every other. Files Gradle has already downloaded are reused when their checksum
-// matches, so moving a project from Gradle does not download everything from Maven Central again.
+// build something different from every other.
 type Resolver struct {
 	Repos  []string
 	Dir    string
-	Gradle string // Gradle's download cache
 	Client *http.Client
 
 	metas sync.Map // GAV -> func() (*moduleMeta, error)
@@ -51,11 +48,9 @@ func NewResolver(repos []string) *Resolver {
 	if len(repos) == 0 {
 		repos = []string{central}
 	}
-	home, _ := os.UserHomeDir()
 	return &Resolver{
-		Repos:  repos,
-		Gradle: filepath.Join(home, ".gradle", "caches", "modules-2", "files-2.1"),
-		Dir:    filepath.Join(SmieHome(), "repo"),
+		Repos: repos,
+		Dir:   filepath.Join(SmieHome(), "repo"),
 		Client: &http.Client{
 			Timeout:   5 * time.Minute,
 			Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, MaxIdleConnsPerHost: 8, IdleConnTimeout: 90 * time.Second, ForceAttemptHTTP2: true},
@@ -623,9 +618,6 @@ func (r *Resolver) ensureFile(c Coord, file string) (string, string, error) {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return "", "", err
 	}
-	if sum, ok := r.copyFromGradle(c, file, dst); ok {
-		return dst, sum, nil
-	}
 	var lastErr error
 	for _, repo := range sources(r.Repos) {
 		url := repo + "/" + c.dirPath() + "/" + file
@@ -666,33 +658,6 @@ func (r *Resolver) fetchRetrying(url, dst string) (string, error) {
 		time.Sleep(min(time.Duration(250<<attempt)*time.Millisecond, 8*time.Second))
 	}
 	return "", lastErr
-}
-
-// copyFromGradle copies a file from Gradle's cache, where each file sits in a directory named after its SHA-1.
-func (r *Resolver) copyFromGradle(c Coord, file, dst string) (string, bool) {
-	matches, _ := filepath.Glob(filepath.Join(r.Gradle, c.Group, c.Artifact, c.Version, "*", filepath.Base(file)))
-	for _, m := range matches {
-		data, err := os.ReadFile(m)
-		if err != nil {
-			continue
-		}
-		// Gradle drops leading zeros from the directory name.
-		if s1 := sha1.Sum(data); strings.TrimLeft(hex.EncodeToString(s1[:]), "0") != strings.TrimLeft(filepath.Base(filepath.Dir(m)), "0") {
-			continue
-		}
-		tmp, err := os.CreateTemp(filepath.Dir(dst), ".copy-*")
-		if err != nil {
-			return "", false
-		}
-		defer os.Remove(tmp.Name())
-		_, err = tmp.Write(data)
-		if errors.Join(err, tmp.Chmod(0o644), tmp.Sync(), tmp.Close()) != nil || os.Rename(tmp.Name(), dst) != nil {
-			return "", false
-		}
-		sum := sha256.Sum256(data)
-		return hex.EncodeToString(sum[:]), true
-	}
-	return "", false
 }
 
 func (r *Resolver) waitForPause() {
