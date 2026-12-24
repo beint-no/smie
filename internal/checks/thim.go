@@ -23,7 +23,7 @@ var thimUsageExts = map[string]bool{
 
 func hasAnyThimModule(proj *config.Project, buildRes *graph.BuildResult) bool {
 	for _, id := range buildRes.ModuleOrder {
-		if m := proj.Modules[id]; m != nil && m.Thim != nil && m.Thim.Enabled {
+		if m := proj.Modules[id]; proj.Thim != "" && m != nil && m.Thim != nil && m.Thim.Enabled {
 			return true
 		}
 	}

@@ -103,6 +103,12 @@ func WorkspaceRequest(proj *config.Project) maven.Request {
 	}
 	tool(compilerTool(proj))
 	tool(JUnitTool(proj))
+	if proj.Vev != "" {
+		tool(VevTool(proj))
+	}
+	if proj.Thim != "" { // also on its own, when modules use it together with other processors
+		tool(ThimTool(proj))
+	}
 	for _, id := range proj.ModuleOrder {
 		m := proj.Modules[id]
 		for _, list := range [][]string{m.MavenDeps, m.MavenAPIDeps, m.CompileOnlyMaven, m.RuntimeOnlyMaven} {
@@ -119,9 +125,6 @@ func WorkspaceRequest(proj *config.Project) maven.Request {
 		if roots := processorTool(proj, m); len(roots) > 0 {
 			tool(roots)
 			tool(kspTool(proj))
-		}
-		if m.Vev != nil && (m.Vev.Enabled || m.Vev.VerifyTableUsage) && proj.Vev != "" {
-			tool(VevTool(proj))
 		}
 		if m.Pgway != nil && m.Pgway.Enabled && proj.Pgway != "" {
 			tool(PgwayTool(proj))

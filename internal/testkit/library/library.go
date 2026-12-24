@@ -18,9 +18,28 @@ import (
 	"github.com/beint-no/smie/internal/publish"
 )
 
-// Use packs a library as it would be published and returns the lines of [workspace] that use it.
-// The version contains a hash of its sources, because the tests share a cache of downloads and a version never changes there.
-func Use(t *testing.T, name string) string {
+// Use packs libraries as they would be published and returns the lines of [workspace] that use them. The versions
+// contain a hash of the sources, because the tests share a cache of downloads and a version never changes there.
+func Use(t *testing.T, names ...string) string {
+	t.Helper()
+	files := map[string][]byte{}
+	lines := ""
+	for _, name := range names {
+		lines += fmt.Sprintf("%s = %q\n", name, pack(t, name, files))
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if content, ok := files[r.URL.Path]; ok {
+			_, _ = w.Write(content)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(server.Close)
+	return lines + fmt.Sprintf("repositories = [%q, %q]\n", server.URL, "https://repo.maven.apache.org/maven2")
+}
+
+// pack adds the files of a library's artifacts and returns its version.
+func pack(t *testing.T, name string, files map[string][]byte) string {
 	t.Helper()
 	_, file, _, _ := runtime.Caller(0)
 	dir := filepath.Join(filepath.Dir(file), "../../..", name)
@@ -61,24 +80,10 @@ func Use(t *testing.T, name string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	files := map[string][]byte{}
 	for _, a := range artifacts {
 		for suffix, content := range a.Files {
 			files["/"+a.Dir()+"/"+a.Coord.Artifact+"-"+a.Coord.Version+suffix] = content
 		}
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if content, ok := files[r.URL.Path]; ok {
-			_, _ = w.Write(content)
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	t.Cleanup(server.Close)
-	return strings.Join([]string{
-		fmt.Sprintf("%s = %q", name, proj.Version),
-		`kotlin = "2.5.20-Beta1"`,
-		`ksp = "2.3.16"`,
-		fmt.Sprintf("repositories = [%q, %q]", server.URL, "https://repo.maven.apache.org/maven2"),
-	}, "\n") + "\n"
+	return proj.Version
 }
