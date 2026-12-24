@@ -233,18 +233,6 @@ func (sc *StatCache) hashDir(dir string) (string, error) {
 	return sc.ComputeKeyFast(nil, dir, files)
 }
 
-// HashPath hashes a file or a directory, which must exist.
-func (sc *StatCache) HashPath(path string) (string, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return "", err
-	}
-	if info.IsDir() {
-		return sc.HashDir(path)
-	}
-	return sc.HashFile(path)
-}
-
 // ComputeKeyFast hashes named components and files. File names are relative to baseDir, so worktrees share keys.
 func (sc *StatCache) ComputeKeyFast(components map[string]string, baseDir string, files []string) (string, error) {
 	h := sha256.New()

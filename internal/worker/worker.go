@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net"
 	"os"
 	"os/exec"
 	"path"
@@ -136,45 +135,66 @@ type Pool struct {
 	jobs       int
 
 	mu      sync.Mutex
-	started bool
-	cmd     *exec.Cmd
-	conn    net.Conn
-	stdin   io.WriteCloser
-	pending map[string]chan Response
+	session *session // nil until the first request, and after the shared worker went away
+	err     error    // why no worker could be started
 	seq     atomic.Int64
-	err     error
+}
+
+// session is one connection to a worker with the requests that wait for it.
+type session struct {
+	in  io.WriteCloser
+	cmd *exec.Cmd // the private worker, nil for the shared one
+
+	mu      sync.Mutex
+	pending map[string]chan Response
+	closed  bool
 }
 
 // NewPool returns a client for the worker that runs the Kotlin compiler found on compilerCp.
 func NewPool(compilerCp []string, jobs int) *Pool {
-	return &Pool{compilerCp: compilerCp, jobs: jobs, pending: make(map[string]chan Response)}
+	return &Pool{compilerCp: compilerCp, jobs: jobs}
 }
 
-func (p *Pool) ensureStarted() error {
+func (p *Pool) connect() (*session, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.started {
-		return p.err
+	if p.session == nil && p.err == nil {
+		p.session, p.err = p.start()
 	}
-	p.started = true
-	p.err = p.start()
-	return p.err
+	return p.session, p.err
 }
 
-func (p *Pool) start() error {
+// drop forgets a session that ended, unless another request already replaced it.
+func (p *Pool) drop(s *session) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.session == s {
+		p.session = nil
+	}
+	_ = s.in.Close()
+}
+
+func newSession(in io.WriteCloser, out io.Reader, cmd *exec.Cmd) *session {
+	s := &session{in: in, cmd: cmd, pending: make(map[string]chan Response)}
+	go s.readLoop(out)
+	return s
+}
+
+func (p *Pool) start() (*session, error) {
 	jdk, err := FindJDK()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	code, err := compileTool("worker", workerSources, "")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	args := []string{
 		// The compiler, KSP and the checks need far more than the default 240 MB for compiled code. When it is full the JVM
 		// throws code away and runs interpreted.
 		"-XX:ReservedCodeCacheSize=1g",
 		"-XX:MetaspaceSize=1g",
+		"-XX:+ExitOnOutOfMemoryError", // a worker that ran out of memory would fail every later build
 		"--sun-misc-unsafe-memory-access=allow",
 		"-Dsmie.compiler.cp=" + strings.Join(p.compilerCp, string(os.PathListSeparator)),
 	}
@@ -193,109 +213,98 @@ func (p *Pool) start() error {
 		sum := sha256.Sum256([]byte(strings.Join(append(args, code, jdk.ID), "\x00")))
 		sock, err := socketPath(hex.EncodeToString(sum[:8]))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		conn, err := connectOrStart(jdk, args, code, sock)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		p.conn, p.stdin = conn, conn
-		go p.readLoop(conn)
-		return nil
+		return newSession(conn, conn, nil), nil
 	}
 
 	args = append(args, "-Dsmie.jobs="+strconv.Itoa(max(p.jobs, 1)), "-cp", code, "SmieWorker")
 	cmd := exec.Command(jdk.Tool("java"), args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start SmieWorker: %w", err)
+		return nil, fmt.Errorf("start SmieWorker: %w", err)
 	}
-	p.cmd, p.stdin = cmd, stdin
-	go p.readLoop(stdout)
-	return nil
+	return newSession(stdin, stdout, cmd), nil
 }
 
-func (p *Pool) readLoop(r io.Reader) {
+func (s *session) readLoop(r io.Reader) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), 128*1024*1024)
 	for scanner.Scan() {
-		line := scanner.Bytes()
 		var resp Response
-		if err := json.Unmarshal(line, &resp); err != nil {
+		if json.Unmarshal(scanner.Bytes(), &resp) != nil {
 			continue
 		}
-		p.mu.Lock()
-		ch := p.pending[resp.ID]
-		delete(p.pending, resp.ID)
-		p.mu.Unlock()
+		s.mu.Lock()
+		ch := s.pending[resp.ID]
+		delete(s.pending, resp.ID)
+		s.mu.Unlock()
 		if ch != nil {
 			ch <- resp
 		}
 	}
-	p.mu.Lock()
-	for id, ch := range p.pending {
-		ch <- Response{ID: id, Error: "the compiler worker exited unexpectedly", lost: true}
-		delete(p.pending, id)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	for id, ch := range s.pending {
+		ch <- lostResponse(id)
 	}
-	p.mu.Unlock()
+	clear(s.pending)
 }
 
-func (p *Pool) resetConnection() {
-	p.mu.Lock()
-	if p.conn != nil {
-		_ = p.conn.Close()
-		p.conn = nil
-	}
-	p.stdin = nil
-	p.started = false
-	p.err = nil
-	p.mu.Unlock()
+func lostResponse(id string) Response {
+	return Response{ID: id, Error: "the compiler worker exited unexpectedly", lost: true}
 }
 
+func (s *session) send(id string, line []byte) Response {
+	ch := make(chan Response, 1)
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return lostResponse(id)
+	}
+	s.pending[id] = ch
+	if _, err := s.in.Write(line); err != nil {
+		delete(s.pending, id)
+		s.mu.Unlock()
+		return lostResponse(id)
+	}
+	s.mu.Unlock()
+	return <-ch
+}
+
+// call sends a request, and once more to a new worker when the shared one went away.
 func (p *Pool) call(payload map[string]any) (Response, error) {
-	for attempt := 0; attempt < 2; attempt++ {
-		if err := p.ensureStarted(); err != nil {
-			return Response{}, err
-		}
-		id := strconv.FormatInt(p.seq.Add(1), 10)
-		payload["id"] = id
-		data, err := json.Marshal(payload)
+	id := strconv.FormatInt(p.seq.Add(1), 10)
+	payload["id"] = id
+	line, err := json.Marshal(payload)
+	if err != nil {
+		return Response{}, err
+	}
+	line = append(line, '\n')
+	for retry := false; ; retry = true {
+		s, err := p.connect()
 		if err != nil {
 			return Response{}, err
 		}
-		ch := make(chan Response, 1)
-
-		p.mu.Lock()
-		isSocket := p.conn != nil
-		p.pending[id] = ch
-		_, writeErr := p.stdin.Write(append(data, '\n'))
-		if writeErr != nil {
-			delete(p.pending, id)
-			p.mu.Unlock()
-			if attempt == 0 && isSocket {
-				p.resetConnection()
-				continue
-			}
-			return Response{}, writeErr
+		resp := s.send(id, line)
+		if !resp.lost || retry || s.cmd != nil {
+			return resp, nil
 		}
-		p.mu.Unlock()
-
-		resp := <-ch
-		if resp.lost && attempt == 0 && isSocket {
-			p.resetConnection()
-			continue
-		}
-		return resp, nil
+		p.drop(s)
 	}
-	return Response{}, fmt.Errorf("SmieWorker connection failed after retry")
 }
 
 func (p *Pool) Compile(req CompileRequest) (Response, error) {
@@ -429,25 +438,18 @@ func (p *Pool) JavaExec(classpath []string, mainClass string, args []string) (Re
 
 func (p *Pool) Close() error {
 	p.mu.Lock()
-	if !p.started {
-		p.mu.Unlock()
-		return nil
-	}
-	conn := p.conn
-	stdin := p.stdin
-	cmd := p.cmd
+	s := p.session
+	p.session = nil
 	p.mu.Unlock()
-
-	if conn != nil {
-		_, _ = conn.Write([]byte("{\"op\":\"shutdown\"}\n"))
-		return conn.Close()
-	}
-	if cmd == nil {
+	if s == nil {
 		return nil
 	}
-	_, _ = stdin.Write([]byte("{\"op\":\"shutdown\"}\n"))
-	_ = stdin.Close()
-	return cmd.Wait()
+	_, _ = s.in.Write([]byte("{\"op\":\"shutdown\"}\n"))
+	err := s.in.Close()
+	if s.cmd != nil {
+		return s.cmd.Wait()
+	}
+	return err
 }
 
 func nonNil(s []string) []string {

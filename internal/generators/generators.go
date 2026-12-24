@@ -352,18 +352,8 @@ func runGraphQL(proj *config.Project, m *config.Module, gen config.GeneratorConf
 	}
 	schemaPath := proj.Path(m, gen.Schema)
 	docsDir := proj.Path(m, gen.Inputs[0])
-	resp, err := pool.JavaExec([]string{runnerDir}, "smie.graphql.SmieGraphqlMain", []string{schemaPath, docsDir, gen.Package, outDir})
-	if err != nil {
-		return err
-	}
-	if !resp.OK {
-		if resp.Error != "" {
-			return fmt.Errorf("GraphQL codegen failed: %s", resp.Error)
-		}
-		if len(resp.Diagnostics) > 0 {
-			return fmt.Errorf("GraphQL codegen failed: %s", resp.Diagnostics[0].Message)
-		}
-		return fmt.Errorf("GraphQL codegen failed")
+	if err := pool.RunTool([]string{runnerDir}, "smie.graphql.SmieGraphqlMain", schemaPath, docsDir, gen.Package, outDir); err != nil {
+		return fmt.Errorf("GraphQL codegen failed: %w", err)
 	}
 	return nil
 }
@@ -380,20 +370,7 @@ func runJavaExec(
 	for i, a := range gen.Args {
 		args[i] = expandVars(proj, m, outDir, a)
 	}
-	resp, err := pool.JavaExec(cp, gen.MainClass, args)
-	if err != nil {
-		return err
-	}
-	if !resp.OK {
-		if resp.Error != "" {
-			return fmt.Errorf("%s", resp.Error)
-		}
-		if len(resp.Diagnostics) > 0 {
-			return fmt.Errorf("%s", resp.Diagnostics[0].Message)
-		}
-		return fmt.Errorf("java-exec %s failed", gen.MainClass)
-	}
-	return nil
+	return pool.RunTool(cp, gen.MainClass, args...)
 }
 
 func runShellExec(proj *config.Project, m *config.Module, gen config.GeneratorConfig, outDir string) error {
