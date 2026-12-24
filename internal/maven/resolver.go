@@ -17,15 +17,21 @@ import (
 	"time"
 )
 
+const (
+	central = "https://repo1.maven.org/maven2"
+	// Google's copy of Maven Central. Central limits how much one address may download, which build servers run into.
+	// New releases arrive here later, and a missing file is then downloaded from Central.
+	centralMirror = "https://maven-central-eu.storage-download.googleapis.com/maven2"
+)
+
+// ClientName is sent to Maven repositories.
+var ClientName = "smie"
+
 // Resolver downloads Maven modules into SMIE_HOME/repo and resolves dependency graphs.
 //
 // ~/.m2 is never read: it may hold a local build published under a released version, which would make one machine
 // build something different from every other. Files Gradle has already downloaded are reused when their checksum
 // matches, so moving a project from Gradle does not download everything from Maven Central again.
-// clientName is sent to Maven repositories. Maven Central refuses Go's default name and asks for a caching proxy.
-// TEMPORARY: until we have one, Smie uses the name of the tool it replaces. Remove this with the proxy.
-const clientName = "Gradle/9.9.4"
-
 type Resolver struct {
 	Repos  []string
 	Dir    string
@@ -43,7 +49,7 @@ type Resolver struct {
 
 func NewResolver(repos []string) *Resolver {
 	if len(repos) == 0 {
-		repos = []string{"https://repo1.maven.org/maven2"}
+		repos = []string{central}
 	}
 	home, _ := os.UserHomeDir()
 	return &Resolver{
@@ -621,8 +627,8 @@ func (r *Resolver) ensureFile(c Coord, file string) (string, string, error) {
 		return dst, sum, nil
 	}
 	var lastErr error
-	for _, repo := range r.Repos {
-		url := strings.TrimRight(repo, "/") + "/" + c.dirPath() + "/" + file
+	for _, repo := range sources(r.Repos) {
+		url := repo + "/" + c.dirPath() + "/" + file
 		sum, err := r.fetchRetrying(url, dst)
 		if err == nil {
 			return dst, sum, nil
@@ -630,6 +636,19 @@ func (r *Resolver) ensureFile(c Coord, file string) (string, string, error) {
 		lastErr = err
 	}
 	return "", "", fmt.Errorf("%s: %w", c, lastErr)
+}
+
+// sources returns where to download from. The mirror is not among the repositories of the workspace, because those are
+// part of smie.lock, and its checksums hold for both.
+func sources(repos []string) []string {
+	var out []string
+	for _, repo := range repos {
+		if repo = strings.TrimRight(repo, "/"); repo == central {
+			out = append(out, centralMirror)
+		}
+		out = append(out, repo)
+	}
+	return out
 }
 
 func (r *Resolver) fetchRetrying(url, dst string) (string, error) {
@@ -702,7 +721,7 @@ func (r *Resolver) fetch(url, dst string, attempt int) (sum string, retry bool, 
 	if err != nil {
 		return "", false, err
 	}
-	req.Header.Set("User-Agent", clientName)
+	req.Header.Set("User-Agent", ClientName)
 	resp, err := r.Client.Do(req)
 	if err != nil {
 		return "", true, err

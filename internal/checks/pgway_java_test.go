@@ -61,7 +61,7 @@ test_deps = ["org.junit.jupiter:junit-jupiter:6.1.3"]
 	for _, f := range res.Failures {
 		t.Errorf("%+v", f)
 	}
-	if !res.OK || res.Passed < 17 || res.Skipped > 0 {
+	if !res.OK || res.Passed < 20 || res.Skipped > 0 {
 		t.Errorf("passed %d, failed %d, skipped %d", res.Passed, res.Failed, res.Skipped)
 	}
 }

@@ -373,6 +373,8 @@ func saveLastBuildTrace(rootDir string, results map[string]*ModuleResult) {
 	}
 }
 
+// buildSingleModule compiles a module. Sources and generated code decide the cache key of a JAR, so one compiled with
+// generated code that turns out to be outdated is not wrong, only not the one asked for.
 func buildSingleModule(
 	proj *config.Project,
 	m *config.Module,
@@ -383,6 +385,35 @@ func buildSingleModule(
 	sc *cache.StatCache,
 	pool *worker.Pool,
 	opts BuildOptions,
+) *ModuleResult {
+	start := time.Now()
+	for {
+		var confirm func() (bool, []worker.Diagnostic, error)
+		res := compileModule(proj, m, results, mu, deps, store, sc, pool, opts, &confirm)
+		if confirm != nil {
+			same, diags, err := confirm()
+			if err != nil {
+				res = &ModuleResult{ID: m.ID, Status: "failed", Error: err.Error(), Diagnostics: diags}
+			} else if !same {
+				continue // now with the right generated code, which the cache has
+			}
+		}
+		res.DurationMs = time.Since(start).Milliseconds()
+		return res
+	}
+}
+
+func compileModule(
+	proj *config.Project,
+	m *config.Module,
+	results map[string]*ModuleResult,
+	mu *sync.Mutex,
+	deps *maven.Resolution,
+	store *cache.Store,
+	sc *cache.StatCache,
+	pool *worker.Pool,
+	opts BuildOptions,
+	confirm *func() (bool, []worker.Diagnostic, error),
 ) *ModuleResult {
 	mStart := time.Now()
 	failMod := func(errMsg string, diags []worker.Diagnostic) *ModuleResult {
@@ -442,6 +473,9 @@ func buildSingleModule(
 	)
 	if err != nil {
 		return failMod(err.Error(), kspDiags)
+	}
+	if kspOut != nil {
+		*confirm = kspOut.confirm
 	}
 
 	var extraResDirs []string

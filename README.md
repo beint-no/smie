@@ -23,6 +23,8 @@ smie outdated           # newer versions of what smie.toml names
 smie idea               # IntelliJ IDEA project files; run it again after changing smie.toml
 ```
 
+Smie downloads from [Google's mirror](https://maven-central.storage-download.googleapis.com/) of Maven Central, and from Central what the mirror does not have yet.
+
 Every command takes `--json`. Use `--locked` in CI and deployments: it fails when `smie.lock` is out of date.
 
 ## Install
@@ -133,6 +135,7 @@ CMD ["java", "-jar", "/app/application.jar"]
 - After the first edit of a large module in a checkout, only the Kotlin files an edit affects are compiled again. An edit
   inside a function body does not run Thim and Riss again, because they only look at declarations.
 - `smie dist` uses neither shortcut: what you deploy is always generated and compiled from scratch.
+  Run it before `smie check` in a deployment, so that the checks reuse those classes instead of compiling once more.
 - Dependency versions are resolved the way Gradle does it, and `smie.lock` pins every file by SHA-256, including the
   compiler and all tools.
 - Checks run against a shared PostgreSQL 19 in `~/.smie/pg19`, separate from any database you use.
@@ -165,11 +168,11 @@ Seconds on an 18-core Mac in December 2026, with both tools warmed up:
 | Nothing changed | 3.3 | 0.1 | 0.5 | 0.04 |
 | `check` with nothing changed | 3.3 | 0.2 | 0.5 | 0.4 |
 | A new worktree of a commit built before | 23.4 | 0.9 | | |
-| Everything, without a cache | 66 | 51 | 19.6 | 3.5 |
-| Package for deployment after an edit in `web-app` | 14.7 | 23.3 | 6.3 | 1.3 |
+| Everything, without a cache | 66 | 41 | 19.6 | 3.2 |
+| Package for deployment after an edit in `web-app` | 14.7 | 12.0 | 6.3 | 1.3 |
 
-Gradle is faster in the last row for ReAI because it packages incrementally compiled classes. The first edit of `web-app`
-in a checkout takes Smie about 18 seconds.
+Gradle packages incrementally compiled classes in the last row. Smie compiles them from scratch, on all cores and while
+the symbol processors still run. The first edit of `web-app` in a checkout takes Smie about 12 seconds.
 
 ## Work on Smie
 

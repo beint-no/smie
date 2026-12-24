@@ -1,6 +1,9 @@
 package maven
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestCompareVersions(t *testing.T) {
 	cases := []struct {
@@ -31,5 +34,12 @@ func TestParseCoord(t *testing.T) {
 	}
 	if c.GA() != "org.jetbrains.kotlin:kotlin-stdlib" {
 		t.Fatalf("unexpected GA: %s", c.GA())
+	}
+}
+
+func TestCentralIsReadThroughItsMirrorFirst(t *testing.T) {
+	got := sources([]string{"https://repo.example.com/a/", central + "/"})
+	if want := []string{"https://repo.example.com/a", centralMirror, central}; !slices.Equal(got, want) {
+		t.Errorf("got %v", got)
 	}
 }

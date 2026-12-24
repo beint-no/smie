@@ -305,6 +305,8 @@ public class SmieWorker {
         if (!moduleName.isEmpty()) args.addAll(List.of("-module-name", moduleName));
         if (!classpath.isEmpty()) args.addAll(List.of("-classpath", String.join(File.pathSeparator, classpath)));
         args.addAll(extraArgs);
+        // One thread per core writes the classes. They are the same whatever the number of threads.
+        if (extraArgs.stream().noneMatch(a -> a.startsWith("-Xbackend-threads"))) args.add("-Xbackend-threads=0");
         return args;
     }
 

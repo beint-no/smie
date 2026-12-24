@@ -2,6 +2,7 @@ package graph
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -19,6 +20,10 @@ type KSPOutput struct {
 	KotlinDir   string
 	JavaDir     string
 	ResourceDir string
+
+	// confirm is set when the code is only expected to be right, because the processors are still running. It waits for
+	// them, puts what they generated in place, and says whether that is the same.
+	confirm func() (same bool, diags []worker.Diagnostic, err error)
 }
 
 // RunModuleKSP runs KSP2 in-process inside SmieWorker for Thim, Riss, and/or generic [ksp] processors.
@@ -254,17 +259,20 @@ func RunModuleKSP(
 	}
 
 	// Thim and Riss look at declarations only, so an edit inside a function body can reuse what they generated before.
-	// Other processors might read the source text. What ships is always generated from exactly its own sources.
+	// Other processors might read the source text. What ships is always generated from exactly its own sources, but the
+	// compiler can start on the earlier code meanwhile.
+	expected := false
 	sameDeclarations := ""
 	if !hasGeneric {
 		if sameDeclarations, err = declarationsKey(sc, components, proj.RootDir, allSrcFiles); err != nil {
 			return nil, nil, err
 		}
-		if earlier, ok := store.GetResult(sameDeclarations); ok && !noCache && !scratch {
-			if store.GetDir(string(earlier), kspBase) {
+		if earlier, ok := store.GetResult(sameDeclarations); ok && !noCache && store.GetDir(string(earlier), kspBase) {
+			if !scratch {
 				syncRissSpec(proj, safeMod, outRes, hasRiss)
 				return &KSPOutput{KotlinDir: outKt, JavaDir: outJava, ResourceDir: outRes}, nil, nil
 			}
+			expected = true
 		}
 	}
 
@@ -273,7 +281,12 @@ func RunModuleKSP(
 	if err != nil {
 		return nil, nil, err
 	}
-	defer os.RemoveAll(tmp)
+	running := false
+	defer func() {
+		if !running {
+			os.RemoveAll(tmp)
+		}
+	}()
 	outDir := filepath.Join(tmp, "out")
 	for _, d := range []string{"out/kotlin", "out/java", "out/resources", "classes", "caches", "empty"} {
 		if err := os.MkdirAll(filepath.Join(tmp, d), 0o755); err != nil {
@@ -295,7 +308,7 @@ func RunModuleKSP(
 		}
 	}
 	langVer := kotlinLangVersion(proj.Kotlin)
-	resp, err := pool.RunKSP(worker.KSPRequest{
+	request := worker.KSPRequest{
 		KSPRuntimeCp:      kspRuntimeCp,
 		ProcessorCp:       procCp,
 		ModuleName:        KotlinModuleName(proj, m),
@@ -313,28 +326,74 @@ func RunModuleKSP(
 		JDKHome:           jdk.Home,
 		LanguageVersion:   langVer,
 		APIVersion:        langVer,
-	})
-	if err != nil {
-		return nil, nil, err
 	}
-	if !resp.OK {
-		return nil, resp.Diagnostics, fmt.Errorf("KSP failed (%s): %s", m.ID, formatRespError(resp))
+	finish := func(resp worker.Response, err error) ([]worker.Diagnostic, error) {
+		if err != nil {
+			return nil, err
+		}
+		if !resp.OK {
+			return resp.Diagnostics, fmt.Errorf("KSP failed (%s): %s", m.ID, formatRespError(resp))
+		}
+		if err := sc.CheckUnchanged(append(allSrcFiles, watchedFiles...), watchedDirs...); err != nil {
+			return nil, err
+		}
+		if err := store.Publish(cacheKey, outDir, kspBase, noCache); err != nil {
+			return nil, err
+		}
+		if sameDeclarations != "" {
+			store.Drop(sameDeclarations) // it may name an entry that is gone
+			if err := store.PutResult(sameDeclarations, []byte(cacheKey)); err != nil {
+				return nil, err
+			}
+		}
+		syncRissSpec(proj, safeMod, outRes, hasRiss)
+		return resp.Diagnostics, nil
 	}
+	out := &KSPOutput{KotlinDir: outKt, JavaDir: outJava, ResourceDir: outRes}
+	if !expected {
+		diags, err := finish(pool.RunKSP(request))
+		if err != nil {
+			return nil, diags, err
+		}
+		return out, diags, nil
+	}
+	var resp worker.Response
+	var kspErr error
+	done := make(chan struct{})
+	running = true
+	go func() {
+		defer close(done)
+		resp, kspErr = pool.RunKSP(request)
+	}()
+	out.confirm = func() (bool, []worker.Diagnostic, error) {
+		<-done
+		defer os.RemoveAll(tmp)
+		same := kspErr == nil && resp.OK && sameFiles(outDir, kspBase)
+		diags, err := finish(resp, kspErr)
+		return same, diags, err
+	}
+	return out, nil, nil
+}
 
-	if err := sc.CheckUnchanged(append(allSrcFiles, watchedFiles...), watchedDirs...); err != nil {
-		return nil, nil, err
+// sameFiles says whether two directories hold the same files with the same contents.
+func sameFiles(a, b string) bool {
+	left, errA := cache.CollectFiles(a, []string{"."}, nil)
+	right, errB := cache.CollectFiles(b, []string{"."}, nil)
+	if errA != nil || errB != nil || len(left) != len(right) {
+		return false
 	}
-	if err := store.Publish(cacheKey, outDir, kspBase, noCache); err != nil {
-		return nil, nil, err
-	}
-	if sameDeclarations != "" {
-		store.Drop(sameDeclarations) // it may name an entry that is gone
-		if err := store.PutResult(sameDeclarations, []byte(cacheKey)); err != nil {
-			return nil, nil, err
+	for _, path := range left {
+		rel, err := filepath.Rel(a, path)
+		if err != nil {
+			return false
+		}
+		x, errX := os.ReadFile(path)
+		y, errY := os.ReadFile(filepath.Join(b, rel))
+		if errX != nil || errY != nil || !bytes.Equal(x, y) {
+			return false
 		}
 	}
-	syncRissSpec(proj, safeMod, outRes, hasRiss)
-	return &KSPOutput{KotlinDir: outKt, JavaDir: outJava, ResourceDir: outRes}, resp.Diagnostics, nil
+	return true
 }
 
 // extractRoutes writes the Spring MVC routes of other modules to a file, for Thim to check links and generate methods.
