@@ -44,4 +44,4 @@ renderers bind props to a local variable and write HTML directly; there is no ru
 
 The compiler and runtime do not depend on Spring. The MVC adapter recognizes page-model return types and writes the response. A non-Spring application can call its generated `TemplateSet` directly.
 
-Thim targets released JDK 27 APIs. It uses no preview or incubator feature, so applications do not need `--enable-preview` and generated classes remain compatible with future JVM AOT and startup improvements.
+Thim targets released JDK APIs. It uses no preview or incubator feature, so applications do not need `--enable-preview` and generated classes remain compatible with future JVM AOT and startup improvements.

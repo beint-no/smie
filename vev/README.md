@@ -17,7 +17,7 @@ PGDG RPM and Postgres.app locations.
 
 ```toml
 [workspace]
-vev = "7.0.0"      # the version of Smie
+vev = "X.Y.Z"  # the version of Smie
 ```
 
 In each module that owns SQL:

@@ -19,6 +19,6 @@ junit = "org.junit:junit-bom:6.1.3"
 [publish]
 modules = ["cluster", "compiler", "runtime"]
 name = "Vev"
-description = "SQL-first Kotlin persistence for the latest JDK and PostgreSQL 19"
+description = "SQL-first Kotlin persistence for PostgreSQL"
 developer = "Beint"
 url = "https://github.com/beint-no/smie"

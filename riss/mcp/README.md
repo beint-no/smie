@@ -1,6 +1,6 @@
 # Riss MCP
 
-A build-time [AgentsAPI](../AgentsAPI.md) compiler for MCP and a small tools server. Requires JDK 27.
+A build-time [AgentsAPI](../AgentsAPI.md) compiler for MCP and a small tools server. Requires the latest JDK.
 There are **no dependencies**, including on other Riss modules or test libraries.
 
 The module accepts AgentsAPI 1 JSON and emits a portable tool catalog.

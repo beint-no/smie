@@ -13,4 +13,4 @@ test_deps = [
 ]
 
 [publish]
-description = "Convention-first Spring Boot 4 auto-configuration for Pgway PostgreSQL 19+ migrations."
+description = "Spring Boot auto-configuration for Pgway."

@@ -2,7 +2,7 @@
 
 Thim is a compile-time-safe server-side HTML renderer for Java and Kotlin applications. It validates templates against page models, messages and Spring routes, then generates direct Java renderers. Static HTML is stored as UTF-8 bytes and dynamic values are encoded for their output context.
 
-Thim requires the latest JDK. Its optional MVC adapter targets Spring Framework 7 and Spring Boot 4.
+Thim requires the latest JDK. Its optional MVC adapter targets the latest Spring Framework and Spring Boot.
 
 ## Use
 
@@ -44,7 +44,7 @@ HomePage home() {
 
 ```toml
 [workspace]
-thim = "7.0.0"     # the version of Smie
+thim = "X.Y.Z"  # the version of Smie
 ```
 
 In each module that owns templates:
