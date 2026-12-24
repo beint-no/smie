@@ -533,6 +533,6 @@ func copyDir(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		return cache.Copy(path, filepath.Join(dst, rel))
+		return cache.CopySource(path, filepath.Join(dst, rel))
 	})
 }

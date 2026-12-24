@@ -264,6 +264,15 @@ func Copy(src, dst string) error {
 	return os.Rename(tmp, dst)
 }
 
+// CopySource is Copy for a file that belongs to the user. It never makes a hard link, through which a change to the copy
+// would reach the original.
+func CopySource(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	return copyBytes(src, dst)
+}
+
 func copyBytes(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
