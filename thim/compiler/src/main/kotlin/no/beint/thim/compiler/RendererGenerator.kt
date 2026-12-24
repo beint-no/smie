@@ -73,7 +73,7 @@ internal class RendererGenerator(
         val modelName = model.qualifiedName?.asString() ?: error("$templateName: model must have a qualified name")
         // The suffix differs from the single-file layout's "ThimRenderer" on purpose:
         // incremental Java compilation may keep the registry file's stale class list across the
-        // layout change, and reusing those class names made Gradle delete every renderer class
+        // layout change, and reusing those class names made incremental builds delete every renderer class
         // while recompiling only the edited one.
         val rendererName = modelName.replace(NON_IDENTIFIER_CHARACTER, "_") + "Renderer"
         val code = CodeWriter(staticContent, holderName)

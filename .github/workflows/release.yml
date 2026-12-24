@@ -12,21 +12,17 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  test:
+  version:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
+      # Pull requests test everything, also that the libraries have the version of Smie.
       - name: Check that the tag matches the source
         run: grep -q "Version  *= \"${GITHUB_REF_NAME#v}\"" internal/cli/cli.go
-      - name: Test what needs no downloads (pull requests run everything)
-        run: go test -short ./...
 
   # A version on Maven Central cannot be replaced, so rerun only the jobs that failed.
   library:
-    needs: test
+    needs: version
     strategy:
       fail-fast: false
       matrix:
