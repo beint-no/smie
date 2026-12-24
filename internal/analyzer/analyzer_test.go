@@ -30,11 +30,6 @@ func compileJavaFixtures(t *testing.T, files map[string]string) (rootDir, classe
 		}
 		javaFiles = append(javaFiles, p)
 	}
-	// Create a minimal build.gradle.kts so Gradle auto-discovery works seamlessly too
-	if err := os.WriteFile(filepath.Join(rootDir, "build.gradle.kts"), []byte("// test fixture\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
 	p := worker.NewPool(nil, 2)
 	defer p.Close()
 	resp, err := p.Compile(worker.CompileRequest{
@@ -73,7 +68,7 @@ func hasSymbol(findings []analyzer.Finding, substr string) bool {
 
 func TestBytecodeRules_SecuritySelfInvocationAndAuthorityHierarchy(t *testing.T) {
 	t.Setenv("SMIE_NO_DAEMON", "1")
-	rootDir, _ := compileJavaFixtures(t, map[string]string{
+	rootDir, classesDir := compileJavaFixtures(t, map[string]string{
 		// Minimal Spring & ReAI security annotations + AuthorityHierarchy marker
 		"org/springframework/stereotype/Service.java": `
 package org.springframework.stereotype;
@@ -176,8 +171,9 @@ public class LeakySvc {
 	})
 
 	rep, err := analyzer.Run(analyzer.Options{
-		Dir:   rootDir,
-		Rules: []string{"security-self-invocation"},
+		Dir:         rootDir,
+		ClassInputs: []string{classesDir},
+		Rules:       []string{"security-self-invocation"},
 	})
 	if err != nil {
 		t.Fatalf("analyze failed: %v", err)
@@ -203,7 +199,7 @@ public class LeakySvc {
 
 func TestBytecodeRules_CoreDefectRulesAndFalsePositives(t *testing.T) {
 	t.Setenv("SMIE_NO_DAEMON", "1")
-	rootDir, _ := compileJavaFixtures(t, map[string]string{
+	rootDir, classesDir := compileJavaFixtures(t, map[string]string{
 		"org/springframework/boot/autoconfigure/SpringBootApplication.java": `
 package org.springframework.boot.autoconfigure;
 import java.lang.annotation.*;
@@ -417,7 +413,7 @@ public class GoodCode {
 }`,
 	})
 
-	rep, err := analyzer.Run(analyzer.Options{Dir: rootDir})
+	rep, err := analyzer.Run(analyzer.Options{Dir: rootDir, ClassInputs: []string{classesDir}})
 	if err != nil {
 		t.Fatalf("analyze failed: %v", err)
 	}
@@ -487,7 +483,6 @@ public class GoodCode {
 func TestKotlinSourceRules_TruePositivesAndFalsePositiveGuards(t *testing.T) {
 	dir := t.TempDir()
 	testkit.Write(t, dir, map[string]string{
-		"build.gradle.kts": "// test\n",
 		"src/main/kotlin/demo/Sample.kt": `package demo
 
 import java.math.BigDecimal
@@ -566,8 +561,9 @@ fun demoLogic(flag: Boolean, nullableFlag: Boolean?, items: List<String>, tenant
 	})
 
 	rep, err := analyzer.Run(analyzer.Options{
-		Dir:   dir,
-		Rules: []string{"unused-import", "simplify-boolean-constant", "spring-config-smell"},
+		Dir:         dir,
+		ClassInputs: []string{t.TempDir()},
+		Rules:       []string{"unused-import", "simplify-boolean-constant", "spring-config-smell"},
 	})
 	if err != nil {
 		t.Fatalf("analyze failed: %v", err)

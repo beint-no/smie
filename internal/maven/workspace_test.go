@@ -48,7 +48,6 @@ func (r *repository) add(group, artifact, version string, deps ...string) {
 func serve(t *testing.T) (*repository, []string) {
 	t.Helper()
 	t.Setenv("SMIE_HOME", t.TempDir())
-	t.Setenv("HOME", t.TempDir()) // no Gradle cache to copy from
 	r := &repository{files: map[string]string{}}
 	r.add("a", "lib", "1.0", "a:shared:1.0")
 	r.add("a", "other", "1.0", "a:shared:1.2")

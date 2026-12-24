@@ -713,10 +713,7 @@ func compileModule(
 	if err := sc.CheckUnchanged(allFiles); err != nil {
 		return failMod(err.Error(), nil)
 	}
-	if opts.NoCache {
-		store.Drop(key)
-	}
-	if err := store.PutJar(key, m.ID, outJar, abiHash, components); err != nil {
+	if err := store.Overwrite(opts.NoCache).PutJar(key, m.ID, outJar, abiHash, components); err != nil {
 		return failMod(err.Error(), nil)
 	}
 
@@ -801,10 +798,7 @@ func ensureSpringIndex(
 	if !resp.OK {
 		return "", "", fmt.Errorf("generate spring.components: %s", formatRespError(resp))
 	}
-	if noCache {
-		store.Drop(idxKey)
-	}
-	if err := store.PutBlob(idxKey, tmp); err != nil {
+	if err := store.Overwrite(noCache).PutBlob(idxKey, tmp); err != nil {
 		return "", "", err
 	}
 	if !store.GetBlob(idxKey, springIdxPath) {

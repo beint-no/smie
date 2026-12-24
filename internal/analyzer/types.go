@@ -96,7 +96,7 @@ type RuleSummary struct {
 type Report struct {
 	OK                  bool          `json:"ok"`
 	Root                string        `json:"root"`
-	Mode                string        `json:"mode"` // "smie", "gradle", "classes"
+	Mode                string        `json:"mode"` // "smie" or "classes"
 	Cached              bool          `json:"cached,omitempty"`
 	DurationMs          int64         `json:"duration_ms"`
 	BytecodeMs          int64         `json:"bytecode_ms"`
@@ -147,7 +147,6 @@ type DiffResult struct {
 // Options configures a static analysis run.
 type Options struct {
 	Dir          string
-	ForceGradle  bool
 	ClassInputs  []string
 	Modules      []string
 	Subdirs      []string

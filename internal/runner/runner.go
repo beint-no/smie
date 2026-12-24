@@ -342,14 +342,11 @@ func (s *suiteRun) module(tm testModule, res *ModuleTestResult) error {
 	if err := s.hashes.CheckUnchanged(files); err != nil {
 		return err
 	}
-	if s.opts.NoCache {
-		s.store.Drop(key)
-	}
 	raw, err := json.Marshal(testSummary{Passed: res.Passed, Skipped: res.Skipped})
 	if err != nil {
 		return err
 	}
-	return s.store.PutResult(key, raw)
+	return s.store.Overwrite(s.opts.NoCache).PutResult(key, raw)
 }
 
 func (s *suiteRun) workingDir(tm testModule) string {

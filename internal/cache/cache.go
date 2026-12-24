@@ -2,6 +2,7 @@
 package cache
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -23,8 +25,12 @@ var Engine = "dev"
 // Store is the cache under SMIE_HOME/cache. An entry is a directory that is prepared aside and renamed into place, so
 // it is either complete or absent. Its files are read-only: on Linux they are hard-linked into worktrees.
 type Store struct {
-	Dir string
+	Dir       string
+	overwrite bool
 }
+
+// Overwrite returns a store that replaces existing entries when on is set, for builds that must not trust the cache.
+func (s *Store) Overwrite(on bool) *Store { return &Store{Dir: s.Dir, overwrite: on || s.overwrite} }
 
 func NewStore() *Store { return &Store{Dir: filepath.Join(maven.SmieHome(), "cache")} }
 
@@ -41,11 +47,11 @@ func (s *Store) entry(key string) string { return filepath.Join(s.Dir, key[:2], 
 
 func (s *Store) JarPath(key string) string { return filepath.Join(s.entry(key), "output.jar") }
 
-// put builds an entry in a temporary directory and publishes it. When another process has stored the same key the
-// existing entry stays, because others may be reading it.
+// put builds an entry in a temporary directory and publishes it. An existing entry stays, because others may be reading
+// it. To overwrite one that differs, the two change places in one step, so that the entry is never missing.
 func (s *Store) put(key string, fill func(dir string) error) error {
 	dst := s.entry(key)
-	if _, err := os.Stat(dst); err == nil {
+	if _, err := os.Stat(dst); err == nil && !s.overwrite {
 		return nil
 	}
 	tmpRoot := filepath.Join(s.Dir, "tmp")
@@ -61,12 +67,43 @@ func (s *Store) put(key string, fill func(dir string) error) error {
 		return err
 	}
 	if err := os.Rename(tmp, dst); err != nil {
-		if _, statErr := os.Stat(dst); statErr == nil {
-			return nil
+		if _, statErr := os.Stat(dst); statErr != nil {
+			return err
 		}
-		return err
+		if s.overwrite && !SameFiles(tmp, dst, "meta.json") {
+			return exchange(tmp, dst)
+		}
 	}
 	return nil
+}
+
+// SameFiles reports whether two directories hold the same files, apart from those with a name in ignore.
+func SameFiles(a, b string, ignore ...string) bool {
+	list := func(dir string) (map[string]string, error) {
+		files := map[string]string{}
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || slices.Contains(ignore, d.Name()) {
+				return err
+			}
+			rel, err := filepath.Rel(dir, path)
+			files[rel] = path
+			return err
+		})
+		return files, err
+	}
+	left, errA := list(a)
+	right, errB := list(b)
+	if errA != nil || errB != nil || len(left) != len(right) {
+		return false
+	}
+	for rel, path := range left {
+		x, errX := os.ReadFile(path)
+		y, errY := os.ReadFile(filepath.Join(b, rel))
+		if errX != nil || errY != nil || !bytes.Equal(x, y) {
+			return false
+		}
+	}
+	return true
 }
 
 // hit reports whether an entry exists and records its use for garbage collection.
@@ -82,7 +119,7 @@ func (s *Store) hit(key string) bool {
 	return true
 }
 
-// Drop removes an entry, for builds that must not trust the cache.
+// Drop removes an entry.
 func (s *Store) Drop(key string) {
 	tmpRoot := filepath.Join(s.Dir, "tmp")
 	_ = os.MkdirAll(tmpRoot, 0o755)
@@ -182,10 +219,7 @@ func (s *Store) GetDir(key, destDir string) bool {
 
 // Publish stores a freshly generated tree and moves it to destDir. With replace it overwrites what the cache held.
 func (s *Store) Publish(key, tmpDir, destDir string, replace bool) error {
-	if replace {
-		s.Drop(key)
-	}
-	if err := s.put(key, func(dir string) error { return copyTree(tmpDir, filepath.Join(dir, "tree")) }); err != nil {
+	if err := s.Overwrite(replace).put(key, func(dir string) error { return copyTree(tmpDir, filepath.Join(dir, "tree")) }); err != nil {
 		return err
 	}
 	if err := ResetDir(destDir); err != nil {

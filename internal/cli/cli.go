@@ -20,7 +20,6 @@ import (
 	"github.com/beint-no/smie/internal/config"
 	"github.com/beint-no/smie/internal/graph"
 	"github.com/beint-no/smie/internal/ide"
-	"github.com/beint-no/smie/internal/importer"
 	"github.com/beint-no/smie/internal/maven"
 	"github.com/beint-no/smie/internal/pgcluster"
 	"github.com/beint-no/smie/internal/publish"
@@ -30,7 +29,7 @@ import (
 
 // Version is set by the release build, which also sets released.
 var (
-	Version  = "2.4.3"
+	Version  = "2.5.0"
 	released = ""
 )
 
@@ -94,8 +93,6 @@ func Run(args []string) int {
 		return cmdIdea(rest)
 	case "outdated":
 		return cmdOutdated(rest)
-	case "import-gradle":
-		return cmdImportGradle(rest)
 	case "clean":
 		return cmdClean(rest)
 	case "worker":
@@ -130,7 +127,7 @@ Build:
 
 Verify:
   check, c        Build, then run every check and every test. Takes no modules
-  analyze, a      Run native bytecode & Kotlin static analysis (--rank, --json, --diff, --gradle)
+  analyze, a      Run native bytecode & Kotlin static analysis (--rank, --json, --diff)
   test, t         Run JUnit tests. Results are reused until something they depend on changes
   explain         Say why a module was rebuilt or taken from the cache
   affected        List modules affected by uncommitted and unmerged changes
@@ -149,7 +146,6 @@ Database:
 Setup:
   init            Create smie.toml
   idea            Write IntelliJ IDEA project files. Run it again after changing smie.toml
-  import-gradle   Create smie.toml files from a Gradle build and list what could not be converted
   doctor          Check JDK 27, PostgreSQL 19, the worker, the cache and smie.lock
   cache           Show or shrink the shared cache (stats | gc)
   worker          Show or stop the shared compiler process (status | stop)
@@ -624,7 +620,6 @@ func cmdAnalyze(args []string) int {
 	outFile := fs.String("out", "", "save full JSON report to file")
 	diffFile := fs.String("diff", "", "multiset diff against previous JSON report (keyed by rule, file, symbol, message)")
 	failOn := fs.String("fail-on", "none", "exit 1 on findings at or above severity: error|warning|info|none")
-	forceGradle := fs.Bool("gradle", false, "force Gradle compiled classes discovery")
 	noCache := fs.Bool("no-cache", false, "bypass CAS cache")
 	noBuild := fs.Bool("no-build", false, "skip smie build on smie.toml workspaces")
 	noDaemon := fs.Bool("no-daemon", false, "use a private worker JVM")
@@ -677,7 +672,6 @@ func cmdAnalyze(args []string) int {
 
 	report, err := analyzer.Run(analyzer.Options{
 		Dir:          dir,
-		ForceGradle:  *forceGradle,
 		ClassInputs:  expandCSVFlags(classesFlag),
 		Modules:      expandCSVFlags(modulesFlag),
 		Subdirs:      expandCSVFlags(subdirsFlag),
@@ -1331,31 +1325,6 @@ junit-jupiter = "org.junit.jupiter:junit-jupiter:%s"
 		return fail(false, err)
 	}
 	fmt.Printf("Created %s\n", tomlPath)
-	return 0
-}
-
-func cmdImportGradle(args []string) int {
-	args = reorderFlags(args, map[string]bool{})
-	fs := flag.NewFlagSet("import-gradle", flag.ContinueOnError)
-	force := fs.Bool("force", false, "overwrite existing smie.toml files")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	dir := "."
-	if fs.NArg() > 0 {
-		dir = fs.Arg(0)
-	}
-	count, skipped, err := importer.ImportGradle(dir, *force)
-	if err != nil {
-		return fail(false, err)
-	}
-	fmt.Printf("Generated %d smie.toml file(s)\n", count)
-	if len(skipped) > 0 {
-		fmt.Printf("\nNot converted (%d). Check that nothing here is needed before removing Gradle:\n", len(skipped))
-		for _, s := range skipped {
-			fmt.Println("  " + s)
-		}
-	}
 	return 0
 }
 

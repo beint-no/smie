@@ -75,6 +75,7 @@ func Run(opts Options) (*Report, error) {
 		sc.Save()
 		if cached, ok := readCachedReport(store, cacheKey); ok {
 			cached.Cached = true
+			cached.OK = !ShouldFail(cached.Findings, opts.FailOn) // the run that filled the cache may have asked for something else
 			cached.DurationMs = time.Since(start).Milliseconds()
 			return cached, nil
 		}
@@ -120,7 +121,7 @@ func Run(opts Options) (*Report, error) {
 	if len(enabledBytecode) > 0 && len(bcInputs) > 0 {
 		wg.Go(func() {
 			t0 := time.Now()
-			// Use shared compiler-independent worker pool when no compilerCp is needed so Gradle & smie repos share one warm JVM!
+			// Use shared compiler-independent worker pool when no compilerCp is needed.
 			pool := worker.NewPool(ws.CompilerCp, opts.Jobs)
 			defer pool.Close()
 

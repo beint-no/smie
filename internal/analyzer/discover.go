@@ -1,12 +1,10 @@
 package analyzer
 
 import (
-	"archive/zip"
 	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -26,24 +24,15 @@ type ModuleTarget struct {
 	CacheKey         string // populated for smie.toml builds
 }
 
-// WorkspaceTarget is the full analysis target discovered from smie.toml, Gradle, or --classes.
+// WorkspaceTarget is the full analysis target discovered from smie.toml or --classes.
 type WorkspaceTarget struct {
 	RootDir        string
-	Mode           string // "smie", "gradle", "classes"
+	Mode           string // "smie" or "classes"
 	ImplicitSubdir string // populated when user invokes smie analyze inside a submodule directory
 	Modules        []ModuleTarget
 	ServiceClasses []string // META-INF/services/* and META-INF/spring/*.imports entries
 	CompilerCp     []string // optional: populated when smie.toml build ran
 }
-
-var (
-	reGradleInclude  = regexp.MustCompile(`include\s*\(([^)]+)\)`)
-	reGradleQuoted   = regexp.MustCompile(`"([^"]+)"|'([^']+)'`)
-	reGradleProjDir  = regexp.MustCompile(`project\(\s*"([^"]+)"\s*\)\.projectDir\s*=\s*file\(\s*"([^"]+)"\s*\)`)
-	reGradleBuildDir = regexp.MustCompile(`":([^"]+)"\s*->\s*\{[^}]*buildDirectory\.set\([^"]*\.dir\(\s*"([^"]+)"\s*\)`)
-	reGradleLineCom  = regexp.MustCompile(`(?m)//.*$`)
-	reGradleBlockCom = regexp.MustCompile(`(?s)/\*.*?\*/`)
-)
 
 // Discover inspects dir and options to locate all modules, bytecode inputs, source roots, and generated sources.
 func Discover(opts Options) (*WorkspaceTarget, error) {
@@ -56,34 +45,15 @@ func Discover(opts Options) (*WorkspaceTarget, error) {
 		return nil, err
 	}
 
-	// 1. Explicit --classes mode
 	if len(opts.ClassInputs) > 0 {
 		return discoverExplicitClasses(absStart, opts.ClassInputs)
 	}
 
-	// 2. Auto-detect smie.toml vs Gradle
-	if !opts.ForceGradle {
-		// Check if absStart itself has settings.gradle(.kts) WITHOUT smie.toml — prefer Gradle for that exact repo
-		// (important for nested repos like reai/social-media-and-ads-platform if a parent ever had smie.toml).
-		hasLocalGradle := fileExists(filepath.Join(absStart, "settings.gradle.kts")) || fileExists(filepath.Join(absStart, "settings.gradle"))
-		hasLocalSmie := fileExists(filepath.Join(absStart, "smie.toml"))
-		if hasLocalSmie || !hasLocalGradle {
-			if smieRoot, err := config.FindRoot(absStart); err == nil {
-				// Make sure there isn't a closer Gradle root between smieRoot and absStart
-				gradleRoot, gradleOK := findGradleRoot(absStart)
-				if !gradleOK || len(smieRoot) >= len(gradleRoot) {
-					return discoverSmieWorkspace(smieRoot, absStart, opts)
-				}
-			}
-		}
+	root, err := config.FindRoot(absStart)
+	if err != nil {
+		return nil, fmt.Errorf("%w (use --classes to analyze class directories or JARs)", err)
 	}
-
-	// 3. Gradle discovery
-	gradleRoot, ok := findGradleRoot(absStart)
-	if !ok {
-		return nil, fmt.Errorf("no smie.toml or Gradle project found in %s (use --classes to analyze arbitrary class directories or JARs)", absStart)
-	}
-	return discoverGradleWorkspace(gradleRoot, absStart)
+	return discoverSmieWorkspace(root, absStart, opts)
 }
 
 func discoverExplicitClasses(absDir string, classInputs []string) (*WorkspaceTarget, error) {
@@ -213,195 +183,6 @@ func discoverSmieWorkspace(rootDir, absStart string, opts Options) (*WorkspaceTa
 		ServiceClasses: sortedKeys(serviceClasses),
 		CompilerCp:     compilerCp,
 	}, nil
-}
-
-func findGradleRoot(startDir string) (string, bool) {
-	dir := startDir
-	var fallbackBuild string
-	for {
-		if fileExists(filepath.Join(dir, "settings.gradle.kts")) || fileExists(filepath.Join(dir, "settings.gradle")) {
-			return dir, true
-		}
-		if fallbackBuild == "" && (fileExists(filepath.Join(dir, "build.gradle.kts")) || fileExists(filepath.Join(dir, "build.gradle"))) {
-			fallbackBuild = dir
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		dir = parent
-	}
-	if fallbackBuild != "" {
-		return fallbackBuild, true
-	}
-	return "", false
-}
-
-func discoverGradleWorkspace(rootDir, absStart string) (*WorkspaceTarget, error) {
-	implicitSubdir := ""
-	if rel, err := filepath.Rel(rootDir, absStart); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-		implicitSubdir = filepath.ToSlash(rel)
-	}
-
-	settingsPath := filepath.Join(rootDir, "settings.gradle.kts")
-	if !fileExists(settingsPath) {
-		settingsPath = filepath.Join(rootDir, "settings.gradle")
-	}
-
-	type gradleMod struct {
-		id       string
-		dir      string
-		relDir   string
-		buildDir string
-	}
-	var gmods []gradleMod
-
-	if fileExists(settingsPath) {
-		raw, err := os.ReadFile(settingsPath)
-		if err != nil {
-			return nil, err
-		}
-		cleaned := reGradleBlockCom.ReplaceAllString(string(raw), "")
-		cleaned = reGradleLineCom.ReplaceAllString(cleaned, "")
-
-		// Parse custom projectDir overrides: project(":foo").projectDir = file("../foo")
-		customDirs := make(map[string]string)
-		for _, m := range reGradleProjDir.FindAllStringSubmatch(cleaned, -1) {
-			id := strings.TrimPrefix(m[1], ":")
-			customDirs[id] = m[2]
-		}
-		// Parse custom buildDirectory overrides: ":logging" -> { layout.buildDirectory.set(...dir("build/logging")) }
-		customBuildDirs := make(map[string]string)
-		for _, m := range reGradleBuildDir.FindAllStringSubmatch(cleaned, -1) {
-			id := strings.TrimPrefix(m[1], ":")
-			customBuildDirs[id] = filepath.Join(rootDir, filepath.FromSlash(m[2]))
-		}
-
-		seen := make(map[string]bool)
-		for _, m := range reGradleInclude.FindAllStringSubmatch(cleaned, -1) {
-			for _, q := range reGradleQuoted.FindAllStringSubmatch(m[1], -1) {
-				tok := q[1]
-				if tok == "" {
-					tok = q[2]
-				}
-				id := strings.TrimPrefix(tok, ":")
-				if id == "" || seen[id] {
-					continue
-				}
-				seen[id] = true
-
-				var modDir, relDir string
-				if custom, ok := customDirs[id]; ok {
-					modDir = filepath.Clean(filepath.Join(rootDir, filepath.FromSlash(custom)))
-					relDir = filepath.ToSlash(custom)
-				} else {
-					relDir = strings.ReplaceAll(id, ":", "/")
-					modDir = filepath.Join(rootDir, filepath.FromSlash(relDir))
-				}
-				if !dirExists(modDir) {
-					continue
-				}
-				bdir := filepath.Join(modDir, "build")
-				if cb, ok := customBuildDirs[id]; ok && dirExists(cb) {
-					bdir = cb
-				}
-				gmods = append(gmods, gradleMod{id: id, dir: modDir, relDir: relDir, buildDir: bdir})
-			}
-		}
-	}
-
-	// Single-module Gradle project (no include(...) in settings.gradle.kts, or root itself has src/main)
-	if len(gmods) == 0 || dirExists(filepath.Join(rootDir, "src", "main")) {
-		hasRoot := false
-		for _, g := range gmods {
-			if g.dir == rootDir {
-				hasRoot = true
-				break
-			}
-		}
-		if !hasRoot && (len(gmods) == 0 || dirExists(filepath.Join(rootDir, "src", "main"))) {
-			gmods = append(gmods, gradleMod{
-				id:       filepath.Base(rootDir),
-				dir:      rootDir,
-				relDir:   ".",
-				buildDir: filepath.Join(rootDir, "build"),
-			})
-		}
-	}
-
-	sort.Slice(gmods, func(i, j int) bool { return gmods[i].id < gmods[j].id })
-
-	serviceClasses := make(map[string]bool)
-	modules := make([]ModuleTarget, 0, len(gmods))
-	for _, gm := range gmods {
-		var classInputs []string
-		ktMain := filepath.Join(gm.buildDir, "classes", "kotlin", "main")
-		javaMain := filepath.Join(gm.buildDir, "classes", "java", "main")
-		if dirExists(ktMain) {
-			classInputs = append(classInputs, ktMain)
-		}
-		if dirExists(javaMain) {
-			classInputs = append(classInputs, javaMain)
-		}
-		// Fallback to non-boot plain JARs in build/libs/*.jar if no classes dirs exist
-		if len(classInputs) == 0 {
-			libsDir := filepath.Join(gm.buildDir, "libs")
-			if jars, err := filepath.Glob(filepath.Join(libsDir, "*.jar")); err == nil {
-				sort.Strings(jars)
-				for _, jp := range jars {
-					base := filepath.Base(jp)
-					if strings.HasSuffix(base, "-sources.jar") || strings.HasSuffix(base, "-javadoc.jar") {
-						continue
-					}
-					if isSpringBootFatJar(jp) {
-						continue
-					}
-					classInputs = append(classInputs, jp)
-				}
-			}
-		}
-
-		var srcDirs []string
-		for _, rel := range []string{"src/main/kotlin", "src/main/java"} {
-			sd := filepath.Join(gm.dir, rel)
-			if dirExists(sd) {
-				srcDirs = append(srcDirs, sd)
-			}
-		}
-		collectServiceClasses(filepath.Join(gm.dir, "src", "main", "resources"), serviceClasses)
-		genSources := collectGeneratedFileNames(filepath.Join(gm.buildDir, "generated"))
-
-		modules = append(modules, ModuleTarget{
-			ID:               gm.id,
-			Dir:              gm.dir,
-			RelDir:           gm.relDir,
-			ClassInputs:      classInputs,
-			SourceDirs:       srcDirs,
-			GeneratedSources: genSources,
-		})
-	}
-
-	return &WorkspaceTarget{
-		RootDir:        rootDir,
-		Mode:           "gradle",
-		ImplicitSubdir: implicitSubdir,
-		Modules:        modules,
-		ServiceClasses: sortedKeys(serviceClasses),
-	}, nil
-}
-
-func isSpringBootFatJar(jarPath string) bool {
-	r, err := zip.OpenReader(jarPath)
-	if err != nil {
-		return false
-	}
-	defer r.Close()
-	for _, f := range r.File {
-		if strings.HasPrefix(f.Name, "BOOT-INF/") {
-			return true
-		}
-	}
-	return false
 }
 
 func collectGeneratedFileNames(genRoot string) []string {

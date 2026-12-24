@@ -2,7 +2,6 @@ package graph
 
 import (
 	"bufio"
-	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -341,8 +340,8 @@ func RunModuleKSP(
 			return nil, err
 		}
 		if sameDeclarations != "" {
-			store.Drop(sameDeclarations) // it may name an entry that is gone
-			if err := store.PutResult(sameDeclarations, []byte(cacheKey)); err != nil {
+			// An earlier result may name an entry that is gone.
+			if err := store.Overwrite(true).PutResult(sameDeclarations, []byte(cacheKey)); err != nil {
 				return nil, err
 			}
 		}
@@ -368,32 +367,11 @@ func RunModuleKSP(
 	out.confirm = func() (bool, []worker.Diagnostic, error) {
 		<-done
 		defer os.RemoveAll(tmp)
-		same := kspErr == nil && resp.OK && sameFiles(outDir, kspBase)
+		same := kspErr == nil && resp.OK && cache.SameFiles(outDir, kspBase)
 		diags, err := finish(resp, kspErr)
 		return same, diags, err
 	}
 	return out, nil, nil
-}
-
-// sameFiles says whether two directories hold the same files with the same contents.
-func sameFiles(a, b string) bool {
-	left, errA := cache.CollectFiles(a, []string{"."}, nil)
-	right, errB := cache.CollectFiles(b, []string{"."}, nil)
-	if errA != nil || errB != nil || len(left) != len(right) {
-		return false
-	}
-	for _, path := range left {
-		rel, err := filepath.Rel(a, path)
-		if err != nil {
-			return false
-		}
-		x, errX := os.ReadFile(path)
-		y, errY := os.ReadFile(filepath.Join(b, rel))
-		if errX != nil || errY != nil || !bytes.Equal(x, y) {
-			return false
-		}
-	}
-	return true
 }
 
 // extractRoutes writes the Spring MVC routes of other modules to a file, for Thim to check links and generate methods.
@@ -411,10 +389,7 @@ func extractRoutes(pool *worker.Pool, store *cache.Store, jars []string, key, ou
 	if !resp.OK {
 		return fmt.Errorf("extract routes: %s", formatRespError(resp))
 	}
-	if noCache {
-		store.Drop(key)
-	}
-	return errors.Join(store.PutBlob(key, tmp), cache.Copy(tmp, out), os.Remove(tmp))
+	return errors.Join(store.Overwrite(noCache).PutBlob(key, tmp), cache.Copy(tmp, out), os.Remove(tmp))
 }
 
 func syncRissSpec(proj *config.Project, safeMod, outRes string, hasRiss bool) {

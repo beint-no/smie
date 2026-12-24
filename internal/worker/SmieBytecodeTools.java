@@ -13,9 +13,9 @@ import java.util.regex.Pattern;
 
 /**
  * JDK 27 Class-File API tools embedded in SmieWorker:
- * 1. Thim external Spring MVC route extraction (100% compatible with ThimExtractExternalRoutes).
- * 2. Spring META-INF/spring.components index generation (100% compatible with GenerateSpringComponentsIndexTask).
- * 3. Vev unused SQL query verification (100% compatible with VerifyQueryUsage).
+ * 1. Thim external Spring MVC route extraction.
+ * 2. Spring META-INF/spring.components index generation.
+ * 3. Vev unused SQL query verification.
  */
 public final class SmieBytecodeTools {
 
