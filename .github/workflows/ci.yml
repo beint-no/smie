@@ -12,6 +12,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -21,5 +22,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "27"
+      # Maven Central limits how much the shared runners may download.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/smie-tests
+          key: smie-tests-${{ hashFiles('internal/**/*.go') }}
+          restore-keys: smie-tests-
       - run: go test -race ./...
       - run: make build
