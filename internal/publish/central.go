@@ -129,7 +129,7 @@ func NewKey(key, password string) (*Key, error) {
 			return nil, fmt.Errorf("SIGNING_KEY is neither an armored key nor base64: %w", err)
 		}
 	}
-	home, err := os.MkdirTemp("", "smie-gpg-")
+	home, err := os.MkdirTemp("/tmp", "smie-gpg-") // GnuPG's agent refuses the long paths of macOS's own directory
 	if err != nil {
 		return nil, err
 	}

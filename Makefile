@@ -1,4 +1,4 @@
-.PHONY: build test install version clean
+.PHONY: build smie test install version clean
 
 PREFIX ?= $(HOME)/.local/bin
 
@@ -16,6 +16,7 @@ install: build
 
 # Smie and its libraries have one version.
 version:
+	@test -n "$(V)" || { echo "Usage: make version V=X.Y.Z" >&2; exit 1; }
 	perl -pi -e 's/^(\s*Version\s*= )"[^"]*"/$$1"$(V)"/' internal/cli/cli.go
 	perl -pi -e 's/^version = "[^"]*"/version = "$(V)"/' vev/smie.toml thim/smie.toml riss/smie.toml pgway/smie.toml
 

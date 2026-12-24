@@ -77,7 +77,7 @@ func (s *scanner) bodyStart() (open int, ok bool) {
 	for s.pos < len(s.src) {
 		switch s.src[s.pos] {
 		case '{':
-			if strings.HasPrefix(strings.TrimLeft(s.src[from:], " "), "interface") {
+			if strings.HasPrefix(strings.TrimLeft(s.src[from:], " \t"), "interface") {
 				return -1, true // fun interface
 			}
 			return s.pos, true

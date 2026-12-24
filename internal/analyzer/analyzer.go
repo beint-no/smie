@@ -75,6 +75,7 @@ func Run(opts Options) (*Report, error) {
 		sc.Save()
 		if cached, ok := readCachedReport(store, cacheKey); ok {
 			cached.Cached = true
+			cached.Root = ws.RootDir                              // another worktree may have filled the cache
 			cached.OK = !ShouldFail(cached.Findings, opts.FailOn) // the run that filled the cache may have asked for something else
 			cached.DurationMs = time.Since(start).Milliseconds()
 			return cached, nil
@@ -419,7 +420,7 @@ func computeAnalyzeCacheKey(
 		h.Write([]byte("mod:" + m.ID + "=" + m.CacheKey + "\n"))
 		for _, sd := range m.SourceDirs {
 			if dh, err := sc.HashDir(sd); err == nil {
-				h.Write([]byte("src:" + m.ID + ":" + sd + "=" + dh + "\n"))
+				h.Write([]byte("src:" + strings.TrimPrefix(sd, ws.RootDir+"/") + "=" + dh + "\n"))
 			}
 		}
 	}

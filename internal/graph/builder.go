@@ -590,6 +590,8 @@ func compileModule(
 	components := map[string]string{
 		"v":            "2",
 		"module":       m.ID,
+		"kotlin_name":  KotlinModuleName(proj, m),
+		"resources":    strings.Join(m.ResourceDirs, "|"),
 		"kotlin":       proj.Kotlin,
 		"jvm":          config.JVMTarget,
 		"main":         m.Main,

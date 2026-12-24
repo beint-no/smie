@@ -403,12 +403,12 @@ func runVevTableUsage(
 		return err
 	}
 
-	manifestListFile := filepath.Join(proj.RootDir, ".smie", "vev", "all-manifests.txt")
+	manifestListFile := filepath.Join(proj.RootDir, ".smie", "vev", "manifests-"+strings.ReplaceAll(m.ID, ":", "__")+".txt")
 	if err := errors.Join(os.MkdirAll(filepath.Dir(manifestListFile), 0o755), os.WriteFile(manifestListFile, []byte(strings.Join(manifests, "\n")+"\n"), 0o644)); err != nil {
 		return err
 	}
 
-	reportFile := filepath.Join(proj.RootDir, ".smie", "reports", "vev-table-usage.txt")
+	reportFile := filepath.Join(proj.RootDir, ".smie", "reports", "vev-table-usage-"+strings.ReplaceAll(m.ID, ":", "__")+".txt")
 	_ = os.MkdirAll(filepath.Dir(reportFile), 0o755)
 
 	args := []string{

@@ -630,7 +630,7 @@ func Load(rootDir string) (*Project, error) {
 		mod.Published = ws.Publish != nil
 		proj.Modules[mod.ID] = mod
 		proj.ModuleOrder = []string{mod.ID}
-		return proj, nil
+		return proj, finishModules(proj)
 	}
 
 	// Multi-module workspace
@@ -715,7 +715,11 @@ func Load(rootDir string) (*Project, error) {
 		}
 	}
 
-	// Validate internal project dependencies
+	return proj, finishModules(proj)
+}
+
+// finishModules checks what modules say about each other.
+func finishModules(proj *Project) error {
 	for _, id := range proj.ModuleOrder {
 		m := proj.Modules[id]
 		if m.Type == "spring-boot" {
@@ -725,32 +729,32 @@ func Load(rootDir string) (*Project, error) {
 		}
 		for _, dep := range m.ProjectDeps {
 			if _, ok := proj.Modules[dep]; !ok {
-				return nil, fmt.Errorf("module %q depends on unknown module %q", id, dep)
+				return fmt.Errorf("module %q depends on unknown module %q", id, dep)
 			}
 		}
 		for _, dep := range m.ProjectAPIDeps {
 			if _, ok := proj.Modules[dep]; !ok {
-				return nil, fmt.Errorf("module %q api_deps references unknown module %q", id, dep)
+				return fmt.Errorf("module %q api_deps references unknown module %q", id, dep)
 			}
 		}
 		for _, dep := range m.RuntimeProjectDeps {
 			if _, ok := proj.Modules[dep]; !ok {
-				return nil, fmt.Errorf("module %q runtime_only references unknown module %q", id, dep)
+				return fmt.Errorf("module %q runtime_only references unknown module %q", id, dep)
 			}
 		}
 		for _, dep := range m.ToolModules() {
 			if _, ok := proj.Modules[dep]; !ok {
-				return nil, fmt.Errorf("module %q uses unknown module %q as a tool", id, dep)
+				return fmt.Errorf("module %q uses unknown module %q as a tool", id, dep)
 			}
 		}
 		for _, dep := range m.TestProjectDeps {
 			if _, ok := proj.Modules[dep]; !ok {
-				return nil, fmt.Errorf("module %q test_deps references unknown module %q", id, dep)
+				return fmt.Errorf("module %q test_deps references unknown module %q", id, dep)
 			}
 		}
 	}
 
-	return proj, nil
+	return nil
 }
 
 func checkUndecoded(path string, md toml.MetaData) error {

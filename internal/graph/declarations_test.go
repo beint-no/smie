@@ -9,6 +9,7 @@ func TestDeclarations(t *testing.T) {
 		"default argument":     {"fun a(f: () -> Int = { 1 }) { f() }", "fun a(f: () -> Int = { 1 }) {}"},
 		"no body":              {"interface A {\n    fun a(): Int\n    class B { val c = 1 }\n}", "interface A {\n    fun a(): Int\n    class B { val c = 1 }\n}"},
 		"no body on one line":  {"interface A { fun a() }\nclass B { val c = 1 }", "interface A { fun a() }\nclass B { val c = 1 }"},
+		"fun, tab, interface":  {"fun\tinterface A { fun a(): Int }", "fun\tinterface A { fun a(): Int }"},
 		"fun interface":        {"fun interface A { fun a(): Int }", "fun interface A { fun a(): Int }"},
 		"receiver, generics":   {"fun <T : Any> (T.() -> Unit).a(): List<T> where T : B { x() }", "fun <T : Any> (T.() -> Unit).a(): List<T> where T : B {}"},
 		"strings":              {"fun a() { b(\"}\\\"\", '}', '\\'', \"${c(\"}\")}\", \"\"\"}\"${d}\"\"\"\") }\nval x = 1", "fun a() {}\nval x = 1"},
