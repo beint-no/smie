@@ -1,0 +1,4 @@
+[vev]
+enabled = true
+package = "sample.sql"
+migrations = "$ROOT/migration"
