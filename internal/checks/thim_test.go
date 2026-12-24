@@ -1,6 +1,7 @@
 package checks
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -278,5 +279,80 @@ fun text() = sample.generated.Texts.Home.fromCode()
 	}
 	if report := run(); report != "" {
 		t.Errorf("reports after removing both:\n%s", report)
+	}
+}
+
+// A template may link to a controller in another module. The build reads its routes from compiled code.
+func TestThimRoutesOfOtherModules(t *testing.T) {
+	testkit.Home(t)
+	dir := t.TempDir()
+	page := func(body string) map[string]string {
+		return map[string]string{home: "<html><body>" + body + "</body></html>"}
+	}
+	testkit.Write(t, dir, map[string]string{
+		"smie.toml":         strings.Replace(workspace, "\"0.21.1\"", "\"0.21.1\"\nkotlin = \"2.5.20-Beta1\"\nksp = \"2.3.16\"", 1) + `["app", "feature"]` + "\n",
+		"feature/smie.toml": "deps = [\"org.springframework:spring-web:7.1.1\"]\nkotlin_args = [\"-java-parameters\"]\n",
+		"feature/src/main/kotlin/feature/Quiz.kt": `package feature
+
+import org.springframework.web.bind.annotation.*
+
+@RequestMapping("/quiz")
+class QuizController {
+    @GetMapping("/{id}")
+    fun show(
+        @PathVariable id: Long,
+        @RequestParam(required = false) page: Int?,
+        @RequestParam(required = false) url: String?,
+        @RequestParam(required = false) url_: String?,
+        @RequestParam(required = false) tags: List<String>?,
+        @RequestParam(required = false) uploads: List<org.springframework.web.multipart.MultipartFile>?,
+    ): String = "ok"
+
+    @PostMapping("/{id}/submit")
+    fun submit(@PathVariable id: Long): String = "ok"
+}
+`,
+		"app/smie.toml": "deps = [\":feature\", \"org.springframework:spring-web:7.1.1\"]\n\n[thim]\nenabled = true\nmodel_packages = [\"sample\"]\ngenerated_package = \"sample.generated\"\ngenerate_routes = true\n",
+		"app/src/main/kotlin/sample/Home.kt": `package sample
+data class HomePage(val quizId: Long)
+fun link() = sample.generated.ThimRoutes.quiz(42, page = 1, url = "a/b", url_ = "c d", tags = listOf("x"))
+fun action() = sample.generated.ThimRoutes.quizSubmit(42)
+`,
+	})
+	build := func() (bool, string) {
+		t.Helper()
+		proj, err := config.Load(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		built, err := graph.Build(proj, graph.BuildOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return built.OK, fmt.Sprintf("%+v", built.Modules["app"])
+	}
+	testkit.Write(t, dir, page(`<a th:href="@{/quiz/{id}(id=${quizId})}">Start</a><form th:action="@{/quiz/{id}/submit(id=${quizId})}" method="post"></form>`))
+	if ok, report := build(); !ok {
+		t.Fatalf("valid links fail:\n%s", report)
+	}
+	var routes string
+	_ = filepath.WalkDir(filepath.Join(dir, ".smie"), func(path string, _ os.DirEntry, _ error) error {
+		if filepath.Base(path) == "ThimRoutes.kt" {
+			source, _ := os.ReadFile(path)
+			routes = string(source)
+		}
+		return nil
+	})
+	if routes == "" || strings.Contains(routes, "uploads") {
+		t.Errorf("an uploaded file is not part of a link, but the routes are:\n%s", routes)
+	}
+	for body, want := range map[string]string{
+		`<a th:href="@{/quiz/{id}/missing(id=${quizId})}">Broken</a>`:         "THIM-URL-UNKNOWN-ROUTE",
+		`<form th:action="@{/quiz/{id}(id=${quizId})}" method="post"></form>`: "THIM-URL-METHOD",
+	} {
+		testkit.Write(t, dir, page(body))
+		if ok, report := build(); ok || !strings.Contains(report, want) {
+			t.Errorf("%s: want %s, got ok=%v:\n%s", body, want, ok, report)
+		}
 	}
 }
