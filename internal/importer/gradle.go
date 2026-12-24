@@ -807,6 +807,9 @@ func writeModuleToml(rootDir, modID, modDir string, isReai, isEteo bool, rootPro
 		msb.WriteString("\n[pgway]\n")
 		msb.WriteString("enabled = true\n")
 		if pb := extractBlock(cleanText, "pgway"); pb != "" {
+			if v := extractQuotedSet(pb, "schema"); v != "" {
+				msb.WriteString(fmt.Sprintf("schema = %q\n", v))
+			}
 			if v := extractQuotedSet(pb, "tenantColumn"); v != "" {
 				msb.WriteString(fmt.Sprintf("tenant_column = %q\n", v))
 			}

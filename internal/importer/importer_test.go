@@ -156,3 +156,34 @@ tasks.named<no.beint.vev.gradle.VerifyCallGraph>("verifyVevCallGraph") {
 		}
 	}
 }
+
+func TestImportKeepsPgwaySettings(t *testing.T) {
+	dir := t.TempDir()
+	testkit.Write(t, dir, map[string]string{
+		"settings.gradle.kts": `include("db")
+`,
+		"gradle/libs.versions.toml": `[versions]
+pgway = "3.2.4"
+[plugins]
+pgway = { id = "no.beint.pgway", version.ref = "pgway" }
+`,
+		"db/build.gradle.kts": `plugins { alias(libs.plugins.pgway) }
+pgway {
+    schema.set("shop")
+    forbidExplicitNames.set(true)
+}
+`,
+	})
+	if _, _, err := ImportGradle(dir, false); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "db/smie.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`schema = "shop"`, "forbid_explicit_names = true"} {
+		if !strings.Contains(string(got), want) {
+			t.Errorf("missing %s in:\n%s", want, got)
+		}
+	}
+}
