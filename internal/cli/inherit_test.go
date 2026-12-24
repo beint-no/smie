@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,11 +22,10 @@ func TestChildrenDoNotInheritFilesOfTheCaller(t *testing.T) {
 	}
 	defer syscall.Close(fd)
 	inherited := func() bool {
-		cmd := exec.Command("sh", "-c", "find /dev/fd/ -follow -samefile \"$0\" 2>/dev/null | grep -q .", f.Name())
-		return cmd.Run() == nil
+		return exec.Command("sh", "-c", fmt.Sprintf("test -e /dev/fd/%d", fd)).Run() == nil
 	}
 	if !inherited() {
-		t.Skip("cannot tell which files a child has open")
+		t.Fatal("the test does not notice an inherited file")
 	}
 	keepFilesFromChildren()
 	if inherited() {
