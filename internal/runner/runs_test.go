@@ -1,6 +1,8 @@
 package runner
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/beint-no/smie/internal/config"
@@ -26,10 +28,14 @@ env = { LIBRARY = "missing" }
 name = "main"
 main = "core.MainTest"
 `,
+		"core/src/test/resources/note.txt":  "original",
 		"core/src/main/java/core/Core.java": "package core;\npublic class Core { }\n",
 		"core/src/test/java/core/PlainTest.java": `package core;
 import org.junit.jupiter.api.*;
 class PlainTest {
+    @Test void changesItsCopyOfAResource() throws Exception {
+        java.nio.file.Files.writeString(java.nio.file.Path.of(getClass().getResource("/note.txt").toURI()), "changed");
+    }
     @Test void plain() throws Exception {
         Assertions.assertNull(System.getenv("LIBRARY"));
         Assertions.assertEquals("1", java.nio.file.Files.readString(java.nio.file.Path.of("../fixtures/one.txt")));
@@ -56,8 +62,11 @@ public class MainTest { public static void main(String[] a) { if (a.length > 0) 
 		}
 		return suite
 	}
-	if s := run(TestOptions{}); !s.OK || s.Failed != 0 || s.Passed != 3 {
+	if s := run(TestOptions{}); !s.OK || s.Failed != 0 || s.Passed != 4 {
 		t.Fatalf("first run: %+v", s)
+	}
+	if note, _ := os.ReadFile(filepath.Join(dir, "core/src/test/resources/note.txt")); string(note) != "original" {
+		t.Errorf("a test changed the source of its resource to %q", note)
 	}
 	if s := run(TestOptions{}); !s.OK || s.Cached != 1 {
 		t.Fatalf("second run: %+v", s)
