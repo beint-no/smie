@@ -171,7 +171,7 @@ Seconds on an 18-core Mac in December 2026, with both tools warmed up:
 | Everything, without a cache | 66 | 41 | 19.6 | 3.2 |
 | Package for deployment after an edit in `web-app` | 14.7 | 12.0 | 6.3 | 1.3 |
 
-Gradle packages incrementally compiled classes in the last row. Smie compiles them from scratch, on all cores and while
+Gradle packages incrementally compiled classes in the last row. Smie compiles them from scratch, on all cores (from Kotlin 2.5.20) and while
 the symbol processors still run. The first edit of `web-app` in a checkout takes Smie about 12 seconds.
 
 ## Work on Smie
