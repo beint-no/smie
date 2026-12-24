@@ -10,7 +10,7 @@ import (
 	"github.com/beint-no/smie/internal/testkit/library"
 )
 
-// Deployments use a private worker. It has to end with the build, although KSP leaves threads running.
+// A private worker has to end with the build, although KSP leaves threads running.
 func TestPrivateWorkerEndsWithTheBuild(t *testing.T) {
 	testkit.Home(t)
 	uses := library.Use(t, "riss")
