@@ -81,6 +81,7 @@ func shortRunDir() string {
 var workerSources = map[string]string{
 	"SmieWorker.java":        smieWorkerJava,
 	"SmieIncremental.java":   smieIncrementalJava,
+	"SmieJavaClasses.java":   smieJavaClassesJava,
 	"SmieBytecodeTools.java": smieBytecodeToolsJava,
 	"SmieAnalyzer.java":      smieAnalyzerJava,
 }

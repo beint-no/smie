@@ -17,7 +17,7 @@ type Update struct {
 	Latest  string `json:"latest"`
 }
 
-var unstable = regexp.MustCompile(`(?i)[.-]?(alpha|beta|rc|cr|m|dev|snapshot|eap|preview|pre|ea|b)[.-]?\d*($|[.+-])`)
+var unstable = regexp.MustCompile(`(?i)(^|[^a-z])(alpha|beta|rc|cr|m|dev|snapshot|eap|preview|pre|ea|b)[.-]?\d*($|[.+-])`)
 
 // Outdated asks the repositories for newer versions. A stable version is only compared with stable ones.
 func (r *Resolver) Outdated(coords []Coord) ([]Update, error) {
@@ -52,7 +52,7 @@ func (r *Resolver) latest(c Coord) (string, error) {
 	for _, repo := range r.Repos {
 		file := filepath.Join(dir, "maven-metadata.xml")
 		url := strings.TrimRight(repo, "/") + "/" + strings.ReplaceAll(c.Group, ".", "/") + "/" + c.Artifact + "/maven-metadata.xml"
-		if _, err := r.fetchRetrying(url, file); err != nil {
+		if _, err := r.fetchRetrying(url, file, 8); err != nil {
 			lastErr = err
 			continue
 		}

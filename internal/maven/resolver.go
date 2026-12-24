@@ -621,7 +621,11 @@ func (r *Resolver) ensureFile(c Coord, file string) (string, string, error) {
 	var lastErr error
 	for _, repo := range sources(r.Repos) {
 		url := repo + "/" + c.dirPath() + "/" + file
-		sum, err := r.fetchRetrying(url, dst)
+		attempts := 8
+		if repo == centralMirror {
+			attempts = 2 // Maven Central itself is next
+		}
+		sum, err := r.fetchRetrying(url, dst, attempts)
 		if err == nil {
 			return dst, sum, nil
 		}
@@ -643,9 +647,9 @@ func sources(repos []string) []string {
 	return out
 }
 
-func (r *Resolver) fetchRetrying(url, dst string) (string, error) {
+func (r *Resolver) fetchRetrying(url, dst string, attempts int) (string, error) {
 	var lastErr error
-	for attempt := range 8 {
+	for attempt := range attempts {
 		r.waitForPause()
 		sum, retry, err := r.fetch(url, dst, attempt)
 		if err == nil {

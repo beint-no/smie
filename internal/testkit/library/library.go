@@ -55,7 +55,7 @@ func Use(t *testing.T, names ...string) string {
 		http.NotFound(w, r)
 	}))
 	t.Cleanup(server.Close)
-	return lines + fmt.Sprintf("repositories = [%q, %q]\n", server.URL, "https://repo.maven.apache.org/maven2")
+	return lines + fmt.Sprintf("repositories = [%q, %q]\n", server.URL, "https://repo1.maven.org/maven2")
 }
 
 // pack adds the files of a library's artifacts and returns its version.
@@ -85,6 +85,11 @@ func pack(t *testing.T, name string, files map[string][]byte) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	unlock, err := graph.LockWorktree(dir) // the tests of other packages run in other processes
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
 	proj.Version += fmt.Sprintf("-%x", hash.Sum(nil)[:6])
 	built, err := graph.Build(proj, graph.BuildOptions{})
 	if err != nil {

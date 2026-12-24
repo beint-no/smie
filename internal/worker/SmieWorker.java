@@ -85,7 +85,9 @@ public class SmieWorker {
             System.exit(0);
         }
         BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
-        handleStream(reader, System.out, pool, slotLocal);
+        PrintStream answers = System.out;
+        System.setOut(System.err); // what a tool prints would garble the answers
+        handleStream(reader, answers, pool, slotLocal);
         System.exit(0); // the Kotlin compiler leaves threads behind that would keep this process alive
     }
 
@@ -99,6 +101,7 @@ public class SmieWorker {
 
         try (ServerSocketChannel server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
             server.bind(UnixDomainSocketAddress.of(sock));
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> sock.toFile().delete()));
             Thread watchdog = new Thread(() -> {
                 while (true) {
                     try {
@@ -288,7 +291,11 @@ public class SmieWorker {
             }
         }
 
-        if (ok && !javaFiles.isEmpty()) {
+        String javaKey = asString(req.get("java_key"));
+        if (ok && !javaFiles.isEmpty() && !javaKey.isEmpty()) {
+            ok = SmieJavaClasses.compile(Paths.get(asString(req.get("state_dir"))), javaKey, javaFiles, diags,
+                    out -> compileJava(javaFiles, classpath, procClasspath, javaArgs, out, diags));
+        } else if (ok && !javaFiles.isEmpty()) {
             ok = compileJava(javaFiles, classpath, procClasspath, javaArgs, outDir, diags);
         }
         return ok;

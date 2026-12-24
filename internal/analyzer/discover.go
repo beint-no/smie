@@ -143,7 +143,7 @@ func discoverSmieWorkspace(rootDir, absStart string, opts Options) (*WorkspaceTa
 			}
 		} else {
 			// Fallback to existing .smie/out/<safeName>.jar
-			safe := strings.ReplaceAll(id, ":", "_")
+			safe := strings.ReplaceAll(id, ":", "__")
 			jp := filepath.Join(rootDir, ".smie", "out", safe+".jar")
 			if fileExists(jp) {
 				classInputs = append(classInputs, jp)
@@ -160,8 +160,7 @@ func discoverSmieWorkspace(rootDir, absStart string, opts Options) (*WorkspaceTa
 		for _, rd := range m.ResourceDirs {
 			collectServiceClasses(proj.Path(m, rd), serviceClasses)
 		}
-		genDir := filepath.Join(rootDir, ".smie", "gen", strings.ReplaceAll(id, ":", "_"))
-		genSources := collectGeneratedFileNames(genDir)
+		genDirs, _ := graph.GeneratedDirs(proj, m)
 
 		relDir := filepath.ToSlash(m.RelDir)
 		modules = append(modules, ModuleTarget{
@@ -170,7 +169,7 @@ func discoverSmieWorkspace(rootDir, absStart string, opts Options) (*WorkspaceTa
 			RelDir:           relDir,
 			ClassInputs:      classInputs,
 			SourceDirs:       srcDirs,
-			GeneratedSources: genSources,
+			GeneratedSources: collectGeneratedFileNames(genDirs),
 			CacheKey:         cacheKey,
 		})
 	}
@@ -185,21 +184,20 @@ func discoverSmieWorkspace(rootDir, absStart string, opts Options) (*WorkspaceTa
 	}, nil
 }
 
-func collectGeneratedFileNames(genRoot string) []string {
-	if !dirExists(genRoot) {
-		return nil
-	}
+func collectGeneratedFileNames(dirs []string) []string {
 	seen := make(map[string]bool)
-	_ = filepath.WalkDir(genRoot, func(p string, de os.DirEntry, err error) error {
-		if err != nil || de.IsDir() {
+	for _, dir := range dirs {
+		_ = filepath.WalkDir(dir, func(p string, de os.DirEntry, err error) error {
+			if err != nil || de.IsDir() {
+				return nil
+			}
+			name := de.Name()
+			if strings.HasSuffix(name, ".kt") || strings.HasSuffix(name, ".java") {
+				seen[name] = true
+			}
 			return nil
-		}
-		name := de.Name()
-		if strings.HasSuffix(name, ".kt") || strings.HasSuffix(name, ".java") {
-			seen[name] = true
-		}
-		return nil
-	})
+		})
+	}
 	return sortedKeys(seen)
 }
 

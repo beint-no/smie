@@ -73,6 +73,7 @@ func option(name string, values []string) []string {
 }
 
 type thimAssetInputs struct {
+	root        string
 	cssFiles    []string
 	usageFiles  []string
 	moduleSpecs []string
@@ -80,7 +81,7 @@ type thimAssetInputs struct {
 }
 
 func collectThimAssetInputs(proj *config.Project) thimAssetInputs {
-	var out thimAssetInputs
+	out := thimAssetInputs{root: proj.RootDir}
 	cssSeen := make(map[string]bool)
 	usageSeen := make(map[string]bool)
 	extraSeen := make(map[string]bool)
@@ -204,11 +205,11 @@ func collectThimAssetInputs(proj *config.Project) thimAssetInputs {
 	return out
 }
 
-// key identifies the asset files and what each module configures.
+// key identifies the asset files and what each module configures, the same in every worktree.
 func (in thimAssetInputs) key(sc *cache.StatCache, files ...[]string) (string, error) {
 	h := cache.NewKey()
 	for _, spec := range in.moduleSpecs {
-		fmt.Fprintf(h, "spec:%s\n", spec)
+		fmt.Fprintf(h, "spec:%s\n", strings.ReplaceAll(spec, in.root+"/", ""))
 	}
 	for i, list := range files {
 		for _, f := range list {
@@ -216,7 +217,7 @@ func (in thimAssetInputs) key(sc *cache.StatCache, files ...[]string) (string, e
 			if err != nil {
 				return "", err
 			}
-			fmt.Fprintf(h, "%d:%s=%s\n", i, f, hash)
+			fmt.Fprintf(h, "%d:%s=%s\n", i, strings.TrimPrefix(f, in.root+"/"), hash)
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil

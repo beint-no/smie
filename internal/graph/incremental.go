@@ -54,6 +54,8 @@ func (inc *incremental) keep() error { return os.WriteFile(inc.keyFile(), []byte
 
 func (inc *incremental) classes() string { return filepath.Join(inc.dir, "classes") }
 
+func (inc *incremental) javaClasses() string { return filepath.Join(inc.dir, "java") }
+
 // classpathSnapshots returns the signatures of every class path entry, computing those the cache does not have.
 func classpathSnapshots(proj *config.Project, pool *worker.Pool, store *cache.Store, sc *cache.StatCache, jars []string) ([]string, error) {
 	out := make([]string, len(jars))

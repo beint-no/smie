@@ -212,6 +212,7 @@ func (s *suiteRun) module(tm testModule, res *ModuleTestResult) error {
 		return err
 	}
 	inputs := ""
+	var testInputFiles, testInputDirs []string
 	for _, in := range tm.TestInputs {
 		path := s.proj.Path(tm.Module, in)
 		info, err := os.Stat(path)
@@ -221,6 +222,9 @@ func (s *suiteRun) module(tm testModule, res *ModuleTestResult) error {
 		hash := s.hashes.HashFile
 		if info.IsDir() {
 			hash = s.hashes.HashDir
+			testInputDirs = append(testInputDirs, path)
+		} else {
+			testInputFiles = append(testInputFiles, path)
 		}
 		sum, err := hash(path)
 		if err != nil {
@@ -339,7 +343,7 @@ func (s *suiteRun) module(tm testModule, res *ModuleTestResult) error {
 		return nil
 	}
 	res.Status = "passed"
-	if err := s.hashes.CheckUnchanged(files); err != nil {
+	if err := s.hashes.CheckUnchanged(append(files, testInputFiles...), testInputDirs...); err != nil {
 		return err
 	}
 	raw, err := json.Marshal(testSummary{Passed: res.Passed, Skipped: res.Skipped})

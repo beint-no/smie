@@ -55,7 +55,7 @@ version = "1"
 kotlin = "2.5.20-Beta1"
 vev = "{version}"
 modules = ["storage", "app"]
-repositories = ["http://127.0.0.1:{server.server_port}", "https://repo.maven.apache.org/maven2"]
+repositories = ["http://127.0.0.1:{server.server_port}", "https://repo1.maven.org/maven2"]
 """)
     storage = """
 main = "sample.ConsumerKt"
