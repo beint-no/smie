@@ -1,7 +1,7 @@
 # Smie
 
-A build tool for Kotlin and Java applications and libraries on JDK 27. It replaces Gradle: Eteo is built with it, and
-ReAI, Utin and our libraries are next.
+A build tool for Kotlin and Java applications and libraries on JDK 27. It replaces Gradle: Eteo, ReAI, Utin
+and our libraries are built with it.
 
 Smie knows our stack (Kotlin, KSP, Vev, Thim, Riss, Pgway, Spring Boot), so an application needs no plugins and no build
 logic. Each module has a `smie.toml` with its dependencies and little else.
@@ -147,7 +147,7 @@ A check that finds nothing to look at fails.
 ## What Smie does not do
 
 - Android apps.
-- Gradle plugins, and tests that start Gradle. Vev, Thim, Riss and Pgway can drop theirs once no application uses them.
+- Gradle plugins, and tests that start Gradle.
 
 These stay on Gradle. `smie import-gradle` lists what it could not convert.
 
