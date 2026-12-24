@@ -208,11 +208,21 @@ func ResetDir(dir string) error {
 
 func stampPath(path string) string { return path + ".key" }
 
+// A fresh build can replace the output without touching its stamp. Include the identity of the copy we made,
+// omitting ctime because another worktree hard-linking the same cached file changes it.
+func fileStamp(key, path string) (string, error) {
+	id, err := identify(path)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s %d %d %d", key, id.Inode, id.Size, id.Mtime), nil
+}
+
 // materialize copies a cached file to dst unless its stamp says it is already there.
 func (s *Store) materialize(key, src, dst string) error {
 	stamp := stampPath(dst)
-	if cur, err := os.ReadFile(stamp); err == nil && string(cur) == key {
-		if _, err := os.Stat(dst); err == nil {
+	if cur, err := os.ReadFile(stamp); err == nil {
+		if want, err := fileStamp(key, dst); err == nil && string(cur) == want {
 			return nil
 		}
 	}
@@ -222,7 +232,11 @@ func (s *Store) materialize(key, src, dst string) error {
 	if err := Copy(src, dst); err != nil {
 		return err
 	}
-	return os.WriteFile(stamp, []byte(key), 0o644)
+	value, err := fileStamp(key, dst)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(stamp, []byte(value), 0o644)
 }
 
 func store(src, dst string) error {
