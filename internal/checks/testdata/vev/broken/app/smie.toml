@@ -1,0 +1,8 @@
+deps = [":first", ":service"]
+
+[vev]
+migrations = "$ROOT/migration"
+verify_table_usage = true
+verify_call_graph = true
+call_graph_packages = ["sample"]
+tenant_binders = ["sample.Paths.withTenant"]
