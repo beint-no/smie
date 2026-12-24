@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -100,6 +101,24 @@ func TestModuleReferencesAndKotlinVersion(t *testing.T) {
 	for _, bad := range []string{"compile_only = [\":lib\"]\n", "annotation_processors = [\":nowhere\"]\n"} {
 		if _, err := load(bad); err == nil || !strings.Contains(err.Error(), "app") {
 			t.Errorf("%s: %v", bad, err)
+		}
+	}
+}
+
+func TestBackendThreads(t *testing.T) {
+	for _, c := range []struct {
+		kotlin string
+		args   []string
+		want   []string
+	}{
+		{"2.5.0", nil, []string{}},
+		{"2.5.20-Beta1", nil, []string{"-Xbackend-threads=0"}},
+		{"2.5.20", []string{"-Wextra"}, []string{"-Wextra", "-Xbackend-threads=0"}},
+		{"2.6.0", []string{"-Xbackend-threads=2"}, []string{"-Xbackend-threads=2"}},
+	} {
+		in, err := ModuleCompilerInputs(&config.Project{Kotlin: c.kotlin}, &config.Module{KotlinArgs: c.args}, nil, nil)
+		if err != nil || !slices.Equal(in.KotlinArgs, c.want) {
+			t.Errorf("Kotlin %s with %v: %v, %v", c.kotlin, c.args, in.KotlinArgs, err)
 		}
 	}
 }

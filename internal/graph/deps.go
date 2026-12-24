@@ -225,6 +225,12 @@ type CompilerInputs struct {
 
 func ModuleCompilerInputs(proj *config.Project, m *config.Module, deps *maven.Resolution, tool Tool) (CompilerInputs, error) {
 	in := CompilerInputs{KotlinArgs: append([]string{}, m.KotlinArgs...)}
+	// One thread per core writes the classes, which are the same whatever the number of threads. Before 2.5.20 the threads
+	// of Kotlin's compiler shared a list of timings without a lock, so that it crashed now and then.
+	if maven.CompareVersions(proj.Kotlin, "2.5.20-Beta1") >= 0 &&
+		!slices.ContainsFunc(m.KotlinArgs, func(arg string) bool { return strings.HasPrefix(arg, "-Xbackend-threads") }) {
+		in.KotlinArgs = append(in.KotlinArgs, "-Xbackend-threads=0")
+	}
 	for _, p := range m.Plugins {
 		coord, ok := PluginArtifactCoord(p, proj.Kotlin)
 		if !ok {
