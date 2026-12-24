@@ -283,7 +283,7 @@ final class ExternalRoutes {
     }
 
     private static String rawTypeName(Signature.ClassTypeSig cs) {
-        var outer = cs.outerType().map(SmieBytecodeTools::rawTypeName).orElse(null);
+        var outer = cs.outerType().map(ExternalRoutes::rawTypeName).orElse(null);
         return outer != null ? outer + "." + cs.className().replace('$', '.') : rawTypeName(cs.classDesc());
     }
 

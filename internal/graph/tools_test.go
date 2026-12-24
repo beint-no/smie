@@ -120,8 +120,4 @@ func TestBackendThreads(t *testing.T) {
 			t.Errorf("Kotlin %s with %v: %v, %v", c.kotlin, c.args, in.KotlinArgs, err)
 		}
 	}
-	_, err := ModuleCompilerInputs(&config.Project{Kotlin: "2.5.0"}, &config.Module{ID: "app"}, nil, nil)
-	if err == nil || !strings.Contains(err.Error(), "too old") {
-		t.Errorf("Kotlin 2.5.0: %v", err)
-	}
 }

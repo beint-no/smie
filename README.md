@@ -104,7 +104,7 @@ main = "com.example.SmokeTest"               # a main class instead of JUnit
 A JMH benchmark is a module with `main = "org.openjdk.jmh.Main"` and JMH's annotation processor. Start it with
 `smie run benchmarks -- -f 1`.
 
-To try a local library checkout in an application, use `--override no.beint.vev=../vev`, or an `[overrides]` table in
+To try a local library checkout in an application, use `--override no.beint.vev=../smie/vev`, or an `[overrides]` table in
 `smie.local.toml`, which Git should ignore.
 
 ## Libraries

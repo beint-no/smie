@@ -14,6 +14,56 @@ import java.util.regex.Pattern;
 /** Reads compiled classes: the Spring component index, the conventions check and the module dependency check. */
 public final class SmieBytecodeTools {
 
+    // Spring MVC routes, for the conventions check
+    private static final String REQUEST_MAPPING = "Lorg/springframework/web/bind/annotation/RequestMapping;";
+    private static final Map<String, Set<String>> MAPPING_ANNOTATIONS = Map.of(
+            "Lorg/springframework/web/bind/annotation/GetMapping;", Set.of("GET"),
+            "Lorg/springframework/web/bind/annotation/PostMapping;", Set.of("POST"),
+            "Lorg/springframework/web/bind/annotation/PutMapping;", Set.of("PUT"),
+            "Lorg/springframework/web/bind/annotation/PatchMapping;", Set.of("PATCH"),
+            "Lorg/springframework/web/bind/annotation/DeleteMapping;", Set.of("DELETE"),
+            REQUEST_MAPPING, Set.of()
+    );
+    private static final Pattern REPEATED_SLASHES = Pattern.compile("/+");
+
+    private static List<String> classPrefixes(ClassModel model) {
+        var attr = model.findAttribute(Attributes.runtimeVisibleAnnotations());
+        if (attr.isEmpty()) return List.of("");
+        for (var ann : attr.get().annotations()) {
+            if (REQUEST_MAPPING.equals(ann.className().stringValue())) return paths(ann);
+        }
+        return List.of("");
+    }
+
+    private static List<String> paths(Annotation ann) {
+        var values = new LinkedHashSet<String>();
+        for (var el : ann.elements()) {
+            var name = el.name().stringValue();
+            if (!name.equals("value") && !name.equals("path")) continue;
+            collectStrings(el.value(), values);
+        }
+        return values.isEmpty() ? List.of("") : List.copyOf(values);
+    }
+
+    private static void collectStrings(AnnotationValue value, Set<String> out) {
+        if (value instanceof AnnotationValue.OfString str) out.add(str.stringValue());
+        else if (value instanceof AnnotationValue.OfArray arr) {
+            for (var item : arr.values()) collectStrings(item, out);
+        }
+    }
+
+    private static String combine(String prefix, String path) {
+        var j = REPEATED_SLASHES.matcher("/" + trimSlashes(prefix) + "/" + trimSlashes(path)).replaceAll("/");
+        return j.length() > 1 && j.endsWith("/") ? j.substring(0, j.length() - 1) : j;
+    }
+
+    private static String trimSlashes(String v) {
+        int s = 0, e = v.length();
+        while (s < e && v.charAt(s) == '/') s++;
+        while (e > s && v.charAt(e - 1) == '/') e--;
+        return v.substring(s, e);
+    }
+
     // Spring META-INF/spring.components index generator
     private static final String COMPONENT_STEREOTYPE = "org.springframework.stereotype.Component";
     private static final Set<String> BUILTIN_COMPONENT_ANNOTATIONS = Set.of(

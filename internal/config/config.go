@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -16,7 +15,6 @@ const (
 	// Smie targets JDK 27 exclusively (no legacy JDK compatibility branches).
 	JVMTarget            = "27"
 	DefaultKotlinVersion = "2.5.20-Beta1"
-	oldestLibrary        = 7
 	DefaultKSPVersion    = "2.3.16"
 	DefaultJUnitVersion  = "6.1.3"
 	DefaultMavenRepo     = "https://repo1.maven.org/maven2"
@@ -581,14 +579,6 @@ func Load(rootDir string) (*Project, error) {
 		Publish:      ws.Publish,
 		Modules:      make(map[string]*Module),
 		Checks:       ws.Checks,
-	}
-
-	// Smie runs the checks inside these libraries, which older versions do not have.
-	for name, version := range map[string]string{"vev": proj.Vev, "thim": proj.Thim, "riss": proj.Riss, "pgway": proj.Pgway} {
-		major, _, _ := strings.Cut(version, ".")
-		if n, err := strconv.Atoi(major); err == nil && n < oldestLibrary {
-			return nil, fmt.Errorf("%s %s is too old for this Smie, set %s = \"%d.0.0\" or newer in smie.toml", name, version, name, oldestLibrary)
-		}
 	}
 
 	// Single-module workspace
