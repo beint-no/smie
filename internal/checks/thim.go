@@ -47,48 +47,29 @@ func collectBuiltJarsAndKey(buildRes *graph.BuildResult, salt string) ([]string,
 	return jars, hex.EncodeToString(h.Sum(nil))
 }
 
-func runThimMessageUsage(buildRes *graph.BuildResult, store *cache.Store, pool *worker.Pool, noCache bool) error {
-	jars, ck := collectBuiltJarsAndKey(buildRes, "thim-message-usage:v1")
-	if len(jars) == 0 {
-		return nil
-	}
-	if !noCache && store.Passed(ck) {
-		return nil
-	}
-	resp, err := pool.VerifyThimMessageUsage(jars)
+// runThim runs one of Thim's checks unless the same Thim already passed the same inputs.
+func runThim(proj *config.Project, buildRes *graph.BuildResult, store *cache.Store, pool *worker.Pool, noCache bool, inputs string, args ...string) error {
+	thim, thimKey, err := graph.ToolClasspath(buildRes.Deps, graph.ThimTool(proj))
 	if err != nil {
 		return err
 	}
-	if !resp.OK {
-		if resp.Error != "" {
-			return fmt.Errorf("%s", resp.Error)
-		}
-		return fmt.Errorf("thim message usage check failed")
+	key := cache.Key("thim-check", args[0], thimKey, inputs)
+	if !noCache && store.Passed(key) {
+		return nil
 	}
-	_ = store.PutPassed(ck)
-	return nil
+	if err := pool.RunTool(thim, graph.ThimChecks, args...); err != nil {
+		return err
+	}
+	return store.PutPassed(key)
 }
 
-func runThimIconUsage(buildRes *graph.BuildResult, store *cache.Store, pool *worker.Pool, noCache bool) error {
-	jars, ck := collectBuiltJarsAndKey(buildRes, "thim-icon-usage:v1")
-	if len(jars) == 0 {
-		return nil
+// option repeats an option of Thim's checks for every value.
+func option(name string, values []string) []string {
+	var out []string
+	for _, v := range values {
+		out = append(out, name, v)
 	}
-	if !noCache && store.Passed(ck) {
-		return nil
-	}
-	resp, err := pool.VerifyThimIconUsage(jars)
-	if err != nil {
-		return err
-	}
-	if !resp.OK {
-		if resp.Error != "" {
-			return fmt.Errorf("%s", resp.Error)
-		}
-		return fmt.Errorf("thim icon usage check failed")
-	}
-	_ = store.PutPassed(ck)
-	return nil
+	return out
 }
 
 type thimAssetInputs struct {
@@ -223,88 +204,22 @@ func collectThimAssetInputs(proj *config.Project) thimAssetInputs {
 	return out
 }
 
-func runThimCssUsage(proj *config.Project, inputs thimAssetInputs, store *cache.Store, sc *cache.StatCache, pool *worker.Pool, noCache bool) error {
-	if len(inputs.moduleSpecs) == 0 {
-		return nil
-	}
+// key identifies the asset files and what each module configures.
+func (in thimAssetInputs) key(sc *cache.StatCache, files ...[]string) (string, error) {
 	h := cache.NewKey()
-	h.Write([]byte("thim-css-usage:v1\n"))
-	for _, sp := range inputs.moduleSpecs {
-		h.Write([]byte("spec:" + sp + "\n"))
+	for _, spec := range in.moduleSpecs {
+		fmt.Fprintf(h, "spec:%s\n", spec)
 	}
-	for _, f := range inputs.cssFiles {
-		fh, err := sc.HashFile(f)
-		if err != nil {
-			return err
+	for i, list := range files {
+		for _, f := range list {
+			hash, err := sc.HashFile(f)
+			if err != nil {
+				return "", err
+			}
+			fmt.Fprintf(h, "%d:%s=%s\n", i, f, hash)
 		}
-		h.Write([]byte("css:" + f + "=" + fh + "\n"))
 	}
-	for _, f := range inputs.extraFiles {
-		fh, err := sc.HashFile(f)
-		if err != nil {
-			return err
-		}
-		h.Write([]byte("ext:" + f + "=" + fh + "\n"))
-	}
-	for _, f := range inputs.usageFiles {
-		fh, err := sc.HashFile(f)
-		if err != nil {
-			return err
-		}
-		h.Write([]byte("use:" + f + "=" + fh + "\n"))
-	}
-	ck := hex.EncodeToString(h.Sum(nil))
-	if !noCache && store.Passed(ck) {
-		return nil
-	}
-
-	resp, err := pool.VerifyThimCssUsage(proj.RootDir, inputs.cssFiles, inputs.usageFiles, inputs.moduleSpecs)
-	if err != nil {
-		return err
-	}
-	if !resp.OK {
-		if resp.Error != "" {
-			return fmt.Errorf("%s", resp.Error)
-		}
-		return fmt.Errorf("thim CSS usage check failed")
-	}
-	_ = store.PutPassed(ck)
-	return nil
-}
-
-func runThimIdReferences(proj *config.Project, inputs thimAssetInputs, store *cache.Store, sc *cache.StatCache, pool *worker.Pool, noCache bool) error {
-	if len(inputs.moduleSpecs) == 0 {
-		return nil
-	}
-	h := cache.NewKey()
-	h.Write([]byte("thim-id-references:v1\n"))
-	for _, sp := range inputs.moduleSpecs {
-		h.Write([]byte("spec:" + sp + "\n"))
-	}
-	for _, f := range inputs.usageFiles {
-		fh, err := sc.HashFile(f)
-		if err != nil {
-			return err
-		}
-		h.Write([]byte("use:" + f + "=" + fh + "\n"))
-	}
-	ck := hex.EncodeToString(h.Sum(nil))
-	if !noCache && store.Passed(ck) {
-		return nil
-	}
-
-	resp, err := pool.VerifyThimIdReferences(proj.RootDir, inputs.usageFiles, inputs.moduleSpecs)
-	if err != nil {
-		return err
-	}
-	if !resp.OK {
-		if resp.Error != "" {
-			return fmt.Errorf("%s", resp.Error)
-		}
-		return fmt.Errorf("thim ID reference check failed")
-	}
-	_ = store.PutPassed(ck)
-	return nil
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func collectCSSFiles(dir string, skipVendor bool) []string {

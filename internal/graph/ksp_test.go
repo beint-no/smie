@@ -1,4 +1,4 @@
-package graph
+package graph_test
 
 import (
 	"bytes"
@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	"github.com/beint-no/smie/internal/config"
+	"github.com/beint-no/smie/internal/graph"
 	"github.com/beint-no/smie/internal/testkit"
+	"github.com/beint-no/smie/internal/testkit/library"
 )
 
 // Packaging compiles with earlier generated code while the processors run. That must never decide what ships.
@@ -19,19 +21,19 @@ func TestPackagingWithEarlierGeneratedCode(t *testing.T) {
 		return map[string]string{source: "package app\n\ndata class PagePage(val title: String)\n\nfun price(): Int {\n    return " + price + "\n}\n"}
 	}
 	testkit.Write(t, dir, map[string]string{
-		"smie.toml":     "[workspace]\nname = \"shop\"\ngroup = \"com.example\"\nversion = \"1\"\nthim = \"0.21.1\"\nkotlin = \"2.5.20-Beta1\"\nksp = \"2.3.16\"\nmodules = [\"app\"]\n",
+		"smie.toml":     "[workspace]\nname = \"shop\"\ngroup = \"com.example\"\nversion = \"1\"\n" + library.Use(t, "thim") + "modules = [\"app\"]\n",
 		"app/smie.toml": "[thim]\nenabled = true\nmodel_packages = [\"app\"]\ngenerated_package = \"app.generated\"\nvalidate_routes = false\n",
 		"app/src/main/resources/templates/page.html": "<html><body><p th:text=\"${title}\"></p></body></html>\n",
 	})
 	jar := filepath.Join(dir, ".smie", "out", "app.jar")
-	build := func(opts BuildOptions) (*BuildResult, []byte) {
+	build := func(opts graph.BuildOptions) (*graph.BuildResult, []byte) {
 		t.Helper()
 		proj, err := config.Load(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
 		opts.PackageDist = true
-		res, err := Build(proj, opts)
+		res, err := graph.Build(proj, opts)
 		if res == nil {
 			t.Fatal(err)
 		}
@@ -39,7 +41,7 @@ func TestPackagingWithEarlierGeneratedCode(t *testing.T) {
 		return res, b
 	}
 	testkit.Write(t, dir, page("1"))
-	if res, _ := build(BuildOptions{}); !res.OK {
+	if res, _ := build(graph.BuildOptions{}); !res.OK {
 		t.Fatalf("first build: %+v", res.Modules["app"])
 	}
 	extra := filepath.Join(dir, ".smie", "ksp", "app", "kotlin", "Extra.kt")
@@ -54,16 +56,16 @@ func TestPackagingWithEarlierGeneratedCode(t *testing.T) {
 			}
 		}
 		testkit.Write(t, dir, page(c.price))
-		res, got := build(BuildOptions{})
+		res, got := build(graph.BuildOptions{})
 		if !res.OK {
 			t.Fatalf("%s: %+v", c.name, res.Modules["app"])
 		}
-		if _, want := build(BuildOptions{NoCache: true}); !bytes.Equal(got, want) {
+		if _, want := build(graph.BuildOptions{NoCache: true}); !bytes.Equal(got, want) {
 			t.Errorf("%s: the JAR differs from one built without a cache", c.name)
 		}
 	}
 	testkit.Write(t, dir, page("missing"))
-	if res, _ := build(BuildOptions{}); res.OK {
+	if res, _ := build(graph.BuildOptions{}); res.OK {
 		t.Error("an error in the source was not reported")
 	}
 }

@@ -1,0 +1,24 @@
+[workspace]
+name = "vev"
+group = "no.beint.vev"
+version = "7.0.0"
+kotlin = "2.5.20-Beta1"
+modules = ["benchmarks", "cluster", "compiler", "reai-verification", "runtime", "verification"]
+
+[defaults]
+javac_args = ["-Xlint:all,-processing", "-Werror"]
+test_deps = ["org.junit.jupiter:junit-jupiter"]
+
+[dependencies]
+postgresql = "org.postgresql:postgresql:42.7.15"
+kotlin-compiler = "org.jetbrains.kotlin:kotlin-compiler-embeddable"
+
+[boms]
+junit = "org.junit:junit-bom:6.1.3"
+
+[publish]
+modules = ["cluster", "compiler", "runtime"]
+name = "Vev"
+description = "SQL-first Kotlin persistence for the latest JDK and PostgreSQL 19"
+developer = "Beint"
+url = "https://github.com/beint-no/smie"

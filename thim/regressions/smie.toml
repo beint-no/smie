@@ -1,0 +1,23 @@
+deps = [":runtime"]
+javac_args = ["-Xlint:all", "-Werror"]
+test_deps = ["org.junit.jupiter:junit-jupiter", "org.jetbrains.kotlin:kotlin-test-junit5"]
+
+[ksp]
+processors = [":compiler"]
+inputs = ["src/main/resources/templates"]
+
+[ksp.args]
+"thim.templates" = "$MODULE/src/main/resources/templates"
+"thim.messages" = "$MODULE/src/main/resources/i18n"
+"thim.defaultLocale" = "en"
+"thim.supportedLocales" = "en"
+"thim.package" = "sample.generated"
+"thim.registry" = "ThimTemplates"
+"thim.modelPackages" = "sample"
+"thim.strictTemplates" = "true"
+"thim.failOnUnusedMessages" = "true"
+"thim.failOnUnusedFragments" = "true"
+"thim.validateRoutes" = "false"
+"thim.generateRoutes" = "false"
+"thim.generateMessages" = "false"
+"thim.strictModels" = "true"

@@ -76,7 +76,11 @@ func RunModuleKSP(
 		messagesDir := proj.Path(m, t.Messages)
 
 		extRoutesFile := filepath.Join(proj.RootDir, ".smie", "thim", safeMod, "external-routes.tsv")
-		if err := extractRoutes(pool, store, routeJars, routeKey, extRoutesFile, noCache); err != nil {
+		thimCp, thimKey, err := tool(ThimTool(proj))
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := extractRoutes(pool, thimCp, store, routeJars, thimKey+routeKey, extRoutesFile, noCache); err != nil {
 			return nil, nil, fmt.Errorf("module %s: %w", m.ID, err)
 		}
 
@@ -375,19 +379,19 @@ func RunModuleKSP(
 }
 
 // extractRoutes writes the Spring MVC routes of other modules to a file, for Thim to check links and generate methods.
-func extractRoutes(pool *worker.Pool, store *cache.Store, jars []string, key, out string, noCache bool) error {
+func extractRoutes(pool *worker.Pool, thimCp []string, store *cache.Store, jars []string, key, out string, noCache bool) error {
 	key = cache.Key("thim-routes", key)
 	if !noCache && store.GetBlob(key, out) {
 		return nil
 	}
 	// The worker writes next to the cached file and it is moved, because the target may be a read-only cached copy.
 	tmp := out + ".new"
-	resp, err := pool.ExtractThimRoutes(jars, tmp)
-	if err != nil {
-		return err
+	args := []string{"routes", "--output", tmp}
+	for _, jar := range jars {
+		args = append(args, "--jar", jar)
 	}
-	if !resp.OK {
-		return fmt.Errorf("extract routes: %s", formatRespError(resp))
+	if err := pool.RunTool(thimCp, ThimChecks, args...); err != nil {
+		return fmt.Errorf("extract routes: %w", err)
 	}
 	return errors.Join(store.Overwrite(noCache).PutBlob(key, tmp), cache.Copy(tmp, out), os.Remove(tmp))
 }

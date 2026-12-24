@@ -69,7 +69,7 @@ func RunModuleVev(
 		return "", "", fmt.Errorf("hash queries %s: %w", queriesDir, err)
 	}
 
-	vevCp, vevKey, err := toolClasspath(deps, VevTool(proj))
+	vevCp, vevKey, err := ToolClasspath(deps, VevTool(proj))
 	if err != nil {
 		return "", "", err
 	}
@@ -110,12 +110,8 @@ func RunModuleVev(
 		if fixturesDir != "" {
 			migArgs = append(migArgs, "--fixtures", fixturesDir)
 		}
-		resp, err := pool.RunVev(vevCp, migArgs)
-		if err != nil {
-			return err
-		}
-		if !resp.OK {
-			return fmt.Errorf("vev migrate failed: %s", formatRespError(resp))
+		if err := pool.RunTool(vevCp, VevMain, migArgs...); err != nil {
+			return fmt.Errorf("vev migrate failed: %w", err)
 		}
 		return nil
 	})
@@ -145,12 +141,8 @@ func RunModuleVev(
 		compArgs = append(compArgs, "--fixtures", fixturesDir)
 	}
 
-	resp, err := pool.RunVev(vevCp, compArgs)
-	if err != nil {
-		return "", "", err
-	}
-	if !resp.OK {
-		return "", "", fmt.Errorf("vev compile (%s): %s", m.ID, formatRespError(resp))
+	if err := pool.RunTool(vevCp, VevMain, compArgs...); err != nil {
+		return "", "", fmt.Errorf("vev compile (%s): %w", m.ID, err)
 	}
 
 	inputs := []string{migrationsDir, queriesDir}

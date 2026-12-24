@@ -1,0 +1,12 @@
+<!doctype html>
+<html><body><main>
+<ui:card th:props="${card}">
+    <th:block th:fill="heading"><h1 th:text="${title}"/></th:block>
+    <ui:button th:props="${button}"><span th:text="${title}"/></ui:button>
+    <ui:link th:each="link : ${links}" th:props="${link}"/>
+    <form th:object="${form}" action="/feedback" method="post"><ui:name-field/></form>
+</ui:card>
+<ui:card th:props="${card}"><p>Fallback heading</p></ui:card>
+<ul><li th:each="status : ${statuses}"><ui:status th:props="${status}"/><th:block th:switch="${status}"><i th:case="PAID">paid</i><ui:status th:case="DRAFT, SENT" th:props="${status}"/></th:block></li></ul>
+<p><ui:icon-check/><ui:icon th:each="icon : ${icons}" th:props="${icon}"/></p>
+</main></body></html>

@@ -2,28 +2,59 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
-  release:
+  test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "27"
       - name: Check that the tag matches the source
         run: grep -q "Version  *= \"${GITHUB_REF_NAME#v}\"" internal/cli/cli.go
       - name: Test what needs no downloads (pull requests run everything)
         run: go test -short ./...
+
+  # A version on Maven Central cannot be replaced, so rerun only the jobs that failed.
+  library:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        library: [vev, thim, riss, pgway]
+    runs-on: ubuntu-26.04
+    environment: maven-central
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/setup
+      - run: make smie && echo "$PWD" >> "$GITHUB_PATH"
+      - run: smie publish --locked
+        working-directory: ${{ matrix.library }}
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+
+  smie:
+    needs: library
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
       - name: Build
         run: |
           mkdir -p dist

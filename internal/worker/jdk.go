@@ -79,12 +79,10 @@ func shortRunDir() string {
 }
 
 var workerSources = map[string]string{
-	"SmieWorker.java":            smieWorkerJava,
-	"SmieIncremental.java":       smieIncrementalJava,
-	"SmieBytecodeTools.java":     smieBytecodeToolsJava,
-	"SmieCallGraphVerifier.java": smieCallGraphVerifierJava,
-	"SmieThimChecks.java":        smieThimChecksJava,
-	"SmieAnalyzer.java":          smieAnalyzerJava,
+	"SmieWorker.java":        smieWorkerJava,
+	"SmieIncremental.java":   smieIncrementalJava,
+	"SmieBytecodeTools.java": smieBytecodeToolsJava,
+	"SmieAnalyzer.java":      smieAnalyzerJava,
 }
 
 // CodeID identifies the worker's own code.

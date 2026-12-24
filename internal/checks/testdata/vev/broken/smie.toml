@@ -2,6 +2,5 @@
 name = "vev-checks"
 group = "sample"
 version = "1"
-kotlin = "2.5.20-Beta1"
-vev = "6.0.3"
+LIBRARY
 modules = ["first", "service", "app"]

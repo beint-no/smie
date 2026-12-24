@@ -3,8 +3,24 @@
 A fast build tool for Kotlin and Java applications and libraries. It follows the latest JDK and Kotlin and supports no
 older versions.
 
-Smie knows our stack (Kotlin, KSP, Vev, Thim, Riss, Pgway, Spring Boot), so an application needs no plugins and no build
-logic. Each module has a `smie.toml` with its dependencies and little else.
+Smie knows our stack, so an application needs no plugins and no build logic. Each module has a `smie.toml` with its dependencies and little else.
+
+This repository also has the libraries whose code is generated or checked during the build:
+
+| | |
+|---|---|
+| [Vev](vev/README.md) | typed PostgreSQL queries from SQL files |
+| [Thim](thim/README.md) | HTML templates compiled to Java |
+| [Riss](riss/README.md) | API contracts and request validation from Spring controllers |
+| [Pgway](pgway/README.md) | PostgreSQL migrations |
+
+Each one works without the others, and Smie loads only those a workspace names. They are released together, under the
+version of Smie:
+
+```toml
+[workspace]
+vev = "7.0.0"
+```
 
 ## Use
 
@@ -163,5 +179,12 @@ Seconds for an application with 216 modules and 130,000 lines of Kotlin, on an 1
 
 ## Work on Smie
 
-`make test` runs the tests. To release, set `Version` in `internal/cli/cli.go`, merge, and push a tag `v<version>`. The
-release workflow runs only the tests that need no downloads, so run `make test` first.
+`make test` runs Smie's own tests, which pack the libraries of this checkout and use them. Each library is a workspace of its
+own: `make smie && cd vev && ../smie check`.
+
+Smie runs a library's compiler and checks as a main class from the library's own artifact and passes everything as arguments
+(`Pool.RunTool`). A failed check throws, and the message is what the developer sees. A check of a library belongs in the
+library, not in Smie.
+
+To release, run `make version V=<version>`, merge, and push the tag `v<version>`. The release workflow publishes the libraries
+on Maven Central and then Smie's binaries.

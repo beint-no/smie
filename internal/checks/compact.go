@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/beint-no/smie/internal/config"
 	"github.com/beint-no/smie/internal/graph"
@@ -14,34 +13,13 @@ import (
 	"github.com/beint-no/smie/internal/worker"
 )
 
-var (
-	//go:embed pgway/SchemaCompactor.java
-	schemaCompactorJava string
-	//go:embed pgway/CatalogSnapshot.java
-	catalogSnapshotJava string
-	//go:embed pgway/SmiePgwayCompactor.java
-	pgwayCompactorJava string
-)
-
 // CompactMigrations folds a module's Pgway migrations into one V1 and says what it did. It changes no file unless the
 // result creates the same schema and databases that ran the old migrations accept it.
 func CompactMigrations(proj *config.Project, m *config.Module, deps *maven.Resolution) (string, error) {
 	if m.Pgway == nil || !m.Pgway.Enabled || proj.Pgway == "" {
 		return "", fmt.Errorf("module %s has no [pgway] migrations", m.ID)
 	}
-	arts, err := deps.ToolClasspath(graph.PgwayTool(proj)...)
-	if err != nil {
-		return "", err
-	}
-	cp := make([]string, len(arts))
-	for i, a := range arts {
-		cp[i] = a.Path
-	}
-	toolDir, err := worker.CompileTool("pgway-compactor", map[string]string{
-		"SchemaCompactor.java":    schemaCompactorJava,
-		"CatalogSnapshot.java":    catalogSnapshotJava,
-		"SmiePgwayCompactor.java": pgwayCompactorJava,
-	}, cp)
+	cp, _, err := graph.ToolClasspath(deps, graph.PgwayTool(proj))
 	if err != nil {
 		return "", err
 	}
@@ -72,18 +50,11 @@ func CompactMigrations(proj *config.Project, m *config.Module, deps *maven.Resol
 	}
 	defer os.RemoveAll(dir)
 	report := filepath.Join(dir, "report.txt")
-	resp, err := pool.JavaExec(append([]string{toolDir}, cp...), "smie.pgway.SmiePgwayCompactor", []string{
-		proj.Path(m, m.Pgway.Migrations), m.Pgway.Schema, info.DatabaseURL(""), info.User, info.Password, names[0], names[1], report,
-	})
+	err = pool.RunTool(cp, graph.PgwayChecks, "compact",
+		"--migrations", proj.Path(m, m.Pgway.Migrations), "--schema", m.Pgway.Schema, "--user", info.User, "--password", info.Password,
+		"--original-url", info.DatabaseURL(names[0]), "--compacted-url", info.DatabaseURL(names[1]), "--report", report)
 	if err != nil {
-		return "", err
-	}
-	if !resp.OK {
-		reason := resp.Error
-		if reason == "" && len(resp.Diagnostics) > 0 {
-			reason = resp.Diagnostics[0].Message
-		}
-		return "", fmt.Errorf("%s: %s\nNo file was changed", m.ID, strings.TrimSpace(reason))
+		return "", fmt.Errorf("%s: %w\nNo file was changed", m.ID, err)
 	}
 	text, err := os.ReadFile(report)
 	return string(text), err

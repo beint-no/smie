@@ -44,6 +44,17 @@ func kspTool(proj *config.Project) []string {
 	}
 }
 
+// The main classes Smie runs from the libraries' compilers.
+const (
+	VevMain     = "no.beint.vev.compiler.Main"
+	ThimChecks  = "no.beint.thim.compiler.Checks"
+	PgwayChecks = "no.beint.pgway.checks.Checks"
+)
+
+func ThimTool(proj *config.Project) []string {
+	return []string{"no.beint.thim:compiler:" + proj.Thim}
+}
+
 func VevTool(proj *config.Project) []string {
 	return []string{"no.beint.vev:compiler:" + proj.Vev}
 }
@@ -56,7 +67,7 @@ func PgwayTool(proj *config.Project) []string {
 			driver = c
 		}
 	}
-	return []string{"no.beint.pgway:core:" + proj.Pgway, driver}
+	return []string{"no.beint.pgway:checks:" + proj.Pgway, driver}
 }
 
 func bootLoaderTool(proj *config.Project) []string {
@@ -66,7 +77,7 @@ func bootLoaderTool(proj *config.Project) []string {
 func processorTool(proj *config.Project, m *config.Module) []string {
 	var roots []string
 	if m.Thim != nil && m.Thim.Enabled && proj.Thim != "" {
-		roots = append(roots, "no.beint.thim:compiler:"+proj.Thim)
+		roots = append(roots, ThimTool(proj)...)
 	}
 	if m.Riss != nil && m.Riss.Enabled && proj.Riss != "" {
 		roots = append(roots, "no.beint.riss:compiler:"+proj.Riss)
@@ -151,12 +162,12 @@ func NamedVersions(proj *config.Project) []maven.Coord {
 
 // CompilerClasspath returns the JARs the worker loads the Kotlin compiler from.
 func CompilerClasspath(proj *config.Project, deps *maven.Resolution) ([]string, error) {
-	cp, _, err := toolClasspath(deps, compilerTool(proj))
+	cp, _, err := ToolClasspath(deps, compilerTool(proj))
 	return cp, err
 }
 
-// toolClasspath returns a tool's JARs and a fingerprint of their contents.
-func toolClasspath(deps *maven.Resolution, roots []string) ([]string, string, error) {
+// ToolClasspath returns a tool's JARs and a fingerprint of their contents.
+func ToolClasspath(deps *maven.Resolution, roots []string) ([]string, string, error) {
 	arts, err := deps.ToolClasspath(roots...)
 	if err != nil {
 		return nil, "", err
@@ -192,7 +203,7 @@ func ToolPath(proj *config.Project, results map[string]*ModuleResult, mu *sync.M
 		keys = append(keys, m.ID+"="+own.CacheKey, projectKey, mavenKey)
 	}
 	if len(external) > 0 {
-		cp, key, err := toolClasspath(deps, external)
+		cp, key, err := ToolClasspath(deps, external)
 		if err != nil {
 			return nil, "", err
 		}

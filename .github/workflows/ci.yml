@@ -2,31 +2,47 @@ name: CI
 
 on:
   pull_request:
+    paths-ignore: ["**.md"]
   push:
     branches: [main]
+    paths-ignore: ["**.md"]
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  smie:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "27"
+      - uses: actions/checkout@v7
+      - uses: ./.github/setup
       # Maven Central limits how much the shared runners may download.
       - uses: actions/cache@v4
         with:
           path: ~/.cache/smie-tests
           key: smie-tests-${{ hashFiles('internal/**/*.go') }}
           restore-keys: smie-tests-
+      - run: go vet ./...
       - run: go test -race ./...
-      - run: make build
+
+  library:
+    strategy:
+      fail-fast: false
+      matrix:
+        library: [vev, thim, riss, pgway]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/setup
+      - run: make smie && echo "$PWD" >> "$GITHUB_PATH"
+      - run: smie bundle --locked
+        working-directory: ${{ matrix.library }}
+      - name: Build an independent application on the release
+        if: matrix.library == 'vev'
+        run: python3 vev/scripts/verify-release.py

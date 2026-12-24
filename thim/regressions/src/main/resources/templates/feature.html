@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html>
+<body>
+    <a th:href="@{/search?mode=all#{section}(q=${labelBox.value},section='top results')}">All</a>
+    <a th:href="@{/search#results(pending=${isPending},q='a b')}">Pending</a>
+    <div th:if="${showIntro}" th:replace="~{fragments/parts :: banner(${labelBox.value})}"></div>
+    <div th:unless="${hideBanner}" th:replace="~{fragments/parts :: banner(${itemBox.value.name})}"></div>
+    <ul>
+        <li th:each="item : ${items}" th:if="${item.active}" th:replace="~{fragments/parts :: row(${item.name})}"></li>
+    </ul>
+    <div class="rich" th:utext="${richHtml}"></div>
+    <div class="empty" th:utext="${emptyHtml}"></div>
+    <p class="flags" th:data-role=" 'admin panel' ">
+        <span th:if="${is2faEnabled}">2fa</span>
+        <span th:if="${isActive}">active</span>
+        <span th:text="${isPending}"></span>
+        <span th:text="${isLabel}"></span>
+        <span th:if="${island}">island</span>
+    </p>
+    <form th:object="${form}">
+        <ui:wrapper>
+            <ui:email-field th:props="${fieldProps}"></ui:email-field>
+        </ui:wrapper>
+    </form>
+</body>
+</html>
