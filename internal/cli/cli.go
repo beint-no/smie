@@ -162,11 +162,19 @@ Options:
 `)
 }
 
+// usageExit is the exit code when arguments could not be parsed. Asking for help is not an error.
+func usageExit(err error) int {
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	return 2
+}
+
 func cmdLock(args []string) int {
 	fs := flag.NewFlagSet("lock", flag.ContinueOnError)
 	refresh := fs.Bool("refresh", false, "resolve again even when smie.lock is up to date")
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return usageExit(err)
 	}
 	proj, err := loadProject()
 	if err != nil {
@@ -182,8 +190,8 @@ func cmdLock(args []string) int {
 
 func cmdCompact(args []string) int {
 	o := newOptions("compact")
-	if !o.parse(args) {
-		return 2
+	if err := o.parse(args); err != nil {
+		return usageExit(err)
 	}
 	proj, _, unlock, err := o.open()
 	if err != nil {
@@ -227,7 +235,7 @@ func cmdOutdated(args []string) int {
 	fs := flag.NewFlagSet("outdated", flag.ContinueOnError)
 	jsonOut := fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "JSON output")
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return usageExit(err)
 	}
 	proj, err := loadProject()
 	if err != nil {
@@ -252,8 +260,8 @@ func cmdOutdated(args []string) int {
 
 func cmdIdea(args []string) int {
 	o := newOptions("idea")
-	if !o.parse(args) {
-		return 2
+	if err := o.parse(args); err != nil {
+		return usageExit(err)
 	}
 	proj, _, unlock, err := o.open()
 	if err != nil {
@@ -366,15 +374,15 @@ func (o *options) withAffected() *options {
 	return o
 }
 
-func (o *options) parse(args []string) bool {
+func (o *options) parse(args []string) error {
 	args = reorderFlags(args, map[string]bool{"j": true, "jobs": true, "base": true, "override": true, "filter": true, "main": true})
-	if o.fs.Parse(args) != nil {
-		return false
+	if err := o.fs.Parse(args); err != nil {
+		return err
 	}
 	if *o.noDaemon {
 		os.Setenv("SMIE_NO_DAEMON", "1")
 	}
-	return true
+	return nil
 }
 
 // open loads the workspace and takes its lock. targets is nil when --affected finds nothing to do.
@@ -501,8 +509,8 @@ func cmdBuild(args []string, forceBoot, forceDist, forceDevLaunch bool) int {
 	boot := o.fs.Bool("boot", forceBoot, "package Spring Boot JARs")
 	dist := o.fs.Bool("dist", forceDist, "assemble layered distributions")
 	devLaunch := o.fs.Bool("dev-launch", forceDevLaunch, "write dev-launch metadata")
-	if !o.parse(args) {
-		return 2
+	if err := o.parse(args); err != nil {
+		return usageExit(err)
 	}
 	proj, targets, unlock, err := o.open()
 	if err != nil {
@@ -547,8 +555,8 @@ func cmdBuild(args []string, forceBoot, forceDist, forceDevLaunch bool) int {
 // whole workspace, because checks such as "this table is unused" have no answer for a part of it.
 func cmdCheck(args []string) int {
 	o := newOptions("check")
-	if !o.parse(args) {
-		return 2
+	if err := o.parse(args); err != nil {
+		return usageExit(err)
 	}
 	if o.fs.NArg() > 0 {
 		return fail(*o.json, fmt.Errorf("smie check covers the whole workspace and takes no modules; use smie build or smie test for %s", strings.Join(o.fs.Args(), " ")))
@@ -635,7 +643,7 @@ func cmdAnalyze(args []string) int {
 	fs.Var(&classesFlag, "classes", "explicit class directory or JAR to analyze (repeatable or comma-separated)")
 
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return usageExit(err)
 	}
 	if *noDaemon {
 		os.Setenv("SMIE_NO_DAEMON", "1")
@@ -769,8 +777,8 @@ func cmdTest(args []string) int {
 	if i := slices.Index(args, "--"); i >= 0 {
 		args, mainArgs = args[:i], args[i+1:]
 	}
-	if !o.parse(args) {
-		return 2
+	if err := o.parse(args); err != nil {
+		return usageExit(err)
 	}
 	if *mainClass != "" && o.fs.NArg() != 1 {
 		return fail(*o.json, errors.New("--main needs exactly one module"))
@@ -811,7 +819,7 @@ func cmdExplain(args []string) int {
 	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
 	jsonOut := fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "JSON output")
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return usageExit(err)
 	}
 	proj, err := loadProject()
 	if err != nil {
@@ -941,7 +949,7 @@ func cmdDoctor(args []string) int {
 	jsonOut := fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "JSON output")
 	verifyChecksums := fs.Bool("verify-checksums", false, "verify SHA-256 of every JAR in smie.lock")
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return usageExit(err)
 	}
 
 	type checkItem struct {
@@ -1095,8 +1103,8 @@ func cmdPublish(command string, args []string) int {
 	if command == "publish" {
 		o.fs.BoolVar(&local, "local", false, "install in ~/.m2/repository instead, without checks")
 	}
-	if !o.parse(args) {
-		return 2
+	if err := o.parse(args); err != nil {
+		return usageExit(err)
 	}
 	if o.fs.NArg() > 0 {
 		return fail(false, fmt.Errorf("the modules to publish are listed under [publish] in smie.toml"))
@@ -1227,7 +1235,7 @@ func cmdGraph(args []string) int {
 	fs := flag.NewFlagSet("graph", flag.ContinueOnError)
 	jsonOut := fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "JSON output")
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return usageExit(err)
 	}
 	proj, err := loadProject()
 	if err != nil {
@@ -1275,7 +1283,7 @@ func cmdAffected(args []string) int {
 	jsonOut := fs.Bool("json", os.Getenv("SMIE_FORMAT") == "json", "JSON output")
 	baseRef := fs.String("base", "HEAD", "git base ref")
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return usageExit(err)
 	}
 	proj, err := loadProject()
 	if err != nil {
@@ -1304,7 +1312,7 @@ func cmdInit(args []string) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	kotlinVer := fs.String("kotlin", config.DefaultKotlinVersion, "Kotlin version")
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return usageExit(err)
 	}
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -1332,7 +1340,7 @@ func cmdClean(args []string) int {
 	fs := flag.NewFlagSet("clean", flag.ContinueOnError)
 	all := fs.Bool("all", false, "also clear global ~/.smie/cache")
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return usageExit(err)
 	}
 	if root, err := config.FindRoot("."); err == nil {
 		unlock, err := graph.LockWorktree(root)
