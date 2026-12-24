@@ -31,6 +31,9 @@ var smieWorkerJava string
 //go:embed SmieIncremental.java
 var smieIncrementalJava string
 
+//go:embed SmieJavaClasses.java
+var smieJavaClassesJava string
+
 //go:embed SmieBytecodeTools.java
 var smieBytecodeToolsJava string
 
@@ -61,6 +64,9 @@ type CompileRequest struct {
 	StateDir  string   `json:"state_dir"`
 	RootDir   string   `json:"root_dir"`
 	Snapshots []string `json:"snapshots"`
+	// Identifies the class path and settings Java is compiled with. When set, Java classes end up in StateDir/java,
+	// and are kept while neither this, the Java sources nor the signatures of the module's Kotlin classes change.
+	JavaKey string `json:"java_key"`
 }
 
 type KSPRequest struct {
@@ -321,6 +327,7 @@ func (p *Pool) Compile(req CompileRequest) (Response, error) {
 		"state_dir":           req.StateDir,
 		"root_dir":            req.RootDir,
 		"snapshots":           nonNil(req.Snapshots),
+		"java_key":            req.JavaKey,
 	})
 }
 

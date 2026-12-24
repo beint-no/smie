@@ -673,6 +673,10 @@ func compileModule(
 			}
 			key = keys[1]
 			classesDirs = append(classesDirs, inc.classes())
+			if len(javaFiles) > 0 && len(req.ProcessorClasspath) == 0 {
+				req.JavaKey = cache.Key("java", abiInputs, mavenKey, strings.Join(req.JavacArgs, "\x00"))
+				classesDirs = append(classesDirs, inc.javaClasses())
+			}
 		}
 		resp, err := pool.Compile(req)
 		if err != nil {

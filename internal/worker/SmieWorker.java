@@ -291,7 +291,11 @@ public class SmieWorker {
             }
         }
 
-        if (ok && !javaFiles.isEmpty()) {
+        String javaKey = asString(req.get("java_key"));
+        if (ok && !javaFiles.isEmpty() && !javaKey.isEmpty()) {
+            ok = SmieJavaClasses.compile(Paths.get(asString(req.get("state_dir"))), javaKey, javaFiles, diags,
+                    out -> compileJava(javaFiles, classpath, procClasspath, javaArgs, out, diags));
+        } else if (ok && !javaFiles.isEmpty()) {
             ok = compileJava(javaFiles, classpath, procClasspath, javaArgs, outDir, diags);
         }
         return ok;
