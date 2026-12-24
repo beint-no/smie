@@ -30,7 +30,7 @@ import (
 
 // Version is set by the release build, which also sets released.
 var (
-	Version  = "2.3.3"
+	Version  = "2.4.0"
 	released = ""
 )
 
@@ -44,6 +44,7 @@ func (s *stringSliceFlag) Set(v string) error {
 
 func Run(args []string) int {
 	keepFilesFromChildren()
+	maven.ClientName = "smie/" + Version
 	if len(args) == 0 {
 		printUsage()
 		return 0
