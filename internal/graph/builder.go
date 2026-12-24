@@ -535,6 +535,9 @@ func buildSingleModule(
 		}
 	}
 	jarKey := fmt.Sprint(jar.Title, "|", jar.Version, "|", jar.Compress)
+	if m.Published {
+		jarKey += "|streamable" // published JARs built before 2.3.3 are not
+	}
 	for _, from := range sortedKeys(jar.Paths) {
 		files, err := cache.CollectFiles(from, []string{"."}, nil)
 		if info, statErr := os.Stat(from); statErr != nil {
