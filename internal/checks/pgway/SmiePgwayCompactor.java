@@ -28,13 +28,23 @@ import org.postgresql.ds.PGSimpleDataSource;
  * creates the same catalog as {@code V1..Vn}, and that a database at {@code V<n>} accepts the new {@code V1}.
  */
 public final class SmiePgwayCompactor {
+    record Summary(int compactedFromVersion, String script, SchemaCompactor.CompactionOutput output,
+                   List<SchemaCompactor.PreservedBlock> preservedBlocks, long originalBytes, long compactedBytes) {}
+
     /** Arguments: migrations directory, schema, URL prefix, user, password, first database, second database, report. */
     public static void main(String[] args) throws Exception {
-        Path migrations = Path.of(args[0]);
-        String schema = args[1];
-        PGSimpleDataSource original = database(args[2] + args[5], args[3], args[4]);
-        PGSimpleDataSource compacted = database(args[2] + args[6], args[3], args[4]);
+        Summary s = compact(Path.of(args[0]), args[1], database(args[2] + args[5], args[3], args[4]),
+            database(args[2] + args[6], args[3], args[4]));
+        SchemaCompactor.CompactionOutput output = s.output();
+        String kept = s.preservedBlocks().isEmpty() ? "" : "Kept " + s.preservedBlocks().size() + " conditional role grant block(s)\n";
+        Files.writeString(Path.of(args[7]), kept + ("Compacted V1..V%1$d into %2$s (%3$d tables, %4$d indexes, %5$d views, %6$d functions, "
+            + "%7$d triggers; %8$d -> %9$d bytes)\nDeploy it only when V%1$d is already applied in production.\n").formatted(
+            s.compactedFromVersion(), s.script(), output.tableCount(), output.indexCount(), output.viewCount(),
+            output.functionCount(), output.triggerCount(), s.originalBytes(), s.compactedBytes()));
+    }
 
+    static Summary compact(Path migrations, String schema, PGSimpleDataSource original, PGSimpleDataSource compacted)
+            throws Exception {
         List<RawMigrationResource> resources = new FilesystemMigrationSource(migrations).load().stream()
             .sorted(Comparator.comparingInt(r -> version(r.name())))
             .toList();
@@ -90,11 +100,7 @@ public final class SmiePgwayCompactor {
             originalBytes += resource.bytes().length;
             if (!resource.name().equals(v1)) Files.deleteIfExists(migrations.resolve(resource.name()));
         }
-        String kept = roleGrants.isEmpty() ? "" : "Kept " + roleGrants.size() + " conditional role grant block(s)\n";
-        Files.writeString(Path.of(args[7]), kept + ("Compacted V1..V%1$d into %2$s (%3$d tables, %4$d indexes, %5$d views, %6$d functions, "
-            + "%7$d triggers; %8$d -> %9$d bytes)\nDeploy it only when V%1$d is already applied in production.\n").formatted(
-            through, v1, output.tableCount(), output.indexCount(), output.viewCount(), output.functionCount(),
-            output.triggerCount(), originalBytes, sql.length));
+        return new Summary(through, v1, output, roleGrants, originalBytes, sql.length);
     }
 
     private static Pgway pgway(PGSimpleDataSource database, String schema, MigrationSource source) {
@@ -106,7 +112,7 @@ public final class SmiePgwayCompactor {
         if (!result.valid()) throw new PgwayValidationException(result.issues());
     }
 
-    private static PGSimpleDataSource database(String url, String user, String password) {
+    static PGSimpleDataSource database(String url, String user, String password) {
         var source = new PGSimpleDataSource();
         source.setUrl(url);
         source.setUser(user);
