@@ -8,8 +8,8 @@ Requires the latest JDK and PostgreSQL.
 
 ## Modules
 
-- **`no.beint.pgway:core`** — Zero-dependency PostgreSQL 19+ migration engine. Supply pgjdbc and your `DataSource` / pool.
-- **`no.beint.pgway:spring`** — Convention-first Spring Boot 4 auto-configuration (`PgwayAutoConfiguration`), immutable `PgwayProperties` record, `DatabaseInitializerDetector` (runs before JPA/Hibernate and JDBC beans), and `SchemaManagementProvider`.
+- **`no.beint.pgway:core`** — Zero-dependency PostgreSQL migration engine. Supply pgjdbc and your `DataSource` / pool.
+- **`no.beint.pgway:spring`** — Convention-first Spring Boot auto-configuration (`PgwayAutoConfiguration`), immutable `PgwayProperties` record, `DatabaseInitializerDetector` (runs before JPA/Hibernate and JDBC beans), and `SchemaManagementProvider`.
 - **`no.beint.pgway:checks`** — What Smie runs during the build: replay, schema lint and compaction. Never part of an application.
 
 ## Conventions (one way to do things)
@@ -27,10 +27,10 @@ Requires the latest JDK and PostgreSQL.
   CREATE INDEX CONCURRENTLY users_email_idx ON users (email);
   ```
   Unknown, duplicate, or misplaced directives fail the build.
-- **JDK 27 `ScopedValue` context:** `Pgway.currentMigration()` exposes an immutable `MigrationContext` (`schema`, `version`, `script`, `checksum`, `startedAt`) to `MigrationListener`s with zero `ThreadLocal` leaks.
+- **`ScopedValue` context:** `Pgway.currentMigration()` exposes an immutable `MigrationContext` (`schema`, `version`, `script`, `checksum`, `startedAt`) to `MigrationListener`s with zero `ThreadLocal` leaks.
 - **Fail-closed on non-empty schemas:** if `pgway_history` does not exist and the target schema already contains user tables/objects, `migrate()` and `validate()` refuse to proceed instead of replaying `V1..Vn` against an existing database (extension-owned objects are ignored).
-- **Seamless migration compaction (`smie compact`):** squash `V1..Vn` into a single, compact, idiomatic `V1` schema file (folding `ALTER TABLE` changes directly into `CREATE TABLE`, omitting PG-default names and `USING btree`, preserving PG 19 `VIRTUAL`/`STORED` columns, storage settings, views, functions, triggers, comments, and conditional external-role grant blocks). Before rewriting any file, it proves against PostgreSQL 19+ that no tables contain seed rows, that the compacted `V1` is 100% catalog-equivalent to `V1..Vn`, and that existing `V1..Vn` databases auto-compact their `pgway_history` via the embedded `-- pgway: replaces=V<n>:<chain-sha256>` directive on next startup (zero manual DB patching). Anything it cannot reproduce (row-level security, privileges, view options such as `security_invoker`, extended statistics, ...) makes it fail with a list of the differences and leaves every file untouched.
-- **Build-time schema lint (`smie check`):** inspects the live PostgreSQL 19+ catalog right after replay to catch redundant B-tree indexes, unreferenced composite `UNIQUE` constraints containing the primary key, non-composite foreign keys between tenant-scoped tables, and (optionally) explicit `CONSTRAINT` / `INDEX` names in migration SQL.
+- **Seamless migration compaction (`smie compact`):** squash `V1..Vn` into a single, compact, idiomatic `V1` schema file (folding `ALTER TABLE` changes directly into `CREATE TABLE`, omitting PG-default names and `USING btree`, preserving `VIRTUAL`/`STORED` columns, storage settings, views, functions, triggers, comments, and conditional external-role grant blocks). Before rewriting any file, it proves against PostgreSQL that no tables contain seed rows, that the compacted `V1` is 100% catalog-equivalent to `V1..Vn`, and that existing `V1..Vn` databases auto-compact their `pgway_history` via the embedded `-- pgway: replaces=V<n>:<chain-sha256>` directive on next startup (zero manual DB patching). Anything it cannot reproduce (row-level security, privileges, view options such as `security_invoker`, extended statistics, ...) makes it fail with a list of the differences and leaves every file untouched.
+- **Build-time schema lint (`smie check`):** inspects the live PostgreSQL catalog right after replay to catch redundant B-tree indexes, unreferenced composite `UNIQUE` constraints containing the primary key, non-composite foreign keys between tenant-scoped tables, and (optionally) explicit `CONSTRAINT` / `INDEX` names in migration SQL.
 
 ## Usage
 
@@ -50,9 +50,9 @@ forbid_explicit_names = true          # default: false
 
 `smie compact` squashes `V1..Vn` into a verified `V1`.
 
-### Spring Boot 4 (`no.beint.pgway:spring`)
+### Spring Boot (`no.beint.pgway:spring`)
 
-With `pgway = "7.0.0"` in `[workspace]`, add `no.beint.pgway:spring` alongside `org.postgresql:postgresql`. **Zero configuration** is needed for the default `public` schema. Available properties under `pgway.*`:
+With `pgway = "X.Y.Z"` in `[workspace]`, add `no.beint.pgway:spring` alongside `org.postgresql:postgresql`. **Zero configuration** is needed for the default `public` schema. Available properties under `pgway.*`:
 
 | Property | Default | Purpose |
 |---|---|---|

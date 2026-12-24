@@ -19,7 +19,7 @@ version of Smie:
 
 ```toml
 [workspace]
-vev = "7.0.0"
+vev = "X.Y.Z"
 ```
 
 ## Use
@@ -54,11 +54,11 @@ Download a binary and `SHA256SUMS` from the [latest release](https://github.com/
 [workspace]
 name = "shop"
 group = "com.example"
-spring_boot = "4.2.1"
+spring_boot = "X.Y.Z"
 modules = ["core", "web-app"]
 
 [dependencies]
-slf4j = "org.slf4j:slf4j-api:2.0.17"
+slf4j = "org.slf4j:slf4j-api:X.Y.Z"
 
 [defaults]            # applies to every module
 kotlin_args = ["-Werror"]

@@ -13,29 +13,9 @@ smie run benchmarks -- -wi 3 -w 2s -i 5 -r 2s -f 3 -foe true -prof gc -rf json -
 python3 scripts/check-performance.py
 ```
 
-Run measurements without competing builds. The performance job uses
-`-wi 2 -w 500ms -i 3 -r 500ms -f 2` instead. `smie run benchmarks -- SettingsWriteBenchmark`
-selects a focused investigation; the CI gate requires the complete matrix.
-
-## Vev 3.0.0 observations
-
-Local macOS arm64, JDK 27.0.1, Kotlin 2.5.0-Beta2, PostgreSQL 19.0 and pgjdbc 42.7.14.
-The table uses the quick configuration against optimal `fetchSize = 0` baselines; errors are JMH confidence-interval half-widths.
-
-| Five-row native DTO projection | Mean µs/op | Allocation B/op |
-|---|---:|---:|
-| Vev | 41.51 ± 3.10 | 1,876 |
-| Handwritten JDBC | 38.47 ± 1.19 | 1,858 |
-
-| Paged ledger read (ReAI schema) | Vev µs/op (B/op) | Handwritten JDBC µs/op (B/op) |
-|---|---:|---:|
-| 1 row | 49.34 ± 4.70 (2,299 B) | 50.10 ± 7.77 (2,303 B) |
-| 100 rows | 104.03 ± 9.69 (63,010 B) | 105.92 ± 4.66 (64,600 B) |
-| 600 rows | 346.43 ± 12.25 (377,964 B) | 355.98 ± 12.88 (399,808 B) |
-
-For 1,000 varied queries, cold schema setup took 1.658s, SQL description/generation
-0.440s and Kotlin compilation 8.615s. Modules sharing migrations reuse one
-migrated database.
+Run measurements without competing builds. For a quick run use
+`-wi 2 -w 500ms -i 3 -r 500ms -f 2`. `smie run benchmarks -- SettingsWriteBenchmark`
+selects a focused investigation; `check-performance.py` needs the complete matrix.
 
 The paired JDBC workloads cover five-row projections, 600-row ledger reads, 1/100/600-row
 pages, INSERT RETURNING and 1/32/512-row bulk writes.
@@ -47,8 +27,7 @@ The runtime JAR is about 43 KB and needs only `java.base`, `java.sql` and the ap
 The project-settings workload uses the real schema and equivalent stored numeric values.
 It covers insert, changed update and unchanged saves, each with a nullable or non-null rate.
 Every trial checks returned and stored state before timing, comparing Vev's atomic upsert SQL
-against handwritten JDBC executing the same SQL (`-PbenchmarkSettingsUpdate=true` runs the
-focused changed-update case).
+against handwritten JDBC executing the same SQL.
 
 ## Correctness and CI
 
@@ -65,9 +44,8 @@ markers after terminated SQL. Quoted/commented markers remain SQL text. Tests co
 unknown/duplicate directives, SQLSTATE diagnostics, stable generation and stale output removal.
 `scripts/verify-release.py` builds and runs an independent Kotlin and Java application on the release bundle.
 
-Linux and macOS correctness tasks execute against their installed PostgreSQL; compilation
-may be cached, test results are not. The opt-in `workflow_dispatch` performance job requires all paired JDBC variants, complete
-forks/iterations and the build report, and retains raw JSON as CI artifacts. Gross timing, allocation and build regressions fail.
+`check-performance.py` requires all paired JDBC variants, complete forks and iterations, and the build
+report. It fails on gross timing, allocation and build regressions.
 
 Benchmark clusters disable durability; write benchmarks roll back to preserve their data.
 They measure mapping/query execution, rather than durable commits, network latency or

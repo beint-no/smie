@@ -4,7 +4,7 @@ Riss compiles Spring MVC handlers and DTOs into AgentsAPI catalogs and request v
 
 See the [AgentsAPI guide](AgentsAPI.md) and [JSON Schema](schema/agentsapi.schema.json). An agent can find a task, read one operation and fetch just the schemas it needs. The application owns authentication and authorization.
 
-Requires the latest JDK. The MVC adapter targets Spring Framework 7 and Spring Boot 4.
+Requires the latest JDK. The MVC adapter targets the latest Spring Framework and Spring Boot.
 
 ## Use
 
@@ -12,7 +12,7 @@ Riss runs as a KSP processor. [Smie](../README.md) sets it up for a module with
 
 ```toml
 [workspace]          # in the root smie.toml
-riss = "7.0.0"        # the version of Smie
+riss = "X.Y.Z"  # the version of Smie
 
 [riss]               # in the module's smie.toml
 enabled = true
