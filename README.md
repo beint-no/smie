@@ -188,3 +188,7 @@ library, not in Smie.
 
 To release, run `make version V=<version>`, merge, and push the tag `v<version>`. The release workflow publishes the libraries
 on Maven Central and then Smie's binaries.
+
+## License
+
+Apache 2.0, also for the libraries. See [LICENSE](LICENSE).
