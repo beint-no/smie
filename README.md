@@ -18,6 +18,7 @@ smie run web-app        # start an application with its [dev] settings
 smie dist               # layers for a container image in .smie/dist/<module>/
 smie lock               # update smie.lock after changing dependencies
 smie explain core       # why a module was rebuilt
+smie compact db         # fold the Pgway migrations of a module into one V1
 smie outdated           # newer versions of what smie.toml names
 smie idea               # IntelliJ IDEA project files; run it again after changing smie.toml
 ```

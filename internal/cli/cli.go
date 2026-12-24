@@ -30,7 +30,7 @@ import (
 
 // Version is set by the release build, which also sets released.
 var (
-	Version  = "2.2.0"
+	Version  = "2.3.0"
 	released = ""
 )
 
@@ -70,6 +70,8 @@ func Run(args []string) int {
 		return cmdRun(rest)
 	case "lock":
 		return cmdLock(rest)
+	case "compact":
+		return cmdCompact(rest)
 	case "explain":
 		return cmdExplain(rest)
 	case "doctor":
@@ -138,6 +140,10 @@ Dependencies:
   bundle          Check everything and pack the [publish] modules as a Maven repository (.smie/bundle/)
   publish         Do the same, then sign and release on Maven Central (--local installs in ~/.m2 instead)
 
+Database:
+  compact         Fold the Pgway migrations of a module into one V1, once all of them are applied in production
+  pg stop         Stop the shared PostgreSQL used by checks
+
 Setup:
   init            Create smie.toml
   idea            Write IntelliJ IDEA project files. Run it again after changing smie.toml
@@ -145,7 +151,6 @@ Setup:
   doctor          Check JDK 27, PostgreSQL 19, the worker, the cache and smie.lock
   cache           Show or shrink the shared cache (stats | gc)
   worker          Show or stop the shared compiler process (status | stop)
-  pg stop         Stop the shared PostgreSQL used by checks
   clean           Delete .smie/
   version         Print the version
 
@@ -174,6 +179,49 @@ func cmdLock(args []string) int {
 		return fail(false, err)
 	}
 	fmt.Printf("smie.lock is up to date (%d modules)\n", len(deps.Nodes))
+	return 0
+}
+
+func cmdCompact(args []string) int {
+	o := newOptions("compact")
+	if !o.parse(args) {
+		return 2
+	}
+	proj, _, unlock, err := o.open()
+	if err != nil {
+		return fail(*o.json, err)
+	}
+	defer unlock()
+	id := o.fs.Arg(0)
+	if id == "" {
+		var found []string
+		for _, name := range proj.ModuleOrder {
+			if m := proj.Modules[name]; m.Pgway != nil && m.Pgway.Enabled {
+				found = append(found, name)
+			}
+		}
+		if len(found) != 1 {
+			return fail(*o.json, fmt.Errorf("name one module with [pgway]: %s", strings.Join(found, ", ")))
+		}
+		id = found[0]
+	}
+	m := proj.Modules[strings.TrimPrefix(id, ":")]
+	if m == nil {
+		return fail(*o.json, fmt.Errorf("unknown module %s", id))
+	}
+	deps, err := maven.ResolveWorkspace(proj.RootDir, graph.WorkspaceRequest(proj), proj.Repositories, lockMode(*o.refresh, *o.locked))
+	if err != nil {
+		return fail(*o.json, err)
+	}
+	report, err := checks.CompactMigrations(proj, m, deps)
+	if err != nil {
+		return fail(*o.json, err)
+	}
+	if *o.json {
+		printJSON(map[string]any{"ok": true, "report": report})
+	} else {
+		fmt.Print(report)
+	}
 	return 0
 }
 

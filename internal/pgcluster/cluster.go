@@ -196,6 +196,17 @@ func shutDownCleanly(binDir, dataDir string) bool {
 	return false
 }
 
+// CreateDatabase creates an empty database.
+func CreateDatabase(info Info, name string) error {
+	cmd := exec.Command(filepath.Join(info.BinDir, "createdb"), "-h", "127.0.0.1", "-p", strconv.Itoa(info.Port), "-U", info.User,
+		"--maintenance-db=postgres", name)
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+info.Password)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("create database %s: %w: %s", name, err, out)
+	}
+	return nil
+}
+
 // DropDatabase removes a database. Failing to is harmless: it only takes up space.
 func DropDatabase(info Info, name string) {
 	cmd := exec.Command(filepath.Join(info.BinDir, "dropdb"), "-h", "127.0.0.1", "-p", strconv.Itoa(info.Port), "-U", info.User,
