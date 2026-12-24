@@ -30,7 +30,7 @@ Every command takes `--json`. Use `--locked` in CI and deployments: it fails whe
 ## Install
 
 Download a binary and `SHA256SUMS` from the [latest release](https://github.com/beint-no/smie/releases/latest), or run
-`make install` in a checkout. Smie needs JDK 27, and PostgreSQL 19 for modules that use Vev or Pgway.
+`make install` in a checkout. Smie needs JDK 27, Kotlin 2.5.20-Beta1 or newer, and PostgreSQL 19 for modules that use Vev or Pgway.
 
 ## Configuration
 
@@ -171,7 +171,7 @@ Seconds on an 18-core Mac in December 2026, with both tools warmed up:
 | Everything, without a cache | 66 | 41 | 19.6 | 3.2 |
 | Package for deployment after an edit in `web-app` | 14.7 | 12.0 | 6.3 | 1.3 |
 
-Gradle packages incrementally compiled classes in the last row. Smie compiles them from scratch, on all cores (from Kotlin 2.5.20) and while
+Gradle packages incrementally compiled classes in the last row. Smie compiles them from scratch, on all cores and while
 the symbol processors still run. The first edit of `web-app` in a checkout takes Smie about 12 seconds.
 
 ## Work on Smie

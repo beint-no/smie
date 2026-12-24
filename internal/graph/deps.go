@@ -13,6 +13,9 @@ import (
 )
 
 const (
+	// The compiler of older versions crashes now and then when several threads write classes.
+	oldestKotlin = "2.5.20-Beta1"
+
 	kspCoroutines     = "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.11.0"
 	postgresqlDriver  = "org.postgresql:postgresql"
 	postgresqlDefault = postgresqlDriver + ":42.7.15"
@@ -225,10 +228,11 @@ type CompilerInputs struct {
 
 func ModuleCompilerInputs(proj *config.Project, m *config.Module, deps *maven.Resolution, tool Tool) (CompilerInputs, error) {
 	in := CompilerInputs{KotlinArgs: append([]string{}, m.KotlinArgs...)}
-	// One thread per core writes the classes, which are the same whatever the number of threads. Before 2.5.20 the threads
-	// of Kotlin's compiler shared a list of timings without a lock, so that it crashed now and then.
-	if maven.CompareVersions(proj.Kotlin, "2.5.20-Beta1") >= 0 &&
-		!slices.ContainsFunc(m.KotlinArgs, func(arg string) bool { return strings.HasPrefix(arg, "-Xbackend-threads") }) {
+	if maven.CompareVersions(proj.Kotlin, oldestKotlin) < 0 {
+		return in, errorf("module %s: Kotlin %s is too old, set kotlin = %q or newer in smie.toml", m.ID, proj.Kotlin, oldestKotlin)
+	}
+	// One thread per core writes the classes, which are the same whatever the number of threads.
+	if !slices.ContainsFunc(m.KotlinArgs, func(arg string) bool { return strings.HasPrefix(arg, "-Xbackend-threads") }) {
 		in.KotlinArgs = append(in.KotlinArgs, "-Xbackend-threads=0")
 	}
 	for _, p := range m.Plugins {
