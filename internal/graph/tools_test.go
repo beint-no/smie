@@ -85,7 +85,7 @@ func TestModuleReferencesAndKotlinVersion(t *testing.T) {
 	load := func(module string) (*config.Project, error) {
 		dir := t.TempDir()
 		testkit.Write(t, dir, map[string]string{
-			"smie.toml":     "[workspace]\nname = \"w\"\nkotlin = \"2.5.0\"\nmodules = [\"app\", \"lib\"]\n",
+			"smie.toml":     "[workspace]\nname = \"w\"\nkotlin = \"2.5.20\"\nmodules = [\"app\", \"lib\"]\n",
 			"app/smie.toml": module,
 			"lib/x":         "",
 		})
@@ -95,7 +95,7 @@ func TestModuleReferencesAndKotlinVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := proj.Modules["app"].MavenDeps; len(got) != 1 || got[0] != "org.jetbrains.kotlin:kotlin-reflect:2.5.0" {
+	if got := proj.Modules["app"].MavenDeps; len(got) != 1 || got[0] != "org.jetbrains.kotlin:kotlin-reflect:2.5.20" {
 		t.Errorf("Kotlin libraries follow the compiler, got %v", got)
 	}
 	for _, bad := range []string{"compile_only = [\":lib\"]\n", "annotation_processors = [\":nowhere\"]\n"} {
@@ -111,7 +111,6 @@ func TestBackendThreads(t *testing.T) {
 		args   []string
 		want   []string
 	}{
-		{"2.5.0", nil, []string{}},
 		{"2.5.20-Beta1", nil, []string{"-Xbackend-threads=0"}},
 		{"2.5.20", []string{"-Wextra"}, []string{"-Wextra", "-Xbackend-threads=0"}},
 		{"2.6.0", []string{"-Xbackend-threads=2"}, []string{"-Xbackend-threads=2"}},
@@ -120,5 +119,9 @@ func TestBackendThreads(t *testing.T) {
 		if err != nil || !slices.Equal(in.KotlinArgs, c.want) {
 			t.Errorf("Kotlin %s with %v: %v, %v", c.kotlin, c.args, in.KotlinArgs, err)
 		}
+	}
+	_, err := ModuleCompilerInputs(&config.Project{Kotlin: "2.5.0"}, &config.Module{ID: "app"}, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "too old") {
+		t.Errorf("Kotlin 2.5.0: %v", err)
 	}
 }
