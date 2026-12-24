@@ -1,0 +1,23 @@
+name: Set up
+description: Go, the JDK and PostgreSQL
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+    - uses: actions/setup-java@v6
+      with:
+        distribution: corretto
+        java-version: "27"
+    - name: PostgreSQL
+      shell: bash
+      run: |
+        sudo install -d /usr/share/postgresql-common/pgdg
+        curl --fail --retry 3 --retry-all-errors --connect-timeout 15 --max-time 60 --silent --show-error https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /tmp/pgdg.asc
+        sudo install -m 644 /tmp/pgdg.asc /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+        echo 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt resolute-pgdg main' | sudo tee /etc/apt/sources.list.d/pgdg.list
+        sudo apt-get update
+        sudo apt-get install -y postgresql-19
+        echo /usr/lib/postgresql/19/bin >> "$GITHUB_PATH"

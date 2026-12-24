@@ -1,0 +1,10 @@
+deps = ["com.google.devtools.ksp:symbol-processing-api:2.3.16", "org.snakeyaml:snakeyaml-engine:3.2"]
+test_deps = [
+  ":runtime",
+  "org.jetbrains.kotlin:kotlin-test-junit5",
+  "com.google.devtools.ksp:symbol-processing-aa-embeddable:2.3.16",
+  "com.google.devtools.ksp:symbol-processing-common-deps:2.3.16",
+]
+
+[publish]
+description = "Build-time Java and Kotlin template compiler for Thim."

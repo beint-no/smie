@@ -1,0 +1,19 @@
+[workspace]
+name = "riss"
+group = "no.beint.riss"
+version = "7.0.0"
+kotlin = "2.5.20-Beta1"
+ksp = "2.3.16"
+modules = ["compiler", "example", "mcp", "model", "runtime", "spring"]
+
+[defaults]
+test_deps = ["org.junit.jupiter:junit-jupiter"]
+
+[boms]
+junit = "org.junit:junit-bom:6.1.3"
+
+[publish]
+modules = ["compiler", "mcp", "model", "runtime", "spring"]
+name = "Riss"
+developer = "Beint"
+url = "https://github.com/beint-no/smie"

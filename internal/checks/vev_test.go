@@ -11,6 +11,7 @@ import (
 	"github.com/beint-no/smie/internal/graph"
 	"github.com/beint-no/smie/internal/pgcluster"
 	"github.com/beint-no/smie/internal/testkit"
+	"github.com/beint-no/smie/internal/testkit/library"
 )
 
 func TestVevChecks(t *testing.T) {
@@ -34,6 +35,11 @@ func TestVevChecks(t *testing.T) {
 		}
 	}
 	copyIn("broken")
+	toml, err := os.ReadFile(filepath.Join(dir, "smie.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	testkit.Write(t, dir, map[string]string{"smie.toml": strings.Replace(string(toml), "LIBRARY\n", library.Use(t, "vev"), 1)})
 	run := func() map[string]string {
 		t.Helper()
 		proj, err := config.Load(dir)

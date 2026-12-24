@@ -3,10 +3,12 @@ package worker
 import (
 	"archive/zip"
 	"bufio"
+	"cmp"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -32,12 +34,6 @@ var smieIncrementalJava string
 
 //go:embed SmieBytecodeTools.java
 var smieBytecodeToolsJava string
-
-//go:embed SmieCallGraphVerifier.java
-var smieCallGraphVerifierJava string
-
-//go:embed SmieThimChecks.java
-var smieThimChecksJava string
 
 //go:embed SmieAnalyzer.java
 var smieAnalyzerJava string
@@ -355,38 +351,11 @@ func (p *Pool) RunKSP(req KSPRequest) (Response, error) {
 	})
 }
 
-func (p *Pool) RunVev(vevCp, args []string) (Response, error) {
-	return p.call(map[string]any{
-		"op":     "vev",
-		"vev_cp": nonNil(vevCp),
-		"args":   nonNil(args),
-	})
-}
-
-func (p *Pool) ExtractThimRoutes(inputs []string, output string) (Response, error) {
-	return p.call(map[string]any{
-		"op":     "thim_routes",
-		"inputs": nonNil(inputs),
-		"output": output,
-	})
-}
-
 func (p *Pool) GenerateSpringIndex(inputs []string, output string) (Response, error) {
 	return p.call(map[string]any{
 		"op":     "spring_index",
 		"inputs": nonNil(inputs),
 		"output": output,
-	})
-}
-
-func (p *Pool) VerifyVevUsage(inputs []string, queriesDir, pkg, cls, projDir string) (Response, error) {
-	return p.call(map[string]any{
-		"op":           "vev_verify_usage",
-		"inputs":       nonNil(inputs),
-		"queries_dir":  queriesDir,
-		"package_name": pkg,
-		"class_name":   cls,
-		"project_dir":  projDir,
 	})
 }
 
@@ -402,50 +371,6 @@ func (p *Pool) VerifyModuleDeps(specs []string) (Response, error) {
 	return p.call(map[string]any{
 		"op":    "verify_module_deps",
 		"specs": nonNil(specs),
-	})
-}
-
-func (p *Pool) VerifyCallGraph(inputs, prefixes, tenantBinders []string, forbidTx, forbidIO bool) (Response, error) {
-	return p.call(map[string]any{
-		"op":                   "verify_call_graph",
-		"inputs":               nonNil(inputs),
-		"prefixes":             nonNil(prefixes),
-		"tenant_binders":       nonNil(tenantBinders),
-		"forbid_transactional": fmt.Sprint(forbidTx),
-		"forbid_external_io":   fmt.Sprint(forbidIO),
-	})
-}
-
-func (p *Pool) VerifyThimMessageUsage(inputs []string) (Response, error) {
-	return p.call(map[string]any{
-		"op":     "thim_message_usage",
-		"inputs": nonNil(inputs),
-	})
-}
-
-func (p *Pool) VerifyThimIconUsage(inputs []string) (Response, error) {
-	return p.call(map[string]any{
-		"op":     "thim_icon_usage",
-		"inputs": nonNil(inputs),
-	})
-}
-
-func (p *Pool) VerifyThimCssUsage(rootDir string, cssFiles, usageFiles, moduleSpecs []string) (Response, error) {
-	return p.call(map[string]any{
-		"op":           "thim_css_usage",
-		"root_dir":     rootDir,
-		"css_files":    nonNil(cssFiles),
-		"usage_files":  nonNil(usageFiles),
-		"module_specs": nonNil(moduleSpecs),
-	})
-}
-
-func (p *Pool) VerifyThimIdReferences(rootDir string, usageFiles, moduleSpecs []string) (Response, error) {
-	return p.call(map[string]any{
-		"op":           "thim_id_references",
-		"root_dir":     rootDir,
-		"usage_files":  nonNil(usageFiles),
-		"module_specs": nonNil(moduleSpecs),
 	})
 }
 
@@ -478,6 +403,19 @@ func (p *Pool) Analyze(req AnalyzeRequest) (AnalyzeResponse, error) {
 		}
 	}
 	return out, nil
+}
+
+// RunTool runs a main class from a library's own JARs in the worker. It is how Smie calls Vev, Thim and Pgway: the
+// library says what is wrong by throwing, and that message is the error.
+func (p *Pool) RunTool(classpath []string, mainClass string, args ...string) error {
+	resp, err := p.JavaExec(classpath, mainClass, args)
+	if err != nil || resp.OK {
+		return err
+	}
+	if resp.Error == "" && len(resp.Diagnostics) > 0 {
+		resp.Error = resp.Diagnostics[0].Message
+	}
+	return errors.New(cmp.Or(strings.TrimSpace(resp.Error), mainClass+" failed"))
 }
 
 func (p *Pool) JavaExec(classpath []string, mainClass string, args []string) (Response, error) {

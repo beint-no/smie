@@ -12,7 +12,7 @@ import (
 func TestAffectedModules(t *testing.T) {
 	dir := t.TempDir()
 	testkit.Write(t, dir, map[string]string{
-		"smie.toml":            "[workspace]\nname = \"x\"\nmodules = [\"core\", \"db\", \"app\", \"app:nested\", \"other\"]\nvev = \"6.0.3\"\n",
+		"smie.toml":            "[workspace]\nname = \"x\"\nmodules = [\"core\", \"db\", \"app\", \"app:nested\", \"other\"]\nvev = \"7.0.0\"\n",
 		"core/smie.toml":       "",
 		"db/smie.toml":         "",
 		"app/smie.toml":        "deps = [\":core\"]\n[vev]\nenabled = true\npackage = \"x.sql\"\nmigrations = \"$ROOT/db/src/main/resources/db/migration\"\n",

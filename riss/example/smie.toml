@@ -1,0 +1,26 @@
+plugins = ["spring"]
+deps = [
+  ":spring",
+  "org.jetbrains.kotlin:kotlin-reflect",
+  "org.springframework.boot:spring-boot-starter-webmvc:4.2.1",
+]
+test_deps = [
+  "com.networknt:json-schema-validator:3.0.9",
+  "org.springframework.boot:spring-boot-starter-webmvc-test:4.2.1",
+]
+test_resource_dirs = ["src/test/resources", "../schema"]
+
+[ksp]
+processors = [":compiler"]
+
+[ksp.args]
+"riss.package" = "no.beint.riss.example.generated"
+"riss.registry" = "ExampleSpec"
+"riss.specName" = "example"
+"riss.scanPackages" = "no.beint.riss.example"
+"riss.paths" = "/api/**"
+"riss.strict" = "true"
+
+[spring_boot]
+enabled = true
+main = "no.beint.riss.example.AppKt"

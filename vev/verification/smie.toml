@@ -1,0 +1,11 @@
+deps = [":runtime"]
+test_deps = [":compiler", "postgresql", "kotlin-compiler"]
+
+[[generators]]
+name = "vev"
+kind = "java-exec"
+classpath_deps = [":compiler"]
+main_class = "no.beint.vev.compiler.Main"
+inputs = ["src/main/sql", "src/main/schema"]
+args = ["--queries", "$MODULE/src/main/sql", "--migrations", "$MODULE/src/main/schema", "--output", "$OUT", "--package", "no.beint.vev.fixture", "--class", "Queries"]
+output_kind = "kotlin"

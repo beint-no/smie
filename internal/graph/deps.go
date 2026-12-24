@@ -13,9 +13,6 @@ import (
 )
 
 const (
-	// The compiler of older versions crashes now and then when several threads write classes.
-	oldestKotlin = "2.5.20-Beta1"
-
 	kspCoroutines     = "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.11.0"
 	postgresqlDriver  = "org.postgresql:postgresql"
 	postgresqlDefault = postgresqlDriver + ":42.7.15"
@@ -44,6 +41,17 @@ func kspTool(proj *config.Project) []string {
 	}
 }
 
+// The main classes Smie runs from the libraries' compilers.
+const (
+	VevMain     = "no.beint.vev.compiler.Main"
+	ThimChecks  = "no.beint.thim.compiler.Checks"
+	PgwayChecks = "no.beint.pgway.checks.Checks"
+)
+
+func ThimTool(proj *config.Project) []string {
+	return []string{"no.beint.thim:compiler:" + proj.Thim}
+}
+
 func VevTool(proj *config.Project) []string {
 	return []string{"no.beint.vev:compiler:" + proj.Vev}
 }
@@ -56,7 +64,7 @@ func PgwayTool(proj *config.Project) []string {
 			driver = c
 		}
 	}
-	return []string{"no.beint.pgway:core:" + proj.Pgway, driver}
+	return []string{"no.beint.pgway:checks:" + proj.Pgway, driver}
 }
 
 func bootLoaderTool(proj *config.Project) []string {
@@ -66,7 +74,7 @@ func bootLoaderTool(proj *config.Project) []string {
 func processorTool(proj *config.Project, m *config.Module) []string {
 	var roots []string
 	if m.Thim != nil && m.Thim.Enabled && proj.Thim != "" {
-		roots = append(roots, "no.beint.thim:compiler:"+proj.Thim)
+		roots = append(roots, ThimTool(proj)...)
 	}
 	if m.Riss != nil && m.Riss.Enabled && proj.Riss != "" {
 		roots = append(roots, "no.beint.riss:compiler:"+proj.Riss)
@@ -95,6 +103,12 @@ func WorkspaceRequest(proj *config.Project) maven.Request {
 	}
 	tool(compilerTool(proj))
 	tool(JUnitTool(proj))
+	if proj.Vev != "" {
+		tool(VevTool(proj))
+	}
+	if proj.Thim != "" { // also on its own, when modules use it together with other processors
+		tool(ThimTool(proj))
+	}
 	for _, id := range proj.ModuleOrder {
 		m := proj.Modules[id]
 		for _, list := range [][]string{m.MavenDeps, m.MavenAPIDeps, m.CompileOnlyMaven, m.RuntimeOnlyMaven} {
@@ -111,9 +125,6 @@ func WorkspaceRequest(proj *config.Project) maven.Request {
 		if roots := processorTool(proj, m); len(roots) > 0 {
 			tool(roots)
 			tool(kspTool(proj))
-		}
-		if m.Vev != nil && (m.Vev.Enabled || m.Vev.VerifyTableUsage) && proj.Vev != "" {
-			tool(VevTool(proj))
 		}
 		if m.Pgway != nil && m.Pgway.Enabled && proj.Pgway != "" {
 			tool(PgwayTool(proj))
@@ -151,12 +162,12 @@ func NamedVersions(proj *config.Project) []maven.Coord {
 
 // CompilerClasspath returns the JARs the worker loads the Kotlin compiler from.
 func CompilerClasspath(proj *config.Project, deps *maven.Resolution) ([]string, error) {
-	cp, _, err := toolClasspath(deps, compilerTool(proj))
+	cp, _, err := ToolClasspath(deps, compilerTool(proj))
 	return cp, err
 }
 
-// toolClasspath returns a tool's JARs and a fingerprint of their contents.
-func toolClasspath(deps *maven.Resolution, roots []string) ([]string, string, error) {
+// ToolClasspath returns a tool's JARs and a fingerprint of their contents.
+func ToolClasspath(deps *maven.Resolution, roots []string) ([]string, string, error) {
 	arts, err := deps.ToolClasspath(roots...)
 	if err != nil {
 		return nil, "", err
@@ -192,7 +203,7 @@ func ToolPath(proj *config.Project, results map[string]*ModuleResult, mu *sync.M
 		keys = append(keys, m.ID+"="+own.CacheKey, projectKey, mavenKey)
 	}
 	if len(external) > 0 {
-		cp, key, err := toolClasspath(deps, external)
+		cp, key, err := ToolClasspath(deps, external)
 		if err != nil {
 			return nil, "", err
 		}
@@ -228,9 +239,6 @@ type CompilerInputs struct {
 
 func ModuleCompilerInputs(proj *config.Project, m *config.Module, deps *maven.Resolution, tool Tool) (CompilerInputs, error) {
 	in := CompilerInputs{KotlinArgs: append([]string{}, m.KotlinArgs...)}
-	if maven.CompareVersions(proj.Kotlin, oldestKotlin) < 0 {
-		return in, errorf("module %s: Kotlin %s is too old, set kotlin = %q or newer in smie.toml", m.ID, proj.Kotlin, oldestKotlin)
-	}
 	// One thread per core writes the classes, which are the same whatever the number of threads.
 	if !slices.ContainsFunc(m.KotlinArgs, func(arg string) bool { return strings.HasPrefix(arg, "-Xbackend-threads") }) {
 		in.KotlinArgs = append(in.KotlinArgs, "-Xbackend-threads=0")

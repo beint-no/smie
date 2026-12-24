@@ -1,5 +1,9 @@
 /smie
-/.smie/
+.smie/
 /dist/
+.idea/
+*.iml
+*.jfr
 *.test
+hs_err_pid*
 .DS_Store

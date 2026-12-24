@@ -189,24 +189,9 @@ public class SmieWorker {
                             ok = true;
                         }
                         case "ksp" -> ok = handleKsp(req, diags);
-                        case "vev" -> ok = handleVev(req, diags);
-                        case "thim_routes" -> {
-                            SmieBytecodeTools.extractThimRoutes(asStringList(req.get("inputs")), asString(req.get("output")));
-                            ok = true;
-                        }
                         case "spring_index" -> {
                             SmieBytecodeTools.generateSpringComponentsIndex(asStringList(req.get("inputs")), asString(req.get("output")));
                             ok = true;
-                        }
-                        case "vev_verify_usage" -> {
-                            err = SmieBytecodeTools.verifyVevQueryUsage(
-                                    asStringList(req.get("inputs")),
-                                    asString(req.get("queries_dir")),
-                                    asString(req.get("package_name")),
-                                    asString(req.get("class_name")),
-                                    asString(req.get("project_dir"))
-                            );
-                            ok = err == null;
                         }
                         case "verify_conventions" -> {
                             boolean reqAuth = "true".equalsIgnoreCase(asString(req.get("require_auth")));
@@ -215,41 +200,6 @@ public class SmieWorker {
                         }
                         case "verify_module_deps" -> {
                             err = SmieBytecodeTools.verifyModuleDependencies(asStringList(req.get("specs")));
-                            ok = err == null;
-                        }
-                        case "verify_call_graph" -> {
-                            err = SmieCallGraphVerifier.verify(
-                                    asStringList(req.get("inputs")),
-                                    asStringList(req.get("prefixes")),
-                                    asStringList(req.get("tenant_binders")),
-                                    !"false".equalsIgnoreCase(asString(req.get("forbid_transactional"))),
-                                    !"false".equalsIgnoreCase(asString(req.get("forbid_external_io")))
-                            );
-                            ok = err == null;
-                        }
-                        case "thim_message_usage" -> {
-                            err = SmieThimChecks.verifyMessageUsage(asStringList(req.get("inputs")));
-                            ok = err == null;
-                        }
-                        case "thim_icon_usage" -> {
-                            err = SmieThimChecks.verifyIconUsage(asStringList(req.get("inputs")));
-                            ok = err == null;
-                        }
-                        case "thim_css_usage" -> {
-                            err = SmieThimChecks.verifyCssUsage(
-                                    asString(req.get("root_dir")),
-                                    asStringList(req.get("css_files")),
-                                    asStringList(req.get("usage_files")),
-                                    asStringList(req.get("module_specs"))
-                            );
-                            ok = err == null;
-                        }
-                        case "thim_id_references" -> {
-                            err = SmieThimChecks.verifyIdReferences(
-                                    asString(req.get("root_dir")),
-                                    asStringList(req.get("usage_files")),
-                                    asStringList(req.get("module_specs"))
-                            );
                             ok = err == null;
                         }
                         case "analyze" -> {
@@ -449,27 +399,6 @@ public class SmieWorker {
             }
         }
         return out;
-    }
-
-    private static boolean handleVev(Map<String, Object> req, List<Diag> diags) throws Exception {
-        List<String> vevCp = asStringList(req.get("vev_cp"));
-        List<String> vevArgs = asStringList(req.get("args"));
-
-        URLClassLoader vevCL = getOrCreateToolClassLoader("vev:" + String.join(File.pathSeparator, vevCp), vevCp);
-        ClassLoader prevTCC = Thread.currentThread().getContextClassLoader();
-        try {
-            Thread.currentThread().setContextClassLoader(vevCL);
-            Class<?> mainClass = vevCL.loadClass("no.beint.vev.compiler.Main");
-            Method mainMethod = mainClass.getMethod("main", String[].class);
-            mainMethod.invoke(null, (Object) vevArgs.toArray(new String[0]));
-            return true;
-        } catch (java.lang.reflect.InvocationTargetException ite) {
-            Throwable c = ite.getCause() != null ? ite.getCause() : ite;
-            diags.add(new Diag("error", "", 0, 0, c.getMessage() != null ? c.getMessage() : c.toString()));
-            return false;
-        } finally {
-            Thread.currentThread().setContextClassLoader(prevTCC);
-        }
     }
 
     private static boolean handleJavaExec(Map<String, Object> req, List<Diag> diags) throws Exception {

@@ -11,6 +11,7 @@ import (
 	"github.com/beint-no/smie/internal/maven"
 	"github.com/beint-no/smie/internal/pgcluster"
 	"github.com/beint-no/smie/internal/testkit"
+	"github.com/beint-no/smie/internal/testkit/library"
 )
 
 func TestCompactMigrations(t *testing.T) {
@@ -20,6 +21,7 @@ func TestCompactMigrations(t *testing.T) {
 	testkit.Home(t)
 	t.Cleanup(func() { _ = pgcluster.Stop() })
 
+	pgway := library.Use(t, "pgway")
 	compact := func(migrations map[string]string) (string, string, error) {
 		dir := t.TempDir()
 		testkit.Write(t, dir, map[string]string{
@@ -27,9 +29,7 @@ func TestCompactMigrations(t *testing.T) {
 name = "shop"
 group = "com.example"
 version = "1"
-kotlin = "2.5.20-Beta1"
-pgway = "3.2.4"
-modules = ["db"]
+` + pgway + `modules = ["db"]
 `,
 			"db/smie.toml": "[pgway]\nenabled = true\n",
 		})

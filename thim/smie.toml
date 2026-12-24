@@ -1,0 +1,19 @@
+[workspace]
+name = "thim"
+group = "no.beint.thim"
+version = "7.0.0"
+kotlin = "2.5.20-Beta1"
+ksp = "2.3.16"
+modules = ["benchmark", "compiler", "example", "regressions", "runtime", "spring"]
+
+[defaults]
+test_deps = ["org.junit.jupiter:junit-jupiter"]
+
+[boms]
+junit = "org.junit:junit-bom:6.1.3"
+
+[publish]
+modules = ["compiler", "runtime", "spring"]
+name = "Thim"
+developer = "Beint"
+url = "https://github.com/beint-no/smie"

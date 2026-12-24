@@ -1,0 +1,5 @@
+deps = [":core", "postgresql"]
+test_deps = [":test-support"]
+
+[publish]
+description = "Build-time checks for Pgway migrations: replay, schema lint and compaction."

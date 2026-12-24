@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -67,6 +68,14 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, jobs)
 
+	var vevCp []string
+	var vevKey string
+	if proj.Vev != "" {
+		if vevCp, vevKey, err = graph.ToolClasspath(buildRes.Deps, graph.VevTool(proj)); err != nil {
+			return nil, err
+		}
+	}
+
 	// 1. Per-module Vev query usage checks (CAS-cached per module JAR key + queriesDir hash)
 	var allVevManifests []string
 	for _, id := range buildRes.ModuleOrder {
@@ -95,19 +104,16 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 						addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "failed", Error: err.Error()})
 						return
 					}
-					ck := cache.Key("vev-usage", jk, qh, mod.Vev.Package, mod.Vev.ClassName)
+					ck := cache.Key("vev-usage", vevKey, jk, qh, mod.Vev.Package, mod.Vev.ClassName)
 					if !noCache && store.Passed(ck) {
 						addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "cached", DurationMs: time.Since(t0).Milliseconds()})
 						return
 					}
 
-					resp, err := pool.VerifyVevUsage([]string{jp}, queriesDir, mod.Vev.Package, mod.Vev.ClassName, mod.Dir)
+					err = pool.RunTool(vevCp, graph.VevMain, "--mode", "verify-queries", "--classes", jp, "--queries", queriesDir,
+						"--package", mod.Vev.Package, "--class", mod.Vev.ClassName, "--root", mod.Dir)
 					if err != nil {
 						addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "failed", Error: err.Error(), DurationMs: time.Since(t0).Milliseconds()})
-						return
-					}
-					if !resp.OK {
-						addResult(CheckItemResult{Name: "vev-query-usage", Module: mod.ID, Status: "failed", Error: resp.Error, DurationMs: time.Since(t0).Milliseconds()})
 						return
 					}
 					_ = store.PutPassed(ck)
@@ -129,7 +135,7 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 				sem <- struct{}{}
 				defer func() { <-sem }()
 				t0 := time.Now()
-				err := runVevTableUsage(proj, mod, buildRes, allVevManifests, store, sc, pool, noCache)
+				err := runVevTableUsage(proj, mod, vevCp, vevKey, allVevManifests, store, sc, pool, noCache)
 				if err != nil {
 					addResult(CheckItemResult{Name: "vev-table-usage", Module: mod.ID, Status: "failed", Error: err.Error(), DurationMs: time.Since(t0).Milliseconds()})
 				} else {
@@ -145,7 +151,7 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 				sem <- struct{}{}
 				defer func() { <-sem }()
 				t0 := time.Now()
-				err := runVevCallGraph(buildRes, mod.Vev.CallGraphPackages, mod.Vev.TenantBinders, store, pool, noCache)
+				err := runVevCallGraph(vevCp, vevKey, buildRes, mod.Vev.CallGraphPackages, mod.Vev.TenantBinders, store, pool, noCache)
 				if err != nil {
 					addResult(CheckItemResult{Name: "vev-call-graph", Module: mod.ID, Status: "failed", Error: err.Error(), DurationMs: time.Since(t0).Milliseconds()})
 				} else {
@@ -191,17 +197,35 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 				}
 			}()
 		}
-		runThimGate("thim-message-usage", func() error {
-			return runThimMessageUsage(buildRes, store, pool, noCache)
-		})
-		runThimGate("thim-icon-usage", func() error {
-			return runThimIconUsage(buildRes, store, pool, noCache)
-		})
+		jars, jarsKey := collectBuiltJarsAndKey(buildRes, "")
+		for check, name := range map[string]string{"messages": "thim-message-usage", "icons": "thim-icon-usage"} {
+			runThimGate(name, func() error {
+				if len(jars) == 0 {
+					return nil
+				}
+				return runThim(proj, buildRes, store, pool, noCache, jarsKey, append([]string{check}, option("--jar", jars)...)...)
+			})
+		}
+		assets := slices.Concat([]string{"--root", proj.RootDir}, option("--usage", thimInputs.usageFiles), option("--module", thimInputs.moduleSpecs))
 		runThimGate("thim-css-usage", func() error {
-			return runThimCssUsage(proj, thimInputs, store, sc, pool, noCache)
+			if len(thimInputs.moduleSpecs) == 0 {
+				return nil
+			}
+			key, err := thimInputs.key(sc, thimInputs.cssFiles, thimInputs.extraFiles, thimInputs.usageFiles)
+			if err != nil {
+				return err
+			}
+			return runThim(proj, buildRes, store, pool, noCache, key, slices.Concat([]string{"css"}, assets, option("--css", thimInputs.cssFiles))...)
 		})
 		runThimGate("thim-id-references", func() error {
-			return runThimIdReferences(proj, thimInputs, store, sc, pool, noCache)
+			if len(thimInputs.moduleSpecs) == 0 {
+				return nil
+			}
+			key, err := thimInputs.key(sc, thimInputs.usageFiles)
+			if err != nil {
+				return err
+			}
+			return runThim(proj, buildRes, store, pool, noCache, key, append([]string{"ids"}, assets...)...)
 		})
 	}
 
@@ -231,7 +255,7 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 				if b := c.Config["tenant_binders"]; b != "" {
 					binders = splitCSV(b)
 				}
-				err = runVevCallGraph(buildRes, prefixes, binders, store, pool, noCache)
+				err = runVevCallGraph(vevCp, vevKey, buildRes, prefixes, binders, store, pool, noCache)
 			case "exec":
 				err = runExecCheck(proj.RootDir, c)
 			default:
@@ -271,6 +295,8 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 }
 
 func runVevCallGraph(
+	vevCp []string,
+	vevKey string,
 	buildRes *graph.BuildResult,
 	prefixes []string,
 	tenantBinders []string,
@@ -279,7 +305,10 @@ func runVevCallGraph(
 	noCache bool,
 ) error {
 	h := cache.NewKey()
-	h.Write([]byte("vev-call-graph:v1\n"))
+	if len(vevCp) == 0 {
+		return errors.New("the call-graph check needs vev in [workspace]")
+	}
+	h.Write([]byte("vev-call-graph:v1\nvev=" + vevKey + "\n"))
 	h.Write([]byte("prefixes=" + strings.Join(prefixes, ",") + "\n"))
 	h.Write([]byte("binders=" + strings.Join(tenantBinders, ",") + "\n"))
 
@@ -302,15 +331,10 @@ func runVevCallGraph(
 		return nil
 	}
 
-	resp, err := pool.VerifyCallGraph(jars, prefixes, tenantBinders, true, true)
+	err := pool.RunTool(vevCp, graph.VevMain, "--mode", "verify-calls", "--classes", strings.Join(jars, string(os.PathListSeparator)),
+		"--packages", strings.Join(prefixes, ","), "--tenant-binders", strings.Join(tenantBinders, ","))
 	if err != nil {
 		return err
-	}
-	if !resp.OK {
-		if resp.Error != "" {
-			return fmt.Errorf("%s", resp.Error)
-		}
-		return fmt.Errorf("vev call-graph check failed")
 	}
 	_ = store.PutPassed(cacheKey)
 	return nil
@@ -319,7 +343,8 @@ func runVevCallGraph(
 func runVevTableUsage(
 	proj *config.Project,
 	m *config.Module,
-	buildRes *graph.BuildResult,
+	vevCp []string,
+	vevKey string,
 	manifests []string,
 	store *cache.Store,
 	sc *cache.StatCache,
@@ -345,7 +370,7 @@ func runVevTableUsage(
 	kh := cache.NewKey()
 	kh.Write([]byte("vev-table-usage:v1\n"))
 	kh.Write([]byte("pg=" + pgVer + "\n"))
-	kh.Write([]byte("vev=" + proj.Vev + "\n"))
+	kh.Write([]byte("vev=" + vevKey + "\n"))
 	kh.Write([]byte("mig=" + migHash + "\n"))
 	kh.Write([]byte("schemas=" + strings.Join(schemas, ",") + "\n"))
 	kh.Write([]byte("ignore=" + strings.Join(m.Vev.IgnoredTables, ",") + "\n"))
@@ -365,27 +390,14 @@ func runVevTableUsage(
 	sh.Write([]byte(pgVer + "\n" + migHash + "\nnone"))
 	dbName := "vev_" + hex.EncodeToString(sh.Sum(nil))[:24]
 
-	vevCp, err := toolPaths(buildRes, graph.VevTool(proj))
-	if err != nil {
-		return err
-	}
-
 	pgInfo, err := pgcluster.WithMigratedDatabase(dbName, func(info pgcluster.Info) error {
-		resp, err := pool.RunVev(vevCp, []string{
+		return pool.RunTool(vevCp, graph.VevMain,
 			"--mode", "migrate",
 			"--migrations", migDir,
 			"--url", info.MaintenanceURL(),
 			"--user", info.User,
 			"--password", info.Password,
-			"--database", dbName,
-		})
-		if err != nil {
-			return err
-		}
-		if !resp.OK {
-			return fmt.Errorf("%s", resp.Error)
-		}
-		return nil
+			"--database", dbName)
 	})
 	if err != nil {
 		return err
@@ -412,18 +424,8 @@ func runVevTableUsage(
 	if len(m.Vev.IgnoredTables) > 0 {
 		args = append(args, "--ignore-tables", strings.Join(m.Vev.IgnoredTables, ","))
 	}
-	resp, err := pool.RunVev(vevCp, args)
-	if err != nil {
+	if err := pool.RunTool(vevCp, graph.VevMain, args...); err != nil {
 		return err
-	}
-	if !resp.OK {
-		if resp.Error != "" {
-			return fmt.Errorf("%s", resp.Error)
-		}
-		if len(resp.Diagnostics) > 0 {
-			return fmt.Errorf("%s", resp.Diagnostics[0].Message)
-		}
-		return fmt.Errorf("vev verify-tables failed")
 	}
 	report, err := os.ReadFile(reportFile)
 	if err != nil {
@@ -434,18 +436,6 @@ func runVevTableUsage(
 	}
 	_ = store.PutPassed(cacheKey)
 	return nil
-}
-
-func toolPaths(buildRes *graph.BuildResult, roots []string) ([]string, error) {
-	arts, err := buildRes.Deps.ToolClasspath(roots...)
-	if err != nil {
-		return nil, err
-	}
-	paths := make([]string, len(arts))
-	for i, a := range arts {
-		paths[i] = a.Path
-	}
-	return paths, nil
 }
 
 func splitCSV(s string) []string {

@@ -1,0 +1,10 @@
+deps = [":model", "com.google.devtools.ksp:symbol-processing-api:2.3.16"]
+test_deps = [
+  ":spring",
+  "org.jetbrains.kotlin:kotlin-test-junit5",
+  "com.google.devtools.ksp:symbol-processing-aa-embeddable:2.3.16",
+  "com.google.devtools.ksp:symbol-processing-common-deps:2.3.16",
+]
+
+[publish]
+description = "KSP compiler for AgentsAPI and request validation."

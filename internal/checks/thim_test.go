@@ -7,25 +7,27 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/beint-no/smie/internal/cache"
 	"github.com/beint-no/smie/internal/config"
 	"github.com/beint-no/smie/internal/graph"
+	"github.com/beint-no/smie/internal/maven"
 	"github.com/beint-no/smie/internal/testkit"
-	"github.com/beint-no/smie/internal/worker"
+	"github.com/beint-no/smie/internal/testkit/library"
 )
 
 const (
-	css       = "app/src/main/resources/static/app.css"
-	home      = "app/src/main/resources/templates/home.html"
-	js        = "app/src/main/resources/static/app.js"
-	workspace = "[workspace]\nname = \"shop\"\ngroup = \"com.example\"\nversion = \"1\"\nthim = \"0.21.1\"\nmodules = "
+	css  = "app/src/main/resources/static/app.css"
+	home = "app/src/main/resources/templates/home.html"
+	js   = "app/src/main/resources/static/app.js"
 )
+
+func workspace(uses, modules string) string {
+	return "[workspace]\nname = \"shop\"\ngroup = \"com.example\"\nversion = \"1\"\n" + uses + "modules = " + modules + "\n"
+}
 
 // The checks of Thim's stylesheets, classes and ids read source files only, so no module has to compile.
 func TestThimAssets(t *testing.T) {
 	testkit.Home(t)
-	pool := worker.NewPool(nil, 1)
-	t.Cleanup(func() { pool.Close() })
+	thim := library.Use(t, "thim")
 
 	for _, c := range []struct {
 		name    string
@@ -184,7 +186,7 @@ func TestThimAssets(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
 			testkit.Write(t, dir, map[string]string{
-				"smie.toml":         workspace + `["app", "feature"]` + "\n",
+				"smie.toml":         workspace(thim, `["app", "feature"]`),
 				"app/smie.toml":     "[thim]\nenabled = true\n" + c.config + "\n",
 				"feature/smie.toml": "",
 			})
@@ -193,15 +195,18 @@ func TestThimAssets(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			store, sc := cache.NewStore(), cache.LoadStatCache(dir)
-			inputs := collectThimAssetInputs(proj)
+			deps, err := maven.ResolveWorkspace(dir, graph.WorkspaceRequest(proj), proj.Repositories, maven.UpdateLock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := RunAll(proj, &graph.BuildResult{Deps: deps, ModuleOrder: proj.ModuleOrder, Modules: map[string]*graph.ModuleResult{}}, 2, true)
+			if err != nil {
+				t.Fatal(err)
+			}
 			report := ""
-			for _, err := range []error{
-				runThimCssUsage(proj, inputs, store, sc, pool, true),
-				runThimIdReferences(proj, inputs, store, sc, pool, true),
-			} {
-				if err != nil {
-					report += err.Error() + "\n"
+			for _, r := range res.Results {
+				if r.Error != "" {
+					report += r.Error + "\n"
 				}
 			}
 			if (report != "") != (len(c.reports) > 0) {
@@ -231,7 +236,7 @@ func TestThimMessagesAndIcons(t *testing.T) {
 		"app/src/main/resources/templates/icons/arrow-up.svg": icon,
 	}
 	testkit.Write(t, dir, map[string]string{
-		"smie.toml":     strings.Replace(workspace, "\"0.21.1\"", "\"0.21.1\"\nkotlin = \"2.5.20-Beta1\"\nksp = \"2.3.16\"", 1) + `["app"]` + "\n",
+		"smie.toml":     workspace(library.Use(t, "thim"), `["app"]`),
 		"app/smie.toml": "[thim]\nenabled = true\nmodel_packages = [\"sample\"]\ngenerated_package = \"sample.generated\"\nmessages_name = \"Texts\"\n",
 		"app/src/main/kotlin/sample/Home.kt": `package sample
 data class HomePage(val icon: Icon)
@@ -290,7 +295,7 @@ func TestThimRoutesOfOtherModules(t *testing.T) {
 		return map[string]string{home: "<html><body>" + body + "</body></html>"}
 	}
 	testkit.Write(t, dir, map[string]string{
-		"smie.toml":         strings.Replace(workspace, "\"0.21.1\"", "\"0.21.1\"\nkotlin = \"2.5.20-Beta1\"\nksp = \"2.3.16\"", 1) + `["app", "feature"]` + "\n",
+		"smie.toml":         workspace(library.Use(t, "thim"), `["app", "feature"]`),
 		"feature/smie.toml": "deps = [\"org.springframework:spring-web:7.1.1\"]\nkotlin_args = [\"-java-parameters\"]\n",
 		"feature/src/main/kotlin/feature/Quiz.kt": `package feature
 

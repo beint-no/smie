@@ -1,0 +1,16 @@
+api_deps = [":core"]
+compile_only = [
+  "org.springframework.boot:spring-boot-autoconfigure:4.2.1",
+  "org.springframework.boot:spring-boot-sql:4.2.1",
+  "org.springframework.boot:spring-boot-jdbc:4.2.1",
+  "org.slf4j:slf4j-api:2.0.20",
+]
+test_deps = [
+  ":test-support",
+  "org.springframework.boot:spring-boot-starter-jdbc:4.2.1",
+  "org.springframework.boot:spring-boot-starter-data-jpa:4.2.1",
+  "org.springframework.boot:spring-boot-starter-test:4.2.1",
+]
+
+[publish]
+description = "Convention-first Spring Boot 4 auto-configuration for Pgway PostgreSQL 19+ migrations."
