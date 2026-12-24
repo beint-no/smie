@@ -76,6 +76,28 @@ func TestDeletedOutputIsRestored(t *testing.T) {
 	}
 }
 
+// A warm hit leaves a stamp next to the JAR. Packaging an edit replaces only the JAR.
+func TestJarIsRestoredAfterRevertingAnEdit(t *testing.T) {
+	s := &Store{Dir: t.TempDir()}
+	dir := t.TempDir()
+	jar := write(t, filepath.Join(dir, "app.jar"), "old")
+	key := Key("old")
+	if err := s.PutJar(key, "app", jar, "abi", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.GetJar(key, jar); !ok {
+		t.Fatal("miss")
+	}
+	for _, edit := range []string{"new", "two"} {
+		if err := os.Rename(write(t, filepath.Join(dir, "tmp"), edit), jar); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := s.GetJar(key, jar); !ok || read(t, jar) != "old" {
+			t.Fatalf("reverting %q left the wrong JAR", edit)
+		}
+	}
+}
+
 // Rebuilding must replace a file in the worktree and never write through to the cached copy, which on Linux can be the
 // same inode.
 func TestOverwritingOutputLeavesCacheAlone(t *testing.T) {
@@ -95,6 +117,36 @@ func TestOverwritingOutputLeavesCacheAlone(t *testing.T) {
 	other := filepath.Join(t.TempDir(), "d")
 	if !s.GetBlob(key, other) || read(t, other) != "one" {
 		t.Fatal("the cache changed")
+	}
+	if !s.GetBlob(key, dst) || read(t, dst) != "one" {
+		t.Fatal("the overwritten blob was not restored")
+	}
+}
+
+func TestHardLinkDoesNotInvalidateFileStamp(t *testing.T) {
+	s := &Store{Dir: t.TempDir()}
+	dir := t.TempDir()
+	key := Key("blob")
+	dst := filepath.Join(dir, "out")
+	if err := s.PutBlob(key, write(t, filepath.Join(dir, "src"), "one")); err != nil {
+		t.Fatal(err)
+	}
+	if !s.GetBlob(key, dst) {
+		t.Fatal("miss")
+	}
+	// A second worktree can link the same file. The next hit should leave the first stamp alone.
+	past := time.Unix(1, 0)
+	if err := os.Chtimes(stampPath(dst), past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(dst, filepath.Join(dir, "other")); err != nil {
+		t.Fatal(err)
+	}
+	if !s.GetBlob(key, dst) {
+		t.Fatal("miss")
+	}
+	if info, err := os.Stat(stampPath(dst)); err != nil || !info.ModTime().Equal(past) {
+		t.Fatal("unchanged output was copied again")
 	}
 }
 
