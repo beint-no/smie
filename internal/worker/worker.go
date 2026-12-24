@@ -548,7 +548,7 @@ func PackageJar(outJar string, classesDirs []string, resourceDirs []string, reso
 	seen["META-INF/MANIFEST.MF"] = true
 	hdr := &zip.FileHeader{
 		Name:     "META-INF/MANIFEST.MF",
-		Method:   zip.Store,
+		Method:   method, // Maven Central reads JARs as a stream, which cannot work for uncompressed entries
 		Modified: fixedTime,
 	}
 	mw, err := zw.CreateHeader(hdr)

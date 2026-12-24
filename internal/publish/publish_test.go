@@ -27,6 +27,10 @@ func unzip(t *testing.T, data []byte) map[string]string {
 	}
 	out := map[string]string{}
 	for _, f := range zr.File {
+		// Maven Central reads JARs as a stream and rejects these: nothing before the data says where it ends.
+		if f.Method == zip.Store && f.Flags&0x8 != 0 {
+			t.Errorf("%s is uncompressed and has its size after the data", f.Name)
+		}
 		r, err := f.Open()
 		if err != nil {
 			t.Fatal(err)
