@@ -5,17 +5,28 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/beint-no/smie/internal/config"
 	"github.com/beint-no/smie/internal/graph"
 	"github.com/beint-no/smie/internal/publish"
+)
+
+// Every test has its own cache, so without this each one would compile the libraries again.
+var (
+	mu     sync.Mutex
+	packed = map[string]struct {
+		version string
+		files   map[string][]byte
+	}{}
 )
 
 // Use packs libraries as they would be published and returns the lines of [workspace] that use them. The versions
@@ -24,8 +35,17 @@ func Use(t *testing.T, names ...string) string {
 	t.Helper()
 	files := map[string][]byte{}
 	lines := ""
+	mu.Lock()
+	defer mu.Unlock()
 	for _, name := range names {
-		lines += fmt.Sprintf("%s = %q\n", name, pack(t, name, files))
+		p, ok := packed[name]
+		if !ok {
+			p.files = map[string][]byte{}
+			p.version = pack(t, name, p.files)
+			packed[name] = p
+		}
+		maps.Copy(files, p.files)
+		lines += fmt.Sprintf("%s = %q\n", name, p.version)
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if content, ok := files[r.URL.Path]; ok {
