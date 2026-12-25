@@ -285,7 +285,7 @@ class SchemaCompactorTest {
         assertFalse(sql.contains("::numeric"), "Should strip redundant ::numeric comparison casts:\n" + sql);
         assertTrue(sql.contains("CHECK (amount >= 0)"), sql);
         assertTrue(sql.contains("CHECK (code ~ '^[A-Z0-9]+$')"), sql);
-        assertTrue(sql.contains("WHERE (status = 'PENDING') AND (currency <> 'NOK')"), sql);
+        assertTrue(sql.contains("WHERE status = 'PENDING' AND currency <> 'NOK'"), sql);
     }
 
     @Test
@@ -390,5 +390,72 @@ class SchemaCompactorTest {
 
         String sql = Files.readString(dir.resolve("V1__init.sql"));
         assertTrue(sql.contains("IDENTITY (SEQUENCE NAME old_group_id_seq)"), sql);
+    }
+
+    @Test
+    void omitsCheckNamesThatPostgresNumbersTheSameWay(@TempDir Path dir) throws Exception {
+        StringBuilder many = new StringBuilder();
+        for (int i = 0; i <= 11; i++) {
+            many.append("CHECK (a <> b + ").append(i).append("),\n");
+        }
+        Files.writeString(dir.resolve("V1__a.sql"), """
+            CREATE TABLE many (
+                a int,
+                b int,
+                %s
+                CONSTRAINT custom CHECK (a > b)
+            );
+            CREATE TABLE gaps (
+                a int CHECK (a > 0),
+                b int,
+                CHECK (a < 100),
+                CHECK (a <> 50),
+                CHECK (a <> b)
+            );
+            CREATE TABLE a_table_with_a_name_that_is_long_enough_to_be_cut (
+                a_column_that_is_also_long int CHECK (a_column_that_is_also_long > 0),
+                CHECK (a_column_that_is_also_long < 100)
+            );
+            CREATE TABLE later (a int CHECK (a > 0));
+            """.formatted(many));
+        Files.writeString(dir.resolve("V2__b.sql"), """
+            ALTER TABLE gaps DROP CONSTRAINT gaps_a_check1;
+            ALTER TABLE later ADD CHECK (a < 100) NOT VALID;
+            """);
+
+        TestDatabases.compact(dir);
+
+        String sql = Files.readString(dir.resolve("V1__a.sql"));
+        assertTrue(sql.contains("CONSTRAINT custom CHECK"), sql);
+        assertTrue(sql.contains("CONSTRAINT gaps_a_check2 CHECK (a <> 50)"), "Nothing gets number 2 without a number 1:\n" + sql);
+        assertEquals(2, sql.split("CONSTRAINT ", -1).length - 1, sql);
+        assertTrue(sql.indexOf("CHECK (a <> (b + 2))") < sql.indexOf("CHECK (a <> (b + 10))"), sql);
+    }
+
+    @Test
+    void omitsWhatPostgresAddsToKeysIndexesAndViews(@TempDir Path dir) throws Exception {
+        Files.writeString(dir.resolve("V1__a.sql"), """
+            CREATE TABLE a (x int NOT NULL, y int NOT NULL, label text NOT NULL, PRIMARY KEY (x, y));
+            CREATE TABLE b (x int NOT NULL, state varchar(10));
+            CREATE INDEX ON a ((coalesce(nullif(label, ''), 'none')));
+            CREATE INDEX ON a (label) WHERE x > 1 AND y > 2;
+            """);
+        Files.writeString(dir.resolve("V2__b.sql"), """
+            CREATE VIEW both_tables AS SELECT x, y AS other FROM a UNION ALL SELECT x, x FROM b;
+            CREATE VIEW joined AS SELECT a.x, b.state FROM a JOIN b ON b.x = a.x WHERE b.state IN ('NEW', 'OLD');
+            CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+            CREATE TRIGGER one AFTER INSERT ON a FOR EACH ROW EXECUTE FUNCTION f();
+            CREATE TRIGGER two AFTER INSERT ON a FOR EACH ROW EXECUTE FUNCTION f();
+            """);
+
+        TestDatabases.compact(dir);
+
+        String sql = Files.readString(dir.resolve("V1__a.sql"));
+        assertTrue(sql.contains("    x int,\n    y int,\n    label text NOT NULL,\n    PRIMARY KEY (x, y)\n"), sql);
+        assertTrue(sql.contains("COALESCE(NULLIF(label, ''), 'none')"), sql);
+        assertTrue(sql.contains("WHERE x > 1 AND y > 2;"), sql);
+        assertTrue(sql.contains("SELECT x, y AS other FROM a\nUNION ALL\n SELECT x, x AS other FROM b;"), sql);
+        assertTrue(sql.contains("a.x,"), "Columns of a join keep their table:\n" + sql);
+        assertTrue(sql.contains("FUNCTION f();\nCREATE TRIGGER two"), sql);
     }
 }
