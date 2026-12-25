@@ -119,7 +119,7 @@ func NewKey(key, password string) (*Key, error) {
 	data := []byte(key)
 	if !strings.Contains(key, "-----BEGIN") {
 		var lines []string
-		for _, l := range strings.Fields(key) {
+		for l := range strings.FieldsSeq(key) {
 			if !strings.HasPrefix(l, "=") { // the checksum of the armor
 				lines = append(lines, l)
 			}

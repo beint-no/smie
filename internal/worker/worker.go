@@ -261,11 +261,16 @@ func (s *session) readLoop(r io.Reader) {
 			ch <- resp
 		}
 	}
+	scanErr := scanner.Err()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
 	for id, ch := range s.pending {
-		ch <- lostResponse(id)
+		resp := lostResponse(id)
+		if scanErr != nil {
+			resp.Error = fmt.Sprintf("reading compiler worker output: %v", scanErr)
+		}
+		ch <- resp
 	}
 	clear(s.pending)
 }
@@ -488,10 +493,11 @@ func PackageJar(outJar string, classesDirs []string, resourceDirs []string, reso
 	seen := make(map[string]bool)
 	fixedTime := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 
-	manifest := "Manifest-Version: 1.0\nCreated-By: smie\nEnable-Native-Access: ALL-UNNAMED\n"
+	var manifest strings.Builder
+	manifest.WriteString("Manifest-Version: 1.0\nCreated-By: smie\nEnable-Native-Access: ALL-UNNAMED\n")
 	for _, attr := range [][2]string{{"Main-Class", opts.Main}, {"Implementation-Title", opts.Title}, {"Implementation-Version", opts.Version}} {
 		if attr[1] != "" {
-			manifest += attr[0] + ": " + attr[1] + "\n"
+			manifest.WriteString(attr[0] + ": " + attr[1] + "\n")
 		}
 	}
 	method := zip.Store
@@ -511,7 +517,7 @@ func PackageJar(outJar string, classesDirs []string, resourceDirs []string, reso
 		os.Remove(tmp)
 		return err
 	}
-	_, _ = mw.Write([]byte(manifest))
+	_, _ = mw.Write([]byte(manifest.String()))
 
 	isExcluded := func(relSlash string) bool {
 		for _, pat := range resourceExcludes {

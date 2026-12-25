@@ -34,7 +34,7 @@ var (
 func Use(t *testing.T, names ...string) string {
 	t.Helper()
 	files := map[string][]byte{}
-	lines := ""
+	var lines strings.Builder
 	mu.Lock()
 	defer mu.Unlock()
 	for _, name := range names {
@@ -45,7 +45,7 @@ func Use(t *testing.T, names ...string) string {
 			packed[name] = p
 		}
 		maps.Copy(files, p.files)
-		lines += fmt.Sprintf("%s = %q\n", name, p.version)
+		lines.WriteString(fmt.Sprintf("%s = %q\n", name, p.version))
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if content, ok := files[r.URL.Path]; ok {
@@ -55,7 +55,7 @@ func Use(t *testing.T, names ...string) string {
 		http.NotFound(w, r)
 	}))
 	t.Cleanup(server.Close)
-	return lines + fmt.Sprintf("repositories = [%q, %q]\n", server.URL, "https://repo1.maven.org/maven2")
+	return lines.String() + fmt.Sprintf("repositories = [%q, %q]\n", server.URL, "https://repo1.maven.org/maven2")
 }
 
 // pack adds the files of a library's artifacts and returns its version.

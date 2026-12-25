@@ -184,9 +184,7 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 	if hasAnyThimModule(proj, buildRes) {
 		thimInputs := collectThimAssetInputs(proj)
 		runThimGate := func(name string, fn func() error) {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				sem <- struct{}{}
 				defer func() { <-sem }()
 				t0 := time.Now()
@@ -195,7 +193,7 @@ func RunAll(proj *config.Project, buildRes *graph.BuildResult, jobs int, noCache
 				} else {
 					addResult(CheckItemResult{Name: name, Status: "passed", DurationMs: time.Since(t0).Milliseconds()})
 				}
-			}()
+			})
 		}
 		jars, jarsKey := collectBuiltJarsAndKey(buildRes, "")
 		for check, name := range map[string]string{"messages": "thim-message-usage", "icons": "thim-icon-usage"} {
@@ -440,7 +438,7 @@ func runVevTableUsage(
 
 func splitCSV(s string) []string {
 	var out []string
-	for _, p := range strings.Split(s, ",") {
+	for p := range strings.SplitSeq(s, ",") {
 		p = strings.TrimSpace(p)
 		if p != "" {
 			out = append(out, p)
@@ -497,7 +495,7 @@ func checkImageResources(proj *config.Project, chk config.CheckConfig) error {
 			return err
 		}
 		text := string(raw)
-		for _, m := range reImagePath.FindAllStringSubmatch(text, -1) {
+		for m := range reImagePath.AllStringSubmatch(text) {
 			val := strings.Trim(strings.TrimSpace(m[1]), `"'`)
 			if val == "" {
 				continue
@@ -511,7 +509,7 @@ func checkImageResources(proj *config.Project, chk config.CheckConfig) error {
 				recordMissing(relSrc, expected)
 			}
 		}
-		for _, m := range reAnimPath.FindAllStringSubmatch(text, -1) {
+		for m := range reAnimPath.AllStringSubmatch(text) {
 			val := strings.Trim(strings.TrimSpace(m[1]), `"'`)
 			if val == "" {
 				continue

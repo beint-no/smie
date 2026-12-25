@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -137,9 +138,7 @@ func RunModuleKSP(
 
 			reportFile := filepath.Join(proj.RootDir, ".smie", "riss", safeMod, "lint-violations.txt")
 			bannedNames := make(map[string]string)
-			for k, v := range r.LintBannedNames {
-				bannedNames[k] = v
-			}
+			maps.Copy(bannedNames, r.LintBannedNames)
 			if r.LintBannedNamesFile != "" {
 				bf := proj.Path(m, r.LintBannedNamesFile)
 				names, err := loadJavaProperties(bf)
@@ -192,9 +191,7 @@ func RunModuleKSP(
 	}
 
 	if hasGeneric {
-		for k, v := range m.KSP.Args {
-			procOpts[k] = v
-		}
+		maps.Copy(procOpts, m.KSP.Args)
 		for _, in := range m.KSP.Inputs {
 			path := proj.Path(m, in)
 			info, err := os.Stat(path)

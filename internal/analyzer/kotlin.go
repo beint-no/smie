@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"unicode"
@@ -301,15 +302,15 @@ func isIdentPart(s string, i int) bool {
 }
 
 func extractKDocIdents(body string, out map[string]bool) {
-	for _, m := range reKDocBracket.FindAllStringSubmatch(body, -1) {
-		for _, seg := range strings.Split(m[1], ".") {
+	for m := range reKDocBracket.AllStringSubmatch(body) {
+		for seg := range strings.SplitSeq(m[1], ".") {
 			if seg != "" {
 				out[seg] = true
 			}
 		}
 	}
-	for _, m := range reKDocTagRef.FindAllStringSubmatch(body, -1) {
-		for _, seg := range strings.Split(m[1], ".") {
+	for m := range reKDocTagRef.AllStringSubmatch(body) {
+		for seg := range strings.SplitSeq(m[1], ".") {
 			if seg != "" {
 				out[seg] = true
 			}
@@ -877,10 +878,10 @@ func isProvablyNonNullBoolExpr(lhs []ktToken, nonNullBoolVars map[string]bool) b
 		// Find matching '(' for final ')'
 		depth := 0
 		openIdx := -1
-		for k := len(lhs) - 1; k >= 0; k-- {
-			if lhs[k].kind == ktOp && lhs[k].val == ")" {
+		for k, lh := range slices.Backward(lhs) {
+			if lh.kind == ktOp && lh.val == ")" {
 				depth++
-			} else if lhs[k].kind == ktOp && lhs[k].val == "(" {
+			} else if lh.kind == ktOp && lh.val == "(" {
 				depth--
 				if depth == 0 {
 					openIdx = k
@@ -1038,7 +1039,7 @@ func checkSpringConfigSmells(job ktFileJob, rawTokens, code []ktToken) []Finding
 
 	// D. Empty catch blocks without comment (uses rawTokens so comments inside `{ ... }` suppress!)
 	rn := len(rawTokens)
-	for i := 0; i < rn; i++ {
+	for i := range rn {
 		if rawTokens[i].kind != ktIdent || rawTokens[i].val != "catch" {
 			continue
 		}
@@ -1222,7 +1223,7 @@ func (c *sourceFileCache) isSourceSuppressedOrInline(absPath string, line int, r
 	}
 	// Check file-level @file:Suppress in first 15 lines
 	limit := min(15, len(ls))
-	for i := 0; i < limit; i++ {
+	for i := range limit {
 		if strings.Contains(ls[i], "@file:Suppress") && matchesSuppress(ls[i], rule) {
 			return true
 		}

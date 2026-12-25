@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -493,9 +494,7 @@ func Load(rootDir string) (*Project, error) {
 
 	// Merge optional gitignored smie.local.toml [overrides]
 	overrides := make(map[string]string, len(ws.Overrides))
-	for k, v := range ws.Overrides {
-		overrides[k] = v
-	}
+	maps.Copy(overrides, ws.Overrides)
 	localFile := filepath.Join(absRoot, "smie.local.toml")
 	if _, err := os.Stat(localFile); err == nil {
 		var localCfg struct {
@@ -508,9 +507,7 @@ func Load(rootDir string) (*Project, error) {
 		if err := checkUndecoded(localFile, lmd); err != nil {
 			return nil, err
 		}
-		for k, v := range localCfg.Overrides {
-			overrides[k] = v
-		}
+		maps.Copy(overrides, localCfg.Overrides)
 	}
 
 	kotlinVer := ws.Workspace.Kotlin
@@ -1106,7 +1103,7 @@ func DefaultGeneratedPackage(group, moduleID, tool string) string {
 	if group != "" {
 		parts = append(parts, group)
 	}
-	for _, seg := range strings.Split(strings.ReplaceAll(moduleID, ":", "."), ".") {
+	for seg := range strings.SplitSeq(strings.ReplaceAll(moduleID, ":", "."), ".") {
 		if seg == "" {
 			continue
 		}
@@ -1154,10 +1151,8 @@ func mergeUnique(a, b []string) []string {
 }
 
 func appendUnique(slice []string, item string) []string {
-	for _, s := range slice {
-		if s == item {
-			return slice
-		}
+	if slices.Contains(slice, item) {
+		return slice
 	}
 	return append(slice, item)
 }
