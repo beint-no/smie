@@ -1,7 +1,7 @@
 [workspace]
 name = "thim"
 group = "no.beint.thim"
-version = "7.0.4"
+version = "7.0.5"
 kotlin = "2.5.20-Beta1"
 ksp = "2.3.16"
 modules = ["benchmark", "compiler", "example", "regressions", "runtime", "spring"]

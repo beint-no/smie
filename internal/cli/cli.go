@@ -29,7 +29,7 @@ import (
 
 // Version is set by the release build, which also sets released.
 var (
-	Version  = "7.0.4"
+	Version  = "7.0.5"
 	released = ""
 )
 
