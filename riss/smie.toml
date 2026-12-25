@@ -1,7 +1,7 @@
 [workspace]
 name = "riss"
 group = "no.beint.riss"
-version = "7.0.4"
+version = "7.0.5"
 kotlin = "2.5.20-Beta1"
 ksp = "2.3.16"
 modules = ["compiler", "example", "mcp", "model", "runtime", "spring"]
