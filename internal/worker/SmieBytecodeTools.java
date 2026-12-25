@@ -473,8 +473,6 @@ public final class SmieBytecodeTools {
         List<String> violations = new ArrayList<>();
 
         for (var mod : modules.values()) {
-            if (mod.isSpringBoot()) continue;
-
             Set<String> directlyRef = new HashSet<>();
             for (String rc : mod.referencedClasses()) {
                 String owner = classToOwner.get(rc);
@@ -500,7 +498,9 @@ public final class SmieBytecodeTools {
                 TargetSyms syms = symsCache.computeIfAbsent(target, ignored -> collectTargetSyms(targetMod));
                 if (isReferencedInSources(mod.dir(), syms)) continue;
 
-                violations.add("[unused-module-dependency] " + mod.id() + "/smie.toml declares unused dependency :" + target);
+                // An application needs modules it never refers to, such as jobs, but only when it runs.
+                violations.add("[unused-module-dependency] " + mod.id() + "/smie.toml declares unused dependency :" + target
+                        + (mod.isSpringBoot() ? ". Move it to runtime_only if the application needs it when it runs" : ""));
             }
         }
 
