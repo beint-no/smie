@@ -143,6 +143,7 @@ func EnsureRunning() (Info, error) {
 	logFile := filepath.Join(baseDir, "postgres.log")
 	pgOpts := fmt.Sprintf(
 		"-h 127.0.0.1 -p %d -c unix_socket_directories='' -c max_connections=200 "+
+			"-c dynamic_shared_memory_type=mmap "+ // systemd may empty /dev/shm when another session of the user ends
 			"-c shared_buffers=256MB -c fsync=off -c full_page_writes=off -c synchronous_commit=off "+
 			"-c statement_timeout=120000 -c lock_timeout=30000 -c idle_in_transaction_session_timeout=600000",
 		port,

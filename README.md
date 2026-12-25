@@ -139,7 +139,7 @@ Vev call graph / unused queries / unused tables; Pgway migrations & schema lint;
 
 ## Speed
 
-216 modules / 130k lines of Kotlin on an 18-core Mac (seconds):
+216 modules / 580k lines of Kotlin on an 18-core Mac (seconds):
 
 | Scenario | Time (s) |
 |---|---:|

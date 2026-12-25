@@ -13,7 +13,7 @@ import (
 	"github.com/beint-no/smie/internal/worker"
 )
 
-// runModuleDepsCheck verifies zero unused project dependencies across all library modules
+// runModuleDepsCheck verifies zero unused project dependencies across all modules
 // (hybrid JDK 27 ClassFile constant-pool + resources + Kotlin/Java source check, CAS-cached).
 func runModuleDepsCheck(
 	proj *config.Project,
@@ -24,7 +24,7 @@ func runModuleDepsCheck(
 	noCache bool,
 ) error {
 	h := cache.NewKey()
-	h.Write([]byte("module-deps:v1\n"))
+	h.Write([]byte("module-deps:v2\n"))
 
 	specs := make([]string, 0, len(buildRes.ModuleOrder))
 	for _, id := range buildRes.ModuleOrder {
