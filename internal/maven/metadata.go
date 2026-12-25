@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -453,10 +454,8 @@ func parseGradleModule(c Coord, data []byte) (*moduleMeta, error) {
 }
 
 func appendCoord(list []Coord, c Coord) []Coord {
-	for _, x := range list {
-		if x == c {
-			return list
-		}
+	if slices.Contains(list, c) {
+		return list
 	}
 	return append(list, c)
 }

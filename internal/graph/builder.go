@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -164,9 +165,7 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 
 	var wg sync.WaitGroup
 	for i := 0; i < opts.Jobs; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for {
 				mu.Lock()
 				for pq.Len() == 0 && remaining > 0 {
@@ -206,7 +205,7 @@ func Build(proj *config.Project, opts BuildOptions) (*BuildResult, error) {
 				cond.Broadcast()
 				mu.Unlock()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -345,9 +344,7 @@ func saveLastBuildTrace(rootDir string, results map[string]*ModuleResult) {
 		Timestamp: time.Now().UTC(),
 		Modules:   make(map[string]LastBuildModRecord, len(prev.Modules)+len(results)),
 	}
-	for id, rec := range prev.Modules {
-		next.Modules[id] = rec
-	}
+	maps.Copy(next.Modules, prev.Modules)
 	for id, mr := range results {
 		if mr == nil || mr.CacheKey == "" {
 			continue
@@ -568,9 +565,10 @@ func compileModule(
 			}
 		}
 	}
-	jarKey := fmt.Sprint(jar.Title, "|", jar.Version, "|", jar.Compress)
+	var jarKey strings.Builder
+	jarKey.WriteString(fmt.Sprint(jar.Title, "|", jar.Version, "|", jar.Compress))
 	if m.Published {
-		jarKey += "|streamable" // published JARs built before 2.3.3 are not
+		jarKey.WriteString("|streamable") // published JARs built before 2.3.3 are not
 	}
 	for _, from := range sortedKeys(jar.Paths) {
 		files, err := cache.CollectFiles(from, []string{"."}, nil)
@@ -584,7 +582,7 @@ func compileModule(
 		}
 		resFiles = append(resFiles, files...)
 		rel, _ := filepath.Rel(proj.RootDir, from)
-		jarKey += "|" + rel + "=" + jar.Paths[from]
+		jarKey.WriteString("|" + rel + "=" + jar.Paths[from])
 	}
 
 	components := map[string]string{
@@ -600,7 +598,7 @@ func compileModule(
 		"plugins":      compiler.PluginKey,
 		"ap_cp":        compiler.ProcessorKey,
 		"res_excludes": strings.Join(resExcludes, "|"),
-		"jar":          jarKey,
+		"jar":          jarKey.String(),
 		"abi_inputs":   abiInputs,
 		"maven_deps":   mavenKey,
 	}

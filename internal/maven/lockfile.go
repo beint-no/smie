@@ -63,22 +63,23 @@ func (req Request) hash(repos []string) string {
 
 // Edges are written as `group:artifact[@classifier] [compile|runtime] [pom] [-excluded:module …]`.
 func (e Edge) String() string {
-	s := e.GA
+	var s strings.Builder
+	s.WriteString(e.GA)
 	if e.Classifier != "" {
-		s += "@" + e.Classifier
+		s.WriteString("@" + e.Classifier)
 	}
 	if !e.Compile {
-		s += " runtime"
+		s.WriteString(" runtime")
 	} else if !e.Runtime {
-		s += " compile"
+		s.WriteString(" compile")
 	}
 	if e.NoJar {
-		s += " pom"
+		s.WriteString(" pom")
 	}
 	for _, x := range e.Exclude {
-		s += " -" + x
+		s.WriteString(" -" + x)
 	}
-	return s
+	return s.String()
 }
 
 func parseEdge(s string) (Edge, error) {

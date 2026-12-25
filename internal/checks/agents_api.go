@@ -147,7 +147,7 @@ func collectAgentLinks(v any, links map[string]bool) {
 			collectAgentLinks(item, links)
 		}
 	case string:
-		for _, m := range reAgentsAPILink.FindAllString(val, -1) {
+		for m := range reAgentsAPILink.AllString(val) {
 			m = strings.TrimSuffix(m, ".")
 			links[m] = true
 		}

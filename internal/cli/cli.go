@@ -29,7 +29,7 @@ import (
 
 // Version is set by the release build, which also sets released.
 var (
-	Version  = "7.0.2"
+	Version  = "7.0.3"
 	released = ""
 )
 
@@ -748,7 +748,7 @@ func cmdAnalyze(args []string) int {
 func expandCSVFlags(raw []string) []string {
 	var out []string
 	for _, entry := range raw {
-		for _, part := range strings.Split(entry, ",") {
+		for part := range strings.SplitSeq(entry, ",") {
 			part = strings.TrimSpace(part)
 			if part != "" {
 				out = append(out, part)
@@ -1194,7 +1194,7 @@ func releasable(proj *config.Project) error {
 	if err != nil {
 		return err
 	}
-	for _, tag := range strings.Fields(tags) {
+	for tag := range strings.FieldsSeq(tags) {
 		if strings.HasSuffix(tag, "v"+proj.Version) {
 			return nil
 		}

@@ -1,7 +1,7 @@
 [workspace]
 name = "vev"
 group = "no.beint.vev"
-version = "7.0.2"
+version = "7.0.3"
 kotlin = "2.5.20-Beta1"
 modules = ["benchmarks", "cluster", "compiler", "reai-verification", "runtime", "verification"]
 

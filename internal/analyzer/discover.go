@@ -242,6 +242,9 @@ func readClassListFile(path string, out map[string]bool) {
 			out[line] = true
 		}
 	}
+	if err := sc.Err(); err != nil {
+		return
+	}
 }
 
 func sortedKeys(m map[string]bool) []string {

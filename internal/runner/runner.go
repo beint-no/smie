@@ -211,7 +211,7 @@ func (s *suiteRun) module(tm testModule, res *ModuleTestResult) error {
 	if err != nil {
 		return err
 	}
-	inputs := ""
+	var inputs strings.Builder
 	var testInputFiles, testInputDirs []string
 	for _, in := range tm.TestInputs {
 		path := s.proj.Path(tm.Module, in)
@@ -230,12 +230,12 @@ func (s *suiteRun) module(tm testModule, res *ModuleTestResult) error {
 		if err != nil {
 			return err
 		}
-		inputs += in + "=" + sum + "\n"
+		inputs.WriteString(in + "=" + sum + "\n")
 	}
 	key, err := s.hashes.ComputeKeyFast(map[string]string{
 		"step":         "test",
 		"runs":         string(runs),
-		"inputs":       inputs,
+		"inputs":       inputs.String(),
 		"module":       tm.ID,
 		"projects":     projectKey,
 		"maven":        mavenKey,

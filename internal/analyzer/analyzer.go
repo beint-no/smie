@@ -366,8 +366,8 @@ func buildSourceIndex(ws *WorkspaceTarget) *sourceIndex {
 
 func (idx *sourceIndex) resolve(moduleID, internalClassName, sourceFile string) (relPath, absPath string) {
 	pkg := ""
-	if slash := strings.LastIndexByte(internalClassName, '/'); slash >= 0 {
-		pkg = internalClassName[:slash]
+	if before, _, ok := strings.CutLast(internalClassName, "/"); ok {
+		pkg = before
 	}
 	if sourceFile != "" {
 		pkgFile := sourceFile

@@ -76,9 +76,7 @@ func runConventionsCheck(
 
 	// 1. Bytecode rules in warm SmieWorker (parallel JDK 27 ClassFile API)
 	if len(jars) > 0 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			resp, err := pool.VerifyBytecodeConventions(jars, requireAuth)
 			if err != nil {
 				addViolation("bytecode check error: " + err.Error())
@@ -87,7 +85,7 @@ func runConventionsCheck(
 			if !resp.OK && resp.Error != "" {
 				addViolation(resp.Error)
 			}
-		}()
+		})
 	}
 
 	// 2. Module dependency hygiene (:web-context allowed only in web layer)
@@ -168,10 +166,10 @@ func runConventionsCheck(
 					}
 				}
 				stripped := codeOnly.String()
-				for _, loc := range reSLF4JInterp.FindAllStringIndex(stripped, -1) {
+				for loc := range reSLF4JInterp.AllStringIndex(stripped) {
 					addViolation(fmt.Sprintf("[no-slf4j-interpolation] %s:%d: use {} placeholders instead of $ interpolation", rel, lineAt(stripped, loc[0])))
 				}
-				for _, loc := range rePlainValueProp.FindAllStringIndex(stripped, -1) {
+				for loc := range rePlainValueProp.AllStringIndex(stripped) {
 					lineNum := lineAt(stripped, loc[0])
 					if lineNum-1 < len(lines) && !strings.Contains(lines[lineNum-1], "@param:Value") {
 						addViolation(fmt.Sprintf("[no-plain-value-property] %s:%d: annotate constructor-property with @param:Value", rel, lineNum))

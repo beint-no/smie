@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -366,13 +367,7 @@ func addVisit(seen map[string][][]string, ga string, exclude []string) bool {
 
 func isSubset(sub, of []string) bool {
 	for _, s := range sub {
-		found := false
-		for _, o := range of {
-			if s == o {
-				found = true
-				break
-			}
-		}
+		found := slices.Contains(of, s)
 		if !found {
 			return false
 		}
