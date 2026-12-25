@@ -139,16 +139,18 @@ Vev call graph / unused queries / unused tables; Pgway migrations & schema lint;
 
 ## Speed
 
-216 modules / 580k lines of Kotlin on an 18-core Mac (seconds):
+218 modules / 580k lines of Kotlin on an 18-core Mac (seconds):
 
 | Scenario | Time (s) |
 |---|---:|
 | Nothing changed | 0.1 |
 | `check` (no changes) | 0.2 |
-| App start after function edit | 0.3–3.1 |
-| New worktree of cached commit | 0.9 |
-| Deploy package after editing largest module | 12 |
-| Clean build (no cache) | 41 |
+| App rebuilt after a function edit | 0.5–1 |
+| The same, first edit in a large module | 6–19 |
+| New worktree of cached commit | 0.8 |
+| Deploy package after editing largest module | 15 |
+| Clean build (no cache) | 44 |
+| The same, compiler not running yet | 62 |
 
 ## Developing & releasing
 
