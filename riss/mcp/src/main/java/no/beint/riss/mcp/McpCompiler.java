@@ -2,6 +2,8 @@ package no.beint.riss.mcp;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -132,7 +134,7 @@ public final class McpCompiler {
                     boolean file = "binary".equals(item.get("format"));
                     var encoding = Json.objectOrEmpty(Json.objectOrEmpty(media.get("encoding")).get(property.getKey()));
                     String partType = String.valueOf(encoding.getOrDefault("contentType",
-                            file ? "application/octet-stream" : item.containsKey("properties") || item.containsKey("additionalProperties") ? "application/json" : "text/plain; charset=utf-8"));
+                            file ? "application/octet-stream" : isObjectSchema(document, item, Collections.newSetFromMap(new IdentityHashMap<>())) ? "application/json" : "text/plain; charset=utf-8"));
                     bodyParts.put(property.getKey(), Json.map("file", file, "array", array, "contentType", partType));
                     if (file) {
                         Object converted = Json.map("type", "object", "properties", Json.map("filename", Json.map("type", "string", "minLength", 1),
@@ -318,6 +320,23 @@ public final class McpCompiler {
     private static String jsonMediaType(Map<String, Object> content) {
         if (content.containsKey("application/json")) return "application/json";
         return content.keySet().stream().filter(it -> it.startsWith("application/") && it.endsWith("+json")).sorted().findFirst().orElse(null);
+    }
+
+    private static boolean isObjectSchema(Map<String, Object> document, Object raw, Set<Map<String, Object>> visited) {
+        if (!(raw instanceof Map<?, ?>)) return false;
+        var schema = resolve(document, raw);
+        if (!visited.add(schema)) return false;
+        if (schema.containsKey("properties") || schema.containsKey("additionalProperties")) return true;
+        var type = schema.get("type");
+        if ("object".equals(type) || type instanceof List<?> types && types.contains("object")) return true;
+        for (var combinator : List.of("anyOf", "oneOf", "allOf")) {
+            if (schema.get(combinator) instanceof List<?> variants) {
+                for (var variant : variants) {
+                    if (isObjectSchema(document, variant, visited)) return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static Map<String, Object> resolve(Map<String, Object> document, Object value) {
