@@ -25,14 +25,29 @@ public record TrustedUrl(String value) {
         }
         if (startsIgnoreCase(value, "javascript:")
                 || startsIgnoreCase(value, "vbscript:")
-                || startsIgnoreCase(value, "data:text/html")
-                || startsIgnoreCase(value, "data:image/svg+xml")
-                || startsIgnoreCase(value, "data:application/xhtml+xml")) {
+                || isScriptCapableDataUrl(value)) {
             throw new IllegalArgumentException("TrustedUrl rejects script-capable schemes");
         }
     }
 
+    private static boolean isScriptCapableDataUrl(String value) {
+        if (!startsIgnoreCase(value, "data:")) {
+            return false;
+        }
+        var index = "data:".length();
+        while (index < value.length() && Character.isWhitespace(value.charAt(index))) {
+            index++;
+        }
+        return startsIgnoreCase(value, index, "text/html")
+                || startsIgnoreCase(value, index, "image/svg+xml")
+                || startsIgnoreCase(value, index, "application/xhtml+xml");
+    }
+
     private static boolean startsIgnoreCase(String value, String prefix) {
-        return value.regionMatches(true, 0, prefix, 0, prefix.length());
+        return startsIgnoreCase(value, 0, prefix);
+    }
+
+    private static boolean startsIgnoreCase(String value, int offset, String prefix) {
+        return value.regionMatches(true, offset, prefix, 0, prefix.length());
     }
 }
