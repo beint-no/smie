@@ -1310,7 +1310,7 @@ final class BuildChecks {
             if (ch == '<' && src.startsWith("<!--", index)) {
                 var e = src.indexOf("-->", index + 4); index = e < 0 ? src.length() : e + 3; continue;
             }
-            if (ch == '/' && src.startsWith("//", index)) {
+            if (ch == '/' && src.startsWith("//", index) && (index == 0 || src.charAt(index - 1) != ':')) {
                 var e = src.indexOf('\n', index + 2); index = e < 0 ? src.length() : e + 1; continue;
             }
             if (ch == '/' && src.startsWith("/*", index)) {

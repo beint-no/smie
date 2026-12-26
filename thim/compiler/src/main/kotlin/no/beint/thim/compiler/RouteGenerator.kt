@@ -89,7 +89,9 @@ internal class RouteGenerator(private val catalog: RouteCatalog) {
     private fun StringBuilder.appendFunction(name: String, route: Route) {
         val names = parameterNames(route)
         val builder = names.builder
-        val parameters = route.pathParameters.map { "${identifier(names.path.getValue(it.name))}: ${it.type}" } +
+        val parameters = route.pathParameters.mapIndexed { index, parameter ->
+            "${identifier(names.path[index])}: ${parameter.type}"
+        } +
             route.queryParameters.map { "${identifier(names.query.getValue(it.name))}: ${it.type}? = null" } +
             "${names.additionalQuery}: kotlin.collections.Map<kotlin.String, kotlin.Any?> = emptyMap()"
         appendLine("    public fun ${identifier(name)}(")
@@ -99,15 +101,19 @@ internal class RouteGenerator(private val catalog: RouteCatalog) {
         if (route.segments.isEmpty()) {
             appendLine("        $builder.append('/')")
         } else {
+            var pathIndex = 0
             route.segments.forEach { segment ->
                 when (segment) {
                     is RouteSegment.Literal -> appendLine("        $builder.append(\"/${escape(segment.value)}\")")
-                    is RouteSegment.Variable -> appendLine(
-                        "        $builder.append('/').append(UrlEncoding.pathSegment(${identifier(names.path.getValue(segment.name))}))",
-                    )
+                    is RouteSegment.Variable -> {
+                        val parameterName = identifier(names.path[pathIndex++])
+                        appendLine(
+                            "        $builder.append('/').append(UrlEncoding.pathSegment($parameterName))",
+                        )
+                    }
                     is RouteSegment.TailWildcard -> {
-                        val name = identifier(names.path.getValue(segment.name ?: "tail"))
-                        appendLine("        $name.forEach { $builder.append('/').append(UrlEncoding.pathSegment(it)) }")
+                        val parameterName = identifier(names.path[pathIndex++])
+                        appendLine("        $parameterName.forEach { $builder.append('/').append(UrlEncoding.pathSegment(it)) }")
                     }
                 }
             }
@@ -138,7 +144,7 @@ internal class RouteGenerator(private val catalog: RouteCatalog) {
             val base = kotlinName(wireName)
             return generateSequence(base) { candidate -> "${candidate}_" }.first(used::add)
         }
-        val path = route.pathParameters.associate { it.name to unique(it.name) }
+        val path = route.pathParameters.map { unique(it.name) }
         val query = route.queryParameters.associate { it.name to unique(it.name) }
         return ParameterNames(path, query, unique("additionalQueryParameters"), unique("url"))
     }
@@ -158,7 +164,7 @@ internal class RouteGenerator(private val catalog: RouteCatalog) {
         .replace("$", "\\$")
 
     private data class ParameterNames(
-        val path: Map<String, String>,
+        val path: List<String>,
         val query: Map<String, String>,
         val additionalQuery: String,
         val builder: String,

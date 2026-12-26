@@ -12,12 +12,8 @@ internal class MessageGenerator(private val catalog: MessageCatalog) {
     fun generate(packageName: String, className: String): String {
         val definitions = catalog.definitions().toSortedMap()
         val groups = definitions.entries.groupBy { it.key.substringBefore('.') }.toSortedMap()
-        val groupNames = uniqueNames(groups.keys, setOf(className), ::className)
-        val methodNames = groups.mapValues { (_, entries) ->
-            uniqueNames(entries.map { it.key }) { key ->
-                methodName(key.substringAfter('.', missingDelimiterValue = key))
-            }
-        }
+        val groupNames = groupNames(groups.keys, className)
+        val methodNames = groups.mapValues { (_, entries) -> methodNames(entries) }
 
         return buildString {
             appendLine("package $packageName;")
@@ -63,10 +59,8 @@ internal class MessageGenerator(private val catalog: MessageCatalog) {
     ): String {
         val definitions = catalog.definitions().toSortedMap()
         val groups = definitions.entries.groupBy { it.key.substringBefore('.') }.toSortedMap()
-        val groupNames = uniqueNames(groups.keys, setOf(className), ::className)
-        val methodNames = groups.mapValues { (_, entries) ->
-            uniqueNames(entries.map { it.key }) { key -> methodName(key.substringAfter('.', missingDelimiterValue = key)) }
-        }
+        val groupNames = groupNames(groups.keys, className)
+        val methodNames = groups.mapValues { (_, entries) -> methodNames(entries) }
         val outerClass = "$packageName.$className".replace('.', '/')
 
         return buildString {
@@ -268,6 +262,24 @@ internal class MessageGenerator(private val catalog: MessageCatalog) {
         MessageArgumentKind.NUMBER -> "long"
     }
 
+    private fun groupNames(namespaces: Collection<String>, className: String): Map<String, String> =
+        uniqueNames(namespaces, setOf(className, "String", "IllegalArgumentException"), ::className)
+
+    private fun methodNames(entries: List<Map.Entry<String, MessageDefinition>>): Map<String, String> {
+        val used = mutableSetOf<String>()
+        return entries.sortedBy { it.key }.associate { (key, definition) ->
+            val base = methodName(key.substringAfter('.', missingDelimiterValue = key))
+            val initial = if (collidesWithObjectMethod(base, definition)) "${base}_" else base
+            key to generateSequence(initial) { "${it}_" }.first(used::add)
+        }
+    }
+
+    private fun collidesWithObjectMethod(name: String, definition: MessageDefinition): Boolean = when (definition.arguments.size) {
+        0 -> name in ZERO_ARG_OBJECT_METHODS
+        1 -> name == "wait" && definition.arguments.values.single() == MessageArgumentKind.NUMBER
+        else -> false
+    }
+
     private fun uniqueNames(
         values: Collection<String>,
         reserved: Set<String> = emptySet(),
@@ -325,4 +337,17 @@ internal class MessageGenerator(private val catalog: MessageCatalog) {
 
     private fun encoded(value: String): String = Base64.getUrlEncoder().withoutPadding()
         .encodeToString(value.toByteArray(StandardCharsets.UTF_8))
+
+    private companion object {
+        val ZERO_ARG_OBJECT_METHODS = setOf(
+            "clone",
+            "finalize",
+            "getClass",
+            "hashCode",
+            "notify",
+            "notifyAll",
+            "toString",
+            "wait",
+        )
+    }
 }

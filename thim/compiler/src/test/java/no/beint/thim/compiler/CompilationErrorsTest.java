@@ -98,6 +98,24 @@ class CompilationErrorsTest {
         assertFalse(errors.contains("did you mean 'secret'"), errors);
     }
 
+    @Test void valuelessThDirectivesFailWithSourceLocation() throws Exception {
+        var cases = List.of(
+            "<div th:if>Secret</div>",
+            "<p th:text>Placeholder</p>",
+            "<button th:disabled>Save</button>",
+            "<div th:class>Box</div>",
+            "<select th:field></select>"
+        );
+        for (int i = 0; i < cases.size(); i++) {
+            var project = directory.resolve("valueless-" + i);
+            write(project.resolve("src/main/java/sample/HomePage.java"), "package sample; public record HomePage(String title) {}\n");
+            write(project.resolve("src/main/resources/templates/home.html"), cases.get(i) + "\n");
+            var errors = compile(project);
+            assertTrue(errors.contains("home.html:1:") && errors.contains("THIM-ATTRIBUTE-EXPRESSION"),
+                    "case " + cases.get(i) + ": " + errors);
+        }
+    }
+
     private Path fixture(String name, String definition, String call) throws Exception {
         var project = directory.resolve(name);
         write(project.resolve("src/main/java/sample/HomePage.java"), "package sample; public record HomePage(ButtonProps button, @org.jetbrains.annotations.Nullable ButtonProps nullableButton, String title, Kind kind, @org.jetbrains.annotations.Nullable Kind nullableKind) {}\n");

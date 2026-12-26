@@ -207,4 +207,111 @@ class FragmentExpanderTest {
         val exprSpan = expander.expand("exprCall", templates.getValue("exprCall")).filterIsInstance<ElementNode>().single()
         assertEquals("${'$'}{dollar${'$'}1\\path.label}", exprSpan.attributes["th:text"])
     }
+
+    @Test
+    fun `th each shadows fragment parameters on elements and component calls`() {
+        val templates = mapOf(
+            "row" to TemplateParser(
+                "row",
+                """<article th:component="ui:row" th:props="sample.Row"><th:block th:slot="default"/></article>""",
+            ).parse(),
+            "tree" to TemplateParser(
+                "tree",
+                """
+                <ul th:fragment="tree(item)">
+                    <li th:each="item : ${'$'}{item.children}" th:if="${'$'}{item.visible}" th:text="${'$'}{item.title}">
+                        <span th:text="${'$'}{item.subtitle}"></span>
+                    </li>
+                    <ui:row th:each="item : ${'$'}{item.children}" th:if="${'$'}{item.visible}" th:props="${'$'}{item}">
+                        <em th:text="${'$'}{item.title}"></em>
+                    </ui:row>
+                </ul>
+                """.trimIndent(),
+            ).parse(),
+            "page" to TemplateParser(
+                "page",
+                """<div th:replace="~{tree :: tree(${'$'}{root})}"></div>""",
+            ).parse(),
+        )
+
+        val ul = FragmentExpander(templates)
+            .expand("page", templates.getValue("page"))
+            .filterIsInstance<ElementNode>()
+            .single()
+        val elements = ul.children.filterIsInstance<ElementNode>()
+        val li = elements[0]
+        assertEquals("item : ${'$'}{root.children}", li.attributes["th:each"])
+        assertEquals("${'$'}{item.visible}", li.attributes["th:if"])
+        assertEquals("${'$'}{item.title}", li.attributes["th:text"])
+        val span = li.children.filterIsInstance<ElementNode>().single()
+        assertEquals("${'$'}{item.subtitle}", span.attributes["th:text"])
+
+        val componentBlock = elements[1]
+        assertEquals("item : ${'$'}{root.children}", componentBlock.attributes["th:each"])
+        assertEquals("${'$'}{item.visible}", componentBlock.attributes["th:if"])
+        assertEquals("${'$'}{item}", componentBlock.component?.expression)
+        val em = componentBlock.elements().first { it.name == "em" }
+        assertEquals("${'$'}{item.title}", em.attributes["th:text"])
+    }
+
+    @Test
+    fun `fragment substitutions are simultaneous and do not re-substitute across bindings`() {
+        val templates = mapOf(
+            "pair" to TemplateParser(
+                "pair",
+                """
+                <div th:fragment="pair(primary, secondary)">
+                    <span th:text="${'$'}{primary.label}"></span>
+                    <em th:text="${'$'}{secondary.label}"></em>
+                    <a th:href="@{/items(p=${'$'}{primary}, s=${'$'}{secondary})}"></a>
+                </div>
+                """.trimIndent(),
+            ).parse(),
+            "chained" to TemplateParser(
+                "chained",
+                """<div th:replace="~{pair :: pair(${'$'}{secondary}, ${'$'}{fallback})}"></div>""",
+            ).parse(),
+            "swapped" to TemplateParser(
+                "swapped",
+                """<div th:replace="~{pair :: pair(${'$'}{secondary}, ${'$'}{primary})}"></div>""",
+            ).parse(),
+            "link" to TemplateParser(
+                "link",
+                """<a th:fragment="link(sort)" th:href="@{/orders(sort=${'$'}{sort})}"></a>""",
+            ).parse(),
+            "literalUrlArg" to TemplateParser(
+                "literalUrlArg",
+                """<div th:replace="~{link :: link('createdAt,desc')}"></div>""",
+            ).parse(),
+        )
+
+        val expander = FragmentExpander(templates)
+        val chained = expander.expand("chained", templates.getValue("chained")).filterIsInstance<ElementNode>().single()
+        val chainedChildren = chained.children.filterIsInstance<ElementNode>()
+        assertEquals("${'$'}{secondary.label}", chainedChildren[0].attributes["th:text"])
+        assertEquals("${'$'}{fallback.label}", chainedChildren[1].attributes["th:text"])
+        assertEquals("@{/items(p=${'$'}{secondary}, s=${'$'}{fallback})}", chainedChildren[2].attributes["th:href"])
+
+        val swapped = expander.expand("swapped", templates.getValue("swapped")).filterIsInstance<ElementNode>().single()
+        val swappedChildren = swapped.children.filterIsInstance<ElementNode>()
+        assertEquals("${'$'}{secondary.label}", swappedChildren[0].attributes["th:text"])
+        assertEquals("${'$'}{primary.label}", swappedChildren[1].attributes["th:text"])
+        assertEquals("@{/items(p=${'$'}{secondary}, s=${'$'}{primary})}", swappedChildren[2].attributes["th:href"])
+
+        val literalLink = expander.expand("literalUrlArg", templates.getValue("literalUrlArg")).filterIsInstance<ElementNode>().single()
+        assertEquals("@{/orders(sort='createdAt,desc')}", literalLink.attributes["th:href"])
+    }
+
+    @Test
+    fun `valueless th fragment fails compilation`() {
+        val templates = mapOf(
+            "bad" to TemplateParser("bad", """<div th:fragment>Hi</div>""").parse(),
+        )
+
+        val failure = assertFailsWith<ThimDiagnostic> {
+            FragmentExpander(templates)
+        }
+        assertEquals("THIM-FRAGMENT-SYNTAX", failure.code)
+        assertEquals(SourceLocation("bad", 1, 6), failure.location)
+    }
 }

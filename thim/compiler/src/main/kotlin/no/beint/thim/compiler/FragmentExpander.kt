@@ -8,7 +8,12 @@ internal class FragmentExpander(
     private val fragments = templates.mapValues { (template, nodes) ->
         val defined = linkedMapOf<String, Fragment>()
         nodes.asSequence().flatMap(Node::elements).forEach { element ->
-            element.attributes["th:fragment"]?.let { declaration ->
+            if ("th:fragment" in element.attributes) {
+                val declaration = element.attributes["th:fragment"] ?: diagnostic(
+                    "THIM-FRAGMENT-SYNTAX",
+                    element.attributeLocations["th:fragment"] ?: element.location,
+                    "th:fragment requires a value",
+                )
                 val (name, parameters) = parseCall(declaration, "$template th:fragment")
                 require(defined.put(name, Fragment(template, parameters, element)) == null) {
                     "${element.location} THIM-FRAGMENT-DUPLICATE fragment '$name' is already defined"
@@ -75,12 +80,13 @@ internal class FragmentExpander(
             return
         }
         if (':' in node.name && !node.name.startsWith("th:")) {
-            val attributes = expandAttributes(node, bindings)
+            val innerBindings = shadowLoopVariable(node, bindings)
+            val attributes = expandAttributes(node, bindings, innerBindings)
             out += components.expand(
                 node.copy(attributes = attributes), stack,
                 expandCaller = { content ->
                     val expanded = ArrayList<Node>(content.size)
-                    for (child in content) expandInto(child, template, bindings, stack, expanded)
+                    for (child in content) expandInto(child, template, innerBindings, stack, expanded)
                     expanded
                 },
                 expandDefinition = { origin, content, nested ->
@@ -103,15 +109,11 @@ internal class FragmentExpander(
             }
             val control = LinkedHashMap<String, String?>()
             val controlLocations = linkedMapOf<String, SourceLocation>()
-            var innerBindings = bindings
+            val innerBindings = shadowLoopVariable(node, bindings)
             if ("th:each" in node.attributes) {
                 val each = node.attributes["th:each"]
                 control["th:each"] = each?.let { substitute(it, bindings) }
                 node.attributeLocations["th:each"]?.let { controlLocations["th:each"] = it }
-                val loopVariable = each?.substringBefore(':', "")?.trim().orEmpty()
-                if (loopVariable.isNotEmpty() && loopVariable in innerBindings) {
-                    innerBindings = innerBindings - loopVariable
-                }
             }
             for (directive in replaceControlDirectives) {
                 if (directive in node.attributes) {
@@ -129,16 +131,28 @@ internal class FragmentExpander(
             }
             return
         }
-        val attributes = expandAttributes(node, bindings)
+        val innerBindings = shadowLoopVariable(node, bindings)
+        val attributes = expandAttributes(node, bindings, innerBindings)
         val children = ArrayList<Node>(node.children.size)
-        for (child in node.children) expandInto(child, template, bindings, stack, children)
+        for (child in node.children) expandInto(child, template, innerBindings, stack, children)
         out += node.copy(attributes = attributes, children = children)
     }
 
-    private fun expandAttributes(node: ElementNode, bindings: Map<String, Binding>): LinkedHashMap<String, String?> {
-        if (bindings.isEmpty() || node.attributes.isEmpty()) return LinkedHashMap(node.attributes)
-        return node.attributes.mapValuesTo(LinkedHashMap(node.attributes.size * 2)) { (_, value) ->
-            value?.let { substitute(it, bindings) }
+    private fun shadowLoopVariable(node: ElementNode, bindings: Map<String, Binding>): Map<String, Binding> {
+        if (bindings.isEmpty()) return bindings
+        val loopVariable = node.attributes["th:each"]?.substringBefore(':', "")?.trim().orEmpty()
+        return if (loopVariable.isNotEmpty() && loopVariable in bindings) bindings - loopVariable else bindings
+    }
+
+    private fun expandAttributes(
+        node: ElementNode,
+        outerBindings: Map<String, Binding>,
+        innerBindings: Map<String, Binding>,
+    ): LinkedHashMap<String, String?> {
+        if (outerBindings.isEmpty() || node.attributes.isEmpty()) return LinkedHashMap(node.attributes)
+        return node.attributes.mapValuesTo(LinkedHashMap(node.attributes.size * 2)) { (name, value) ->
+            val scope = if (name == "th:each") outerBindings else innerBindings
+            value?.let { substitute(it, scope) }
         }
     }
 
@@ -240,17 +254,18 @@ internal class FragmentExpander(
     }
 
     private fun substituteExpression(expression: String, bindings: Map<String, Binding>): String {
-        var result = expression
-        bindings.forEach { (name, binding) ->
-            if (binding is ValueBinding && name in result) {
-                val replacement = binding.value
-                    .takeIf { it.startsWith("\${") && it.endsWith('}') }
-                    ?.substring(2, binding.value.length - 1)
-                    ?: binding.value
-                result = identifier(name).replace(result, Regex.escapeReplacement(replacement))
-            }
+        variablePattern.matchEntire(expression)?.let { match ->
+            val binding = bindings[match.groupValues[1]]
+            if (binding is ValueBinding) return binding.value
         }
-        return result
+        return rootIdentifierPattern.replace(expression) { match ->
+            val binding = bindings[match.value] as? ValueBinding ?: return@replace match.value
+            binding.value
+                .takeIf { it.startsWith("\${") && it.endsWith('}') }
+                ?.substring(2, binding.value.length - 1)
+                ?.trim()
+                ?: binding.value
+        }
     }
 
     private fun parseCall(value: String, context: String): Pair<String, List<String>> {
@@ -341,6 +356,7 @@ internal class FragmentExpander(
         val replaceDirectives = setOf("th:replace", "th:if", "th:unless", "th:case", "th:each", "th:fragment")
         val replaceControlDirectives = listOf("th:if", "th:unless", "th:case")
         val identifierPattern = Regex("[A-Za-z_][A-Za-z0-9_-]*")
-        val variablePattern = Regex("\\$\\{([A-Za-z_][A-Za-z0-9_]*)}")
+        val rootIdentifierPattern = Regex("(?<![A-Za-z0-9_.])[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_])")
+        val variablePattern = Regex("\\$\\{\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*}")
     }
 }
