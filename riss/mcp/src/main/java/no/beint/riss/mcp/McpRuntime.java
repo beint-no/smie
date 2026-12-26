@@ -187,7 +187,9 @@ public final class McpRuntime {
             normalized = Map.of();
         } else {
             normalized = LinkedHashMap.newLinkedHashMap(headers.size());
-            headers.forEach((key, value) -> normalized.put(key.toLowerCase(Locale.ROOT), value));
+            headers.forEach((key, value) -> {
+                if (value != null) normalized.put(key.toLowerCase(Locale.ROOT), value);
+            });
         }
         var version = normalized.getOrDefault("mcp-protocol-version", String.valueOf(meta.getOrDefault(VERSION_META, "2025-03-26")));
         if (headers != null && meta.containsKey(VERSION_META) && !java.util.Objects.equals(meta.get(VERSION_META), normalized.get("mcp-protocol-version")))
@@ -321,7 +323,11 @@ public final class McpRuntime {
         try {
             var body = Json.object(Json.parse(response.rawBody()));
             for (var field : ERROR_FIELDS) {
-                if (body.get(field) instanceof String value && !value.isBlank()) return value.substring(0, Math.min(value.length(), 2048));
+                if (body.get(field) instanceof String value && !value.isBlank()) {
+                    int end = Math.min(value.length(), 2048);
+                    if (end < value.length() && Character.isHighSurrogate(value.charAt(end - 1))) end--;
+                    return value.substring(0, end);
+                }
             }
         } catch (IllegalArgumentException ignored) { }
         return null;
@@ -361,7 +367,7 @@ public final class McpRuntime {
 
     private static String decodeHeader(String value) {
         if (value == null) return null;
-        if (value.startsWith("=?base64?") && value.endsWith("?=")) {
+        if (value.length() >= 11 && value.startsWith("=?base64?") && value.endsWith("?=")) {
             try { return new String(Base64.getDecoder().decode(value.substring(9, value.length() - 2)), StandardCharsets.UTF_8); }
             catch (IllegalArgumentException e) { return null; }
         }

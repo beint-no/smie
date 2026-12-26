@@ -47,8 +47,12 @@ public final class McpStdio {
                     continue;
                 }
                 if (!request.containsKey("id")) { write(output, runtime.handleParsed(request).forVersion(version(request))); continue; }
-                if (!slots.tryAcquire()) { write(output, McpRuntime.error(200, request.get("id"), -32000, "Server is busy; retry later")); continue; }
-                var key = key(request.get("id"));
+                Object id = request.get("id");
+                if (!slots.tryAcquire()) {
+                    write(output, McpRuntime.error(200, id instanceof String || id instanceof Number ? id : null, -32000, "Server is busy; retry later").forVersion(version(request)));
+                    continue;
+                }
+                var key = key(id);
                 var task = new FutureTask<Void>(() -> {
                     try {
                         var reply = runtime.handleParsed(request).forVersion(version(request));
@@ -59,7 +63,7 @@ public final class McpStdio {
                 });
                 if (calls.putIfAbsent(key, task) != null) {
                     slots.release();
-                    write(output, McpRuntime.error(200, null, -32600, "Duplicate in-flight request id"));
+                    write(output, McpRuntime.error(200, null, -32600, "Duplicate in-flight request id").forVersion(version(request)));
                 } else workers.execute(() -> {
                     try { task.run(); }
                     finally { calls.remove(key, task); slots.release(); }

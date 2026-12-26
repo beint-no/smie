@@ -487,6 +487,18 @@ public final class McpTest {
         var invalidCall = validation.handle(rpc("tools/call", Json.map("name", "getItem", "arguments", Json.map("path", Json.map("id", "1")))), null);
         check(new String(invalidCall.body(), StandardCharsets.UTF_8).contains("Customer is archived"));
         check(!new String(invalidCall.body(), StandardCharsets.UTF_8).contains("private stack"));
+        equal(code(runtime.handle(rpc("tools/call", modern(Json.map("name", "getItem", "arguments", Json.map("path", Json.map("id", "1"))))),
+                modernHeaders("tools/call", "=?base64?="))), -32020);
+        equal(runtime.handle(rpc("tools/call", modern(Json.map("name", "getItem", "arguments", Json.map("path", Json.map("id", "1"))))),
+                modernHeaders("tools/call", "=?base64?Z2V0SXRlbQ==?=")).status(), 200);
+        var nullHeader = new java.util.HashMap<String, String>();
+        nullHeader.put("MCP-Protocol-Version", null);
+        equal(runtime.handle(rpc("ping", Map.of()), nullHeader).status(), 200);
+        var longDetail = "a".repeat(2047) + "😀trailing";
+        var surrogateValidation = new McpRuntime(McpCompiler.compile(SPEC).catalog(), _ -> new McpResponse(422, "application/problem+json", Json.bytes(Json.map("detail", longDetail))));
+        var surrogateReply = surrogateValidation.handle(rpc("tools/call", Json.map("name", "getItem", "arguments", Json.map("path", Json.map("id", "1")))), null);
+        equal(result(surrogateReply).get("isError"), true);
+        check(Json.string(Json.object(Json.list(result(surrogateReply).get("content")).getFirst()).get("text")).endsWith("a".repeat(2047)));
     }
 
     private static void multipart() {
@@ -514,6 +526,31 @@ public final class McpTest {
         file.put("filename", "file");
         file.put("base64", "invalid!");
         equal(result(runtime.handle(rpc("tools/call", Json.map("name", "createItem", "arguments", Json.map("body", body))), null)).get("isError"), true);
+
+        var dtoSpec = Json.object(Json.parse(SPEC));
+        var dtoSchema = Json.map("type", "object", "properties", Json.map(
+                "optionalNode", Json.map("anyOf", List.of(Json.map("$ref", "#/schemas/Node"), Json.map("type", "null"))),
+                "sealedNode", Json.map("oneOf", List.of(
+                        Json.map("$ref", "#/schemas/Node"),
+                        Json.map("type", "object", "properties", Json.map("label", Json.map("type", "string")), "required", List.of("label")))),
+                "note", Json.map("type", List.of("string", "null"))),
+                "required", List.of("sealedNode"));
+        Json.object(Json.object(dtoSpec.get("operations")).get("createItem"))
+                .put("body", Json.map("required", true, "content", Json.map("multipart/form-data", Json.map("schema", dtoSchema))));
+        var dtoCaptured = new AtomicReference<McpRequest>();
+        var dtoRuntime = new McpRuntime(McpCompiler.compile(Json.bytes(dtoSpec)).catalog(), request -> {
+            dtoCaptured.set(request);
+            return new McpResponse(201, "application/json", Json.bytes(Json.map("name", "created")));
+        });
+        var dtoBody = Json.map("optionalNode", Json.map("name", "opt"), "sealedNode", Json.map("label", "alt"), "note", "hi");
+        equal(result(dtoRuntime.handle(rpc("tools/call", Json.map("name", "createItem", "arguments", Json.map("body", dtoBody))), null)).get("isError"), false);
+        var dtoText = new String(dtoCaptured.get().body(), StandardCharsets.UTF_8);
+        check(dtoText.contains("name=\"optionalNode\"\r\nContent-Type: application/json\r\n\r\n{\"name\":\"opt\"}"));
+        check(dtoText.contains("name=\"sealedNode\"\r\nContent-Type: application/json\r\n\r\n{\"label\":\"alt\"}"));
+        check(dtoText.contains("name=\"note\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhi"));
+        var nullDtoBody = Json.map("optionalNode", null, "sealedNode", Json.map("name", "ok"));
+        equal(result(dtoRuntime.handle(rpc("tools/call", Json.map("name", "createItem", "arguments", Json.map("body", nullDtoBody))), null)).get("isError"), false);
+        check(!new String(dtoCaptured.get().body(), StandardCharsets.UTF_8).contains("name=\"optionalNode\""));
     }
 
     private static void discoveryMode() {
@@ -584,6 +621,16 @@ public final class McpTest {
                 "arguments", Json.map("path", Json.map("id", "99")))), null));
         equal(directReply.get("isError"), false);
         equal(captured.get().path(), "/api/items/99");
+
+        // Offsets above Integer.MAX_VALUE must not overflow into negative indices or wrap to page 0.
+        for (var hugeOffset : List.of(2147483648L, 4294967296L)) {
+            var hugeReply = result(runtime.handle(rpc("tools/call", Json.map("name", "search_operations",
+                    "arguments", Json.map("query", "item", "offset", hugeOffset))), null));
+            equal(hugeReply.get("isError"), false);
+            var hugeContent = Json.object(hugeReply.get("structuredContent"));
+            equal(Json.list(hugeContent.get("operations")), List.of());
+            equal(hugeContent.get("offset"), java.math.BigDecimal.valueOf(hugeOffset));
+        }
     }
 
     private static void pagingAndConcurrency() throws Exception {
@@ -715,6 +762,36 @@ public final class McpTest {
         equal(((Number) Json.object(Json.object(Json.parse(batchLines[0])).get("error")).get("code")).intValue(), -32700);
         equal(((Number) Json.object(Json.object(Json.parse(batchLines[1])).get("error")).get("code")).intValue(), -32600);
         equal(Json.object(Json.parse(batchLines[2])).get("id"), "ok");
+
+        // Duplicate in-flight request id on 2026-07-28 omits "id" in the error response.
+        var dupStarted = new java.util.concurrent.CountDownLatch(1);
+        var dupCancelled = new java.util.concurrent.CountDownLatch(1);
+        var dupRuntime = new McpRuntime(McpCompiler.compile(SPEC).catalog(), _ -> {
+            dupStarted.countDown();
+            try { new java.util.concurrent.CountDownLatch(1).await(); }
+            catch (InterruptedException e) { dupCancelled.countDown(); throw e; }
+            throw new AssertionError("Expected cancellation");
+        });
+        Map<String, Object> dupError;
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor();
+             var input = new java.io.PipedInputStream(); var client = new java.io.PipedOutputStream(input);
+             var replies = new java.io.PipedInputStream(); var output = new java.io.PipedOutputStream(replies)) {
+            var serving = pool.submit(() -> { McpStdio.serve(dupRuntime, input, output); return null; });
+            var modernCall = Json.bytes(Json.map("jsonrpc", "2.0", "id", "dup", "method", "tools/call",
+                    "params", modern(Json.map("name", "getItem", "arguments", Json.map("path", Json.map("id", "1"))))));
+            client.write(modernCall); client.write('\n'); client.flush();
+            check(dupStarted.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            client.write(modernCall); client.write('\n'); client.flush();
+            var read = pool.submit(() -> new java.io.BufferedReader(new java.io.InputStreamReader(replies, StandardCharsets.UTF_8)).readLine());
+            dupError = Json.object(Json.parse(read.get(3, java.util.concurrent.TimeUnit.SECONDS)));
+            client.write(Json.bytes(Json.map("jsonrpc", "2.0", "method", "notifications/cancelled", "params", Json.map("requestId", "dup"))));
+            client.write('\n'); client.flush();
+            check(dupCancelled.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            client.close();
+            serving.get(3, java.util.concurrent.TimeUnit.SECONDS);
+        }
+        equal(((Number) Json.object(dupError.get("error")).get("code")).intValue(), -32600);
+        check(!dupError.containsKey("id"));
     }
 
     private static byte[] rpc(String method, Map<String, Object> params) { return Json.bytes(Json.map("jsonrpc", "2.0", "id", "test", "method", method, "params", params)); }

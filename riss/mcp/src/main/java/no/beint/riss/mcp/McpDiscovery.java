@@ -1,5 +1,6 @@
 package no.beint.riss.mcp;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -21,6 +22,7 @@ final class McpDiscovery {
     private static final int DEFAULT_LIMIT = 25;
     private static final int MAX_LIMIT = 100;
     private static final int MAX_DESCRIBE = 10;
+    private static final BigDecimal MAX_INT = BigDecimal.valueOf(Integer.MAX_VALUE);
 
     private static final Map<String, Object> SEARCH_SCHEMA = Json.map(
             "type", "object",
@@ -145,7 +147,7 @@ final class McpDiscovery {
         var method = stringArg(arguments, "method");
         var path = stringArg(arguments, "path");
         int limit = intArg(arguments, "limit", DEFAULT_LIMIT);
-        int offset = intArg(arguments, "offset", 0);
+        var rawOffset = decimalArg(arguments, "offset");
 
         if (query.isEmpty() && tag.isEmpty() && method.isEmpty() && path.isEmpty() && scope.isEmpty()) {
             if (!topics.containsKey("all")) {
@@ -192,8 +194,9 @@ final class McpDiscovery {
                 .thenComparing(s -> s.tool.name));
 
         var page = new ArrayList<Map<String, Object>>();
-        int end = (int) Math.min(matches.size(), (long) offset + limit);
-        for (int i = offset; i < end; i++) {
+        int start = rawOffset.compareTo(BigDecimal.valueOf(matches.size())) >= 0 ? matches.size() : rawOffset.intValue();
+        int end = (int) Math.min(matches.size(), (long) start + limit);
+        for (int i = start; i < end; i++) {
             var tool = matches.get(i).tool;
             var item = Json.map("operation", tool.name, "method", tool.method, "path", tool.path);
             if (!tool.title.isEmpty()) item.put("title", tool.title);
@@ -202,7 +205,8 @@ final class McpDiscovery {
             if (tool.guidance.containsKey("effects")) item.put("effects", tool.guidance.get("effects"));
             page.add(item);
         }
-        var result = Json.map("totalMatches", matches.size(), "offset", offset, "limit", limit, "operations", page);
+        Object offsetValue = rawOffset.compareTo(MAX_INT) <= 0 ? rawOffset.intValue() : rawOffset;
+        var result = Json.map("totalMatches", matches.size(), "offset", offsetValue, "limit", limit, "operations", page);
         if (!matches.isEmpty() && tagDescriptions.containsKey(tag)) result.put("topicDescription", tagDescriptions.get(tag));
         return result;
     }
@@ -254,5 +258,10 @@ final class McpDiscovery {
 
     private static int intArg(Map<String, Object> arguments, String key, int fallback) {
         return arguments.get(key) instanceof Number number ? number.intValue() : fallback;
+    }
+
+    private static BigDecimal decimalArg(Map<String, Object> arguments, String key) {
+        if (!(arguments.get(key) instanceof Number number)) return BigDecimal.ZERO;
+        return number instanceof BigDecimal bd ? bd : new BigDecimal(number.toString());
     }
 }
