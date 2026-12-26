@@ -23,7 +23,7 @@ internal class MarkupRules {
             when {
                 handlerAttribute.matches(plain) || plain.startsWith("hx-on:") || plain.startsWith("hx-on-") ->
                     report("THIM-INLINE-HANDLER", location, "$name holds inline script; attach the listener from a script file")
-                plain in urlAttributes && value?.trimStart()?.startsWith("javascript:", ignoreCase = true) == true ->
+                plain in urlAttributes && isJavascriptUrl(name, value) ->
                     report("THIM-INLINE-HANDLER", location, "$name holds a javascript: URL; attach the listener from a script file")
                 plain == "style" && !email && !onlyCustomProperties(value) ->
                     report(
@@ -47,6 +47,16 @@ internal class MarkupRules {
         }
     }
 
+    private fun isJavascriptUrl(name: String, value: String?): Boolean {
+        val raw = value?.trim() ?: return false
+        val candidate = if (name.startsWith("th:") && raw.length >= 2 && raw.first() == '\'' && raw.last() == '\'') {
+            raw.substring(1, raw.length - 1)
+        } else {
+            raw
+        }
+        return candidate.trimStart().startsWith("javascript:", ignoreCase = true)
+    }
+
     private fun onlyCustomProperties(value: String?): Boolean {
         val declarations = value.orEmpty().split(';').map(String::trim).filter(String::isNotEmpty)
         return declarations.isNotEmpty() && declarations.all(customPropertyDeclaration::containsMatchIn)
@@ -57,7 +67,7 @@ internal class MarkupRules {
         if ("src" in attributes || "th:src" in attributes) return false
         val type = attributes["type"]?.trim()?.lowercase().orEmpty()
         if (type !in scriptTypes) return false
-        return "th:text" in attributes || "th:utext" in attributes ||
+        return "th:text" in attributes || "th:utext" in attributes || "th:errors" in attributes ||
             element.children.any { it is RawNode && it.value.isNotBlank() }
     }
 
@@ -69,7 +79,7 @@ internal class MarkupRules {
         const val EMAIL_PREFIX = "email/"
         val handlerAttribute = Regex("on[a-z]+")
         val customPropertyDeclaration = Regex("^--[A-Za-z0-9_-]+\\s*:")
-        val urlAttributes = setOf("href", "action", "formaction", "src")
+        val urlAttributes = setOf("href", "xlink:href", "action", "formaction", "src")
         val scriptTypes = setOf("", "module", "text/javascript", "application/javascript")
     }
 }

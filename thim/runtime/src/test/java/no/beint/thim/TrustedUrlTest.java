@@ -37,5 +37,11 @@ class TrustedUrlTest {
         assertThrows(IllegalArgumentException.class, () -> new TrustedUrl("DATA:Application/XHTML+XML,<html/>"));
         assertThrows(IllegalArgumentException.class, () -> new TrustedUrl(" /orders/1"));
         assertThrows(IllegalArgumentException.class, () -> new TrustedUrl("/orders/1 "));
+        assertThrows(IllegalArgumentException.class, () -> new TrustedUrl("data: text/html,<h1>x</h1>"));
+        assertThrows(IllegalArgumentException.class, () -> new TrustedUrl("data:   image/svg+xml,<svg/>"));
+        assertThrows(IllegalArgumentException.class, () -> new TrustedUrl("data: application/xhtml+xml,<html/>"));
+        assertThrows(IllegalArgumentException.class, () -> new TrustedUrl("DATA: text/html;base64,PHgxPng8L2gxPg=="));
+        assertEquals("data:image/png;base64,AA==", new TrustedUrl("data:image/png;base64,AA==").value());
+        assertEquals("data:,hello", new TrustedUrl("data:,hello").value());
     }
 }

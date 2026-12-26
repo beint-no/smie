@@ -315,7 +315,7 @@ internal class RendererGenerator(
             "<${element.name}> cannot combine th:text and th:utext"
         }
         requireDiagnostic(
-            element.name !in rawTextElements || !(attributes.containsKey("th:text") || attributes.containsKey("th:utext")),
+            element.name !in rawTextElements || !(attributes.containsKey("th:text") || attributes.containsKey("th:utext") || attributes.containsKey("th:errors")),
             "THIM-CONTEXT-UNSUPPORTED",
             element.location,
         ) {
@@ -591,6 +591,9 @@ internal class RendererGenerator(
         }
         requireDiagnostic(htmlName != "style", "THIM-CONTEXT-UNSUPPORTED", attributeLocation) {
             "th:style is a CSS context; dynamic output is not supported, use a static style attribute or conditional classes"
+        }
+        requireDiagnostic(htmlName != "srcdoc", "THIM-CONTEXT-UNSUPPORTED", attributeLocation) {
+            "th:srcdoc is an HTML document context; dynamic output is not supported"
         }
         if (htmlName in booleanAttributes) {
             expression.trim().toBooleanStrictOrNull()?.let { literal ->
@@ -1702,7 +1705,7 @@ internal class RendererGenerator(
             "th:case",
         )
         val switchConflicts = listOf("th:text", "th:utext", "th:errors", "th:field")
-        val urlAttributes = setOf("action", "cite", "data", "formaction", "href", "poster", "src", "srcset")
+        val urlAttributes = setOf("action", "cite", "data", "formaction", "href", "poster", "src", "srcset", "xlink:href")
         val htmxMethodAttributes = mapOf(
             "hx-get" to "GET",
             "hx-post" to "POST",

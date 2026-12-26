@@ -187,7 +187,7 @@ class ValidationSupportTest {
 
         var error = assertThrows(IllegalStateException.class, () -> new RissValidator(List.of(incomplete)));
         assertTrue(error.getMessage().contains(BaseBean.class.getName()));
-        assertTrue(error.getMessage().contains("no.beint.riss.validation"));
+        assertTrue(error.getMessage().contains("[riss]"));
     }
 
     static class BaseBean {

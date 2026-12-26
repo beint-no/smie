@@ -42,7 +42,7 @@ public final class RissValidator {
             if (!missing.isEmpty()) {
                 throw new IllegalStateException(
                     "Missing Riss validator for " + String.join(", ", missing)
-                        + " — apply the 'no.beint.riss.validation' plugin to the module(s) defining them"
+                        + " — enable [riss] in smie.toml for the module(s) defining them"
                 );
             }
         }

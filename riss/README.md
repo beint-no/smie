@@ -75,7 +75,7 @@ lint_baseline = "api-lint-baseline.txt"
 
 The baseline lists accepted violations, one key per line; text after ` #` is a comment. A key that no longer
 violates a rule also fails the build, so the baseline only shrinks. A failing build writes the keys of the new
-violations to `build/riss/lint-violations.txt`.
+violations to `.smie/riss/<module>/lint-violations.txt`.
 
 ## Modules
 
