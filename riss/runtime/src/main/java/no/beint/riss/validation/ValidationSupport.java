@@ -237,8 +237,8 @@ public final class ValidationSupport {
         if (value instanceof Byte b) return Byte.compare(b, (byte) 0);
         if (value instanceof BigDecimal bd) return bd.signum();
         if (value instanceof BigInteger bi) return bi.signum();
-        if (value instanceof Double d) return Double.isNaN(d) ? Integer.MIN_VALUE : Double.compare(d, 0.0);
-        if (value instanceof Float f) return Float.isNaN(f) ? Integer.MIN_VALUE : Float.compare(f, 0.0f);
+        if (value instanceof Double d) return Double.isNaN(d) ? Integer.MIN_VALUE : (d == 0.0 ? 0 : (d > 0.0 ? 1 : -1));
+        if (value instanceof Float f) return Float.isNaN(f) ? Integer.MIN_VALUE : (f == 0.0f ? 0 : (f > 0.0f ? 1 : -1));
         var bd = toBigDecimal(value);
         return bd == null ? Integer.MIN_VALUE : bd.signum();
     }
@@ -250,6 +250,12 @@ public final class ValidationSupport {
         var bd = toBigDecimal(value);
         if (bd == null) {
             return false;
+        }
+        if (value instanceof Double || value instanceof Float) {
+            bd = bd.stripTrailingZeros();
+            if (bd.signum() == 0) {
+                return maxInteger >= 0 && maxFraction >= 0;
+            }
         }
         long integerPartLength = (long) bd.precision() - bd.scale();
         int fractionPartLength = Math.max(bd.scale(), 0);
@@ -294,7 +300,7 @@ public final class ValidationSupport {
         if (value instanceof Short s) return BigDecimal.valueOf(s);
         if (value instanceof Byte b) return BigDecimal.valueOf(b);
         if (value instanceof Double d) return Double.isFinite(d) ? BigDecimal.valueOf(d) : null;
-        if (value instanceof Float f) return Float.isFinite(f) ? BigDecimal.valueOf(f.doubleValue()) : null;
+        if (value instanceof Float f) return Float.isFinite(f) ? new BigDecimal(Float.toString(f)) : null;
         if (value instanceof CharSequence cs) {
             try {
                 return new BigDecimal(cs.toString().trim());

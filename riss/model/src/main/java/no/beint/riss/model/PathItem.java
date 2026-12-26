@@ -3,6 +3,7 @@ package no.beint.riss.model;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 
 public final class PathItem {
@@ -29,5 +30,15 @@ public final class PathItem {
         var copy = new LinkedHashMap<>(operations);
         copy.put(method.toLowerCase(Locale.ROOT), operation);
         return new PathItem(copy);
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        return this == o || (o instanceof PathItem other && Objects.equals(operations, other.operations));
+    }
+
+    @Override
+    public int hashCode() {
+        return operations.hashCode();
     }
 }

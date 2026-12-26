@@ -30,14 +30,37 @@ public final class RissSpringValidator implements SmartValidator {
         if (target == null) {
             return;
         }
+        var nestedPath = errors.getNestedPath();
+        var hasNestedPath = nestedPath != null && !nestedPath.isEmpty();
         validator.validate(target, "", (field, rawMessage) -> {
             var message = resolveMessage(rawMessage, messageSource);
             if (field == null || field.isEmpty()) {
-                errors.reject("riss.validation", message);
+                if (!hasNestedPath) {
+                    errors.reject("riss.validation", message);
+                } else if (errors instanceof BindingResult bindingResult) {
+                    var fieldName = nestedPath.endsWith(".")
+                            ? nestedPath.substring(0, nestedPath.length() - 1)
+                            : nestedPath;
+                    bindingResult.addError(new FieldError(
+                            bindingResult.getObjectName(),
+                            fieldName,
+                            null,
+                            false,
+                            new String[]{"riss.validation"},
+                            null,
+                            message
+                    ));
+                } else {
+                    errors.rejectValue("", "riss.validation", message);
+                }
             } else if (errors instanceof BindingResult bindingResult) {
+                var fieldName = !hasNestedPath ? field
+                        : field.startsWith("[") && nestedPath.endsWith(".")
+                                ? nestedPath.substring(0, nestedPath.length() - 1) + field
+                                : nestedPath + field;
                 bindingResult.addError(new FieldError(
                         bindingResult.getObjectName(),
-                        field,
+                        fieldName,
                         null,
                         false,
                         new String[]{"riss.validation"},
