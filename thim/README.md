@@ -170,7 +170,7 @@ never silently forwarded from a call. URL and raw-HTML props retain the existing
 `TrustedUrl` and `SafeHtml` checks. Use slots for markup rather than strings of HTML.
 
 Component libraries need no conventional `*Page` model. Like fragments, unused
-components fail the build under `failOnUnusedFragments`. Definitions are currently
+components fail the build under `fail_on_unused_fragments`. Definitions are currently
 local to one rendering module; this release does not introduce cross-jar component
 linking, scoped CSS, automatic asset loading, or client hydration.
 
@@ -281,10 +281,9 @@ Every discovered locale must contain the same relative `.yaml` files, message ke
 
 Applications can use the same compiled catalog outside templates without runtime string keys or a second message bundle. Typed factories are generated automatically whenever a catalog exists:
 
-```kotlin
-thim {
-    messagesName.set("WebAppMessages")
-}
+```toml
+[thim]
+messages_name = "WebAppMessages"
 ```
 
 Thim generates one factory per catalog key. The first namespace component becomes a nested class, and remaining components form the method name:
@@ -298,7 +297,7 @@ Keys, argument names, argument kinds, locale branches, selects and plural rules 
 
 Argument-free messages also expose compile-time constant references for APIs such as Jakarta Bean Validation annotations, where Java only permits constant annotation arguments. For example, `message = WebAppMessages.Validation.requiredReference` produces a generated catalog-specific `{thim:…}` reference. Framework integration can recognize it with `WebAppMessages.isReference(...)` and resolve it through `WebAppMessages.resolveReference(..., locale)`. Removing the catalog entry or adding arguments removes the generated constant and breaks the consumer at compilation.
 
-The generated class defaults to the registry name with a `Templates` suffix replaced by `Messages`, so `WebAppTemplates` produces `WebAppMessages`. Set `messagesName` to override it. Generating a factory does not count as usage: a key remains dead until a template, factory call, or annotation reference actually consumes it. Set `generateMessages` to `false` when a module only renders templates from a catalog whose factories another module in the same build already generates, or when it intentionally wants no typed backend API. The module still records its template usage for the build-wide dead-key check, so one catalog needs one factory class, not one per module.
+The generated class defaults to the registry name with a `Templates` suffix replaced by `Messages`, so `WebAppTemplates` produces `WebAppMessages`. Set `messages_name` to override it. Generating a factory does not count as usage: a key remains dead until a template, factory call, or annotation reference actually consumes it. Set `generate_messages = false` when a module only renders templates from a catalog whose factories another module in the same build already generates, or when it intentionally wants no typed backend API. The module still records its template usage for the build-wide dead-key check, so one catalog needs one factory class, not one per module.
 
 Catalogs use a deliberately small YAML 1.2 profile: mappings and string scalars only. The failsafe schema means plain `no`, `true`, `12` and `2026-08-08` remain text. Duplicate keys, tags, anchors, aliases, sequences, multiple documents, empty catalogs and non-YAML files are rejected. Block scalars are supported for multiline copy. Only the lowercase `.yaml` extension is accepted.
 
@@ -306,7 +305,7 @@ Integer cardinal rules derived from [Unicode CLDR 49](https://unicode.org/cldr/c
 
 ## Typed controller routes
 
-Kotlin applications can opt into controller-side route builders with `generateRoutes.set(true)`. The generated object is placed beside the template registry and replaces a `Templates` suffix with `Routes`: `WebAppTemplates` produces `WebAppRoutes`. Set `routesName` to override it.
+Kotlin applications can opt into controller-side route builders with `generate_routes = true` under `[thim]`. The generated object is placed beside the template registry and replaces a `Templates` suffix with `Routes`: `WebAppTemplates` produces `WebAppRoutes`. Set `routes_name` to override it.
 
 ```kotlin
 val settings = WebAppRoutes.connections(

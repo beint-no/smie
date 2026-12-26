@@ -24,6 +24,29 @@ class HtmlOutputTest {
     @Test
     void replacesLoneSurrogates() throws IOException {
         assertEquals("\uFFFD", render("\uD800"));
+        assertEquals("\uFFFD", render("\uDC00"));
+        assertEquals("\uFFFDa", render("\uD800a"));
+        assertEquals("\uFFFD😀", render("\uD800\uD83D\uDE00"));
+    }
+
+    @Test
+    void writesAllPowerOfTwoAndTenLongBoundaries() throws IOException {
+        var output = HtmlOutput.buffered(16);
+        var expected = new StringBuilder();
+        for (var bit = 0; bit < 63; bit++) {
+            var power = 1L << bit;
+            for (var candidate : new long[] {power - 1, power, -(power - 1), -power}) {
+                output.text("|");
+                output.text(candidate);
+                expected.append('|').append(candidate);
+            }
+        }
+        output.text("|");
+        output.text(Long.MIN_VALUE);
+        output.text("|");
+        output.text(Long.MAX_VALUE);
+        expected.append('|').append(Long.MIN_VALUE).append('|').append(Long.MAX_VALUE);
+        assertEquals(expected.toString(), output.toUtf8String());
     }
 
     @Test

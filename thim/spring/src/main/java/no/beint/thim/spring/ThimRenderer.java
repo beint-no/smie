@@ -74,11 +74,12 @@ public final class ThimRenderer {
             renderResponse(model, request, response);
             return;
         }
-        var render = new ThimRender(model.getClass(), ThimRender.Mode.SERVLET_RESPONSE, request.getRequestURI());
+        var requestUri = Objects.requireNonNullElse(request.getRequestURI(), "");
+        var render = new ThimRender(model.getClass(), ThimRender.Mode.SERVLET_RESPONSE, requestUri);
         started(render);
         try {
             renderResponse(model, request, response);
-        } catch (IOException | RuntimeException | Error failure) {
+        } catch (Throwable failure) {
             failed(render, failure);
             throw failure;
         }
@@ -115,7 +116,7 @@ public final class ThimRenderer {
             var result = renderString(model, locale, contextPath);
             succeeded(render);
             return result;
-        } catch (IOException | RuntimeException | Error failure) {
+        } catch (Throwable failure) {
             failed(render, failure);
             throw failure;
         }

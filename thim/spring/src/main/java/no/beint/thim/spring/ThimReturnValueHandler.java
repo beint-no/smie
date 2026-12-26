@@ -37,7 +37,8 @@ public final class ThimReturnValueHandler implements HandlerMethodReturnValueHan
         modelAndViewContainer.setRequestHandled(true);
         if (returnValue instanceof ThimResult.Redirect redirect) {
             var path = redirect.path();
-            var location = path.startsWith("/") && !path.startsWith("//") ? request.getContextPath() + path : path;
+            var contextPath = Objects.requireNonNullElse(request.getContextPath(), "");
+            var location = path.startsWith("/") && !path.startsWith("//") ? contextPath + path : path;
             response.sendRedirect(response.encodeRedirectURL(location));
             return;
         }

@@ -9,15 +9,29 @@ import java.util.Objects;
 
 public final class HtmlOutput {
     private static final int MAX_BUFFER_SIZE = Integer.MAX_VALUE - 8;
+    private static final long HTML_SPECIAL_MASK =
+            (1L << '&') | (1L << '\'') | (1L << '<') | (1L << '>') | (1L << '"');
     private static final byte[] AMPERSAND = "&amp;".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] APOSTROPHE = "&#39;".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] GREATER_THAN = "&gt;".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] LESS_THAN = "&lt;".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] QUOTATION_MARK = "&quot;".getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] REPLACEMENT_CHARACTER = {(byte) 0xef, (byte) 0xbf, (byte) 0xbd};
     private static final byte[] TRUE = "true".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] FALSE = "false".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] MIN_LONG = "-9223372036854775808".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] DIGIT_PAIRS = (
+            "0001020304050607080910111213141516171819"
+                    + "2021222324252627282930313233343536373839"
+                    + "4041424344454647484950515253545556575859"
+                    + "6061626364656667686970717273747576777879"
+                    + "8081828384858687888990919293949596979899"
+    ).getBytes(StandardCharsets.US_ASCII);
+    private static final long[] POWERS_OF_TEN = {
+            0L, 10L, 100L, 1_000L, 10_000L, 100_000L, 1_000_000L, 10_000_000L, 100_000_000L,
+            1_000_000_000L, 10_000_000_000L, 100_000_000_000L, 1_000_000_000_000L,
+            10_000_000_000_000L, 100_000_000_000_000L, 1_000_000_000_000_000L,
+            10_000_000_000_000_000L, 100_000_000_000_000_000L, 1_000_000_000_000_000_000L
+    };
 
     private final OutputStream destination;
     private byte[] buffer;
@@ -93,43 +107,68 @@ public final class HtmlOutput {
             return;
         }
         var html = value.value();
+        var length = html.length();
+        var buf = buffer;
+        var pos = position;
+        if (length <= buf.length - pos) {
+            for (var index = 0; index < length; index++) {
+                var character = html.charAt(index);
+                if (character >= 0x80) {
+                    position = pos;
+                    rawSlow(html, index, length);
+                    return;
+                }
+                buf[pos++] = (byte) character;
+            }
+            position = pos;
+            return;
+        }
+        rawSlow(html, 0, length);
+    }
+
+    private void rawSlow(String html, int index, int length) throws IOException {
         var buf = buffer;
         var limit = buf.length;
         var pos = position;
-        var length = html.length();
-        for (var index = 0; index < length; index++) {
+        for (; index < length; index++) {
             var character = html.charAt(index);
             if (character < 0x80) {
                 if (pos == limit) {
                     position = pos;
-                    flushOrGrow(1);
+                    flushOrGrow(length - index);
                     buf = buffer;
                     limit = buf.length;
                     pos = position;
                 }
                 buf[pos++] = (byte) character;
-            } else {
+                continue;
+            }
+            if (limit - pos < 4) {
                 position = pos;
-                if (character < 0x800) {
-                    byteValue(0xc0 | character >> 6);
-                    byteValue(0x80 | character & 0x3f);
-                } else if (Character.isHighSurrogate(character) && index + 1 < length
-                        && Character.isLowSurrogate(html.charAt(index + 1))) {
-                    var codePoint = Character.toCodePoint(character, html.charAt(++index));
-                    byteValue(0xf0 | codePoint >> 18);
-                    byteValue(0x80 | codePoint >> 12 & 0x3f);
-                    byteValue(0x80 | codePoint >> 6 & 0x3f);
-                    byteValue(0x80 | codePoint & 0x3f);
-                } else if (Character.isSurrogate(character)) {
-                    byteValue('?');
-                } else {
-                    byteValue(0xe0 | character >> 12);
-                    byteValue(0x80 | character >> 6 & 0x3f);
-                    byteValue(0x80 | character & 0x3f);
-                }
+                flushOrGrow(4);
                 buf = buffer;
                 limit = buf.length;
                 pos = position;
+            }
+            if (character < 0x800) {
+                buf[pos] = (byte) (0xc0 | character >> 6);
+                buf[pos + 1] = (byte) (0x80 | character & 0x3f);
+                pos += 2;
+            } else if (Character.isHighSurrogate(character) && index + 1 < length
+                    && Character.isLowSurrogate(html.charAt(index + 1))) {
+                var codePoint = Character.toCodePoint(character, html.charAt(++index));
+                buf[pos] = (byte) (0xf0 | codePoint >> 18);
+                buf[pos + 1] = (byte) (0x80 | codePoint >> 12 & 0x3f);
+                buf[pos + 2] = (byte) (0x80 | codePoint >> 6 & 0x3f);
+                buf[pos + 3] = (byte) (0x80 | codePoint & 0x3f);
+                pos += 4;
+            } else if (Character.isSurrogate(character)) {
+                buf[pos++] = '?';
+            } else {
+                buf[pos] = (byte) (0xe0 | character >> 12);
+                buf[pos + 1] = (byte) (0x80 | character >> 6 & 0x3f);
+                buf[pos + 2] = (byte) (0x80 | character & 0x3f);
+                pos += 3;
             }
         }
         position = pos;
@@ -151,21 +190,14 @@ public final class HtmlOutput {
         }
         var negative = value < 0;
         if (negative) value = -value;
-        var length = 1;
-        for (var limit = 10L; length < 19 && value >= limit; limit *= 10) length++;
+        var approx = ((64 - Long.numberOfLeadingZeros(value | 1L)) * 1233) >>> 12;
+        var length = approx + (value >= POWERS_OF_TEN[approx] ? 1 : 0);
         if (negative) length++;
         if (length > buffer.length - position) {
             if (destination == null) {
                 grow(length);
             } else if (length > buffer.length) {
-                if (negative) byteValue('-');
-                var divisor = 1L;
-                for (var remaining = value; remaining >= 10; remaining /= 10) divisor *= 10;
-                do {
-                    byteValue((int) ('0' + value / divisor));
-                    value %= divisor;
-                    divisor /= 10;
-                } while (divisor != 0);
+                writeLongSlow(value, negative);
                 return;
             } else {
                 flushBuffer();
@@ -173,12 +205,34 @@ public final class HtmlOutput {
         }
         var end = position + length;
         var index = end;
-        do {
-            buffer[--index] = (byte) ('0' + value % 10);
-            value /= 10;
-        } while (value != 0);
-        if (negative) buffer[position] = '-';
+        var buf = buffer;
+        while (value >= 100) {
+            var q = value / 100;
+            var r = (int) (value - q * 100) << 1;
+            value = q;
+            buf[--index] = DIGIT_PAIRS[r + 1];
+            buf[--index] = DIGIT_PAIRS[r];
+        }
+        if (value >= 10) {
+            var r = (int) value << 1;
+            buf[--index] = DIGIT_PAIRS[r + 1];
+            buf[--index] = DIGIT_PAIRS[r];
+        } else {
+            buf[--index] = (byte) ('0' + value);
+        }
+        if (negative) buf[position] = '-';
         position = end;
+    }
+
+    private void writeLongSlow(long value, boolean negative) throws IOException {
+        if (negative) byteValue('-');
+        var divisor = 1L;
+        for (var remaining = value; remaining >= 10; remaining /= 10) divisor *= 10;
+        do {
+            byteValue((int) ('0' + value / divisor));
+            value %= divisor;
+            divisor /= 10;
+        } while (divisor != 0);
     }
 
     public void text(float value) throws IOException {
@@ -193,17 +247,35 @@ public final class HtmlOutput {
         if (value == null) {
             return;
         }
+        var length = value.length();
+        var buf = buffer;
+        var pos = position;
+        if (length <= buf.length - pos) {
+            for (var index = 0; index < length; index++) {
+                var character = value.charAt(index);
+                if (character >= 0x80 || (character < 64 && (HTML_SPECIAL_MASK & (1L << character)) != 0)) {
+                    position = pos;
+                    textSlow(value, index, length);
+                    return;
+                }
+                buf[pos++] = (byte) character;
+            }
+            position = pos;
+            return;
+        }
+        textSlow(value, 0, length);
+    }
+
+    private void textSlow(String value, int index, int length) throws IOException {
         var buf = buffer;
         var limit = buf.length;
         var pos = position;
-        var length = value.length();
-        for (var index = 0; index < length; index++) {
+        for (; index < length; index++) {
             var character = value.charAt(index);
-            if (character < 0x80 && (character > '>'
-                    || (character != '&' && character != '\'' && character != '>' && character != '<' && character != '"'))) {
+            if (character < 0x80 && (character >= 64 || (HTML_SPECIAL_MASK & (1L << character)) == 0)) {
                 if (pos == limit) {
                     position = pos;
-                    flushOrGrow(1);
+                    flushOrGrow(length - index);
                     buf = buffer;
                     limit = buf.length;
                     pos = position;
@@ -211,36 +283,101 @@ public final class HtmlOutput {
                 buf[pos++] = (byte) character;
                 continue;
             }
-            position = pos;
-            switch (character) {
-                case '&' -> raw(AMPERSAND, 0, AMPERSAND.length);
-                case '\'' -> raw(APOSTROPHE, 0, APOSTROPHE.length);
-                case '>' -> raw(GREATER_THAN, 0, GREATER_THAN.length);
-                case '<' -> raw(LESS_THAN, 0, LESS_THAN.length);
-                case '"' -> raw(QUOTATION_MARK, 0, QUOTATION_MARK.length);
-                default -> {
-                    if (character < 0x800) {
-                        byteValue(0xc0 | character >> 6);
-                        byteValue(0x80 | character & 0x3f);
-                    } else if (Character.isHighSurrogate(character) && index + 1 < length
-                            && Character.isLowSurrogate(value.charAt(index + 1))) {
-                        var codePoint = Character.toCodePoint(character, value.charAt(++index));
-                        byteValue(0xf0 | codePoint >> 18);
-                        byteValue(0x80 | codePoint >> 12 & 0x3f);
-                        byteValue(0x80 | codePoint >> 6 & 0x3f);
-                        byteValue(0x80 | codePoint & 0x3f);
-                    } else if (Character.isSurrogate(character)) {
-                        raw(REPLACEMENT_CHARACTER, 0, REPLACEMENT_CHARACTER.length);
-                    } else {
-                        byteValue(0xe0 | character >> 12);
-                        byteValue(0x80 | character >> 6 & 0x3f);
-                        byteValue(0x80 | character & 0x3f);
+            if (character < 0x80) {
+                if (limit - pos < 6) {
+                    position = pos;
+                    if (destination != null && limit < 6) {
+                        var entity = switch (character) {
+                            case '&' -> AMPERSAND;
+                            case '\'' -> APOSTROPHE;
+                            case '>' -> GREATER_THAN;
+                            case '<' -> LESS_THAN;
+                            default -> QUOTATION_MARK;
+                        };
+                        raw(entity, 0, entity.length);
+                        buf = buffer;
+                        limit = buf.length;
+                        pos = position;
+                        continue;
+                    }
+                    flushOrGrow(6);
+                    buf = buffer;
+                    limit = buf.length;
+                    pos = position;
+                }
+                switch (character) {
+                    case '&' -> {
+                        buf[pos] = '&';
+                        buf[pos + 1] = 'a';
+                        buf[pos + 2] = 'm';
+                        buf[pos + 3] = 'p';
+                        buf[pos + 4] = ';';
+                        pos += 5;
+                    }
+                    case '\'' -> {
+                        buf[pos] = '&';
+                        buf[pos + 1] = '#';
+                        buf[pos + 2] = '3';
+                        buf[pos + 3] = '9';
+                        buf[pos + 4] = ';';
+                        pos += 5;
+                    }
+                    case '>' -> {
+                        buf[pos] = '&';
+                        buf[pos + 1] = 'g';
+                        buf[pos + 2] = 't';
+                        buf[pos + 3] = ';';
+                        pos += 4;
+                    }
+                    case '<' -> {
+                        buf[pos] = '&';
+                        buf[pos + 1] = 'l';
+                        buf[pos + 2] = 't';
+                        buf[pos + 3] = ';';
+                        pos += 4;
+                    }
+                    default -> {
+                        buf[pos] = '&';
+                        buf[pos + 1] = 'q';
+                        buf[pos + 2] = 'u';
+                        buf[pos + 3] = 'o';
+                        buf[pos + 4] = 't';
+                        buf[pos + 5] = ';';
+                        pos += 6;
                     }
                 }
+            } else {
+                if (limit - pos < 4) {
+                    position = pos;
+                    flushOrGrow(4);
+                    buf = buffer;
+                    limit = buf.length;
+                    pos = position;
+                }
+                if (character < 0x800) {
+                    buf[pos] = (byte) (0xc0 | character >> 6);
+                    buf[pos + 1] = (byte) (0x80 | character & 0x3f);
+                    pos += 2;
+                } else if (Character.isHighSurrogate(character) && index + 1 < length
+                        && Character.isLowSurrogate(value.charAt(index + 1))) {
+                    var codePoint = Character.toCodePoint(character, value.charAt(++index));
+                    buf[pos] = (byte) (0xf0 | codePoint >> 18);
+                    buf[pos + 1] = (byte) (0x80 | codePoint >> 12 & 0x3f);
+                    buf[pos + 2] = (byte) (0x80 | codePoint >> 6 & 0x3f);
+                    buf[pos + 3] = (byte) (0x80 | codePoint & 0x3f);
+                    pos += 4;
+                } else if (Character.isSurrogate(character)) {
+                    buf[pos] = (byte) 0xef;
+                    buf[pos + 1] = (byte) 0xbf;
+                    buf[pos + 2] = (byte) 0xbd;
+                    pos += 3;
+                } else {
+                    buf[pos] = (byte) (0xe0 | character >> 12);
+                    buf[pos + 1] = (byte) (0x80 | character >> 6 & 0x3f);
+                    buf[pos + 2] = (byte) (0x80 | character & 0x3f);
+                    pos += 3;
+                }
             }
-            buf = buffer;
-            limit = buf.length;
-            pos = position;
         }
         position = pos;
     }
