@@ -103,7 +103,7 @@ internal class Lint(private val options: LintOptions) {
         val fresh = violations.filter { it.key !in baseline }
         val stale = baseline - violations.map { it.key }.toSet()
         options.report?.let { report ->
-            Files.createDirectories(report.parent)
+            report.parent?.let(Files::createDirectories)
             Files.write(report, fresh.map { it.key })
         }
         fresh.take(MAX_REPORTED).forEach { diagnostics.error("RISS-LINT", it.key, it.message) }

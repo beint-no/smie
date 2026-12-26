@@ -128,4 +128,26 @@ class AgentsApiWriterTest {
 
         assertTrue(catalog(document).contains("Blåbær 😀"))
     }
+
+    @Test
+    fun writesTypedEnumValuesForNumericAndBooleanSchemas() {
+        val document = ApiDocument.builder(Info("Enums", "1", null, null))
+            .schema("IntCode", Schema.builder().type("integer").enumValues(listOf("1", "2")).build())
+            .schema("NullableIntCode", Schema.builder().type("integer").enumValues(listOf("1", "2")).build().nullable())
+            .schema("Rate", Schema.builder().type("number").enumValues(listOf("0.5", "1.0")).build())
+            .schema("Flag", Schema.builder().type("boolean").enumValues(listOf("true", "false")).build())
+            .schema("StringCode", Schema.builder().type("string").enumValues(listOf("3000", "true")).build())
+            .path(
+                "/n",
+                PathItem(mapOf("get" to Operation.builder("n").response("204", Response.of("No content")).build())),
+            )
+            .build()
+
+        val json = catalog(document)
+        assertTrue(json.contains("\"IntCode\":{\"enum\":[1,2],\"type\":\"integer\"}"))
+        assertTrue(json.contains("\"NullableIntCode\":{\"enum\":[1,2,null],\"type\":[\"integer\",\"null\"]}"))
+        assertTrue(json.contains("\"Rate\":{\"enum\":[0.5,1.0],\"type\":\"number\"}"))
+        assertTrue(json.contains("\"Flag\":{\"enum\":[true,false],\"type\":\"boolean\"}"))
+        assertTrue(json.contains("\"StringCode\":{\"enum\":[\"3000\",\"true\"],\"type\":\"string\"}"))
+    }
 }

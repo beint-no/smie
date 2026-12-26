@@ -190,4 +190,19 @@ class LintTest {
         assertTrue(messages[0].startsWith("RISS-LINT AUTH GET /api/admin/users: operation must declare an authorization annotation"))
         assertTrue(messages[1].startsWith("RISS-LINT AUTH GET /api/orders: no longer violates a rule"))
     }
+
+    @Test
+    fun writesReportToRelativePathWithoutParentDirectory() {
+        val report = java.nio.file.Path.of("riss-lint-relative-report-${System.nanoTime()}.txt")
+        try {
+            val doc = ApiDocument.builder(Info("Test", "1", null, null))
+                .path("/api/items", PathItem(mapOf("get" to Operation.builder("items_list").response("200", Response.of("OK")).build())))
+                .build()
+            val diagnostics = Diagnostics()
+            Lint(LintOptions(requireSummary = true, report = report)).check(doc, diagnostics)
+            assertEquals(listOf("SUMMARY GET /api/items"), Files.readAllLines(report))
+        } finally {
+            Files.deleteIfExists(report)
+        }
+    }
 }
