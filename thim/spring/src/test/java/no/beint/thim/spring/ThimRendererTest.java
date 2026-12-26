@@ -107,6 +107,30 @@ class ThimRendererTest {
     }
 
     @Test
+    void observesCheckedExceptionsThatAModelDoesNotDeclare() {
+        // Kotlin has no checked exceptions, so a page-model getter can throw one that no Java signature mentions.
+        var failure = new java.sql.SQLException("getter failed");
+        var recording = new RecordingObserver();
+        var renderer = new ThimRenderer(
+                List.of(new FailingTemplateSet(failure)),
+                null,
+                List.of(recording)
+        );
+
+        assertSame(failure, assertThrows(
+                java.sql.SQLException.class,
+                () -> renderer.renderToString("model", Locale.ENGLISH)
+        ));
+        assertSame(failure, assertThrows(
+                java.sql.SQLException.class,
+                () -> renderer.render("model", new MockHttpServletRequest(), new MockHttpServletResponse())
+        ));
+
+        assertEquals(List.of("started", "failed", "started", "failed"), recording.events);
+        assertSame(failure, recording.failure);
+    }
+
+    @Test
     void observesTemplateSelectionFailures() {
         var recording = new RecordingObserver();
         var renderer = new ThimRenderer(List.of(), null, List.of(recording));
@@ -119,6 +143,29 @@ class ThimRendererTest {
         assertEquals("No compiled template for java.lang.String", failure.getMessage());
         assertEquals(List.of("started", "failed"), recording.events);
         assertSame(failure, recording.failure);
+    }
+
+    @Test
+    void observesRenderWhenServletRequestReturnsNullRequestUri() throws IOException {
+        var recording = new RecordingObserver();
+        var renderer = new ThimRenderer(
+                List.of(new RecordingTemplateSet()),
+                null,
+                List.of(recording)
+        );
+        var request = new MockHttpServletRequest() {
+            @Override
+            public String getRequestURI() {
+                return null;
+            }
+        };
+        var response = new MockHttpServletResponse();
+
+        renderer.render("model", request, response);
+
+        assertEquals("rendered", response.getContentAsString(StandardCharsets.UTF_8));
+        assertEquals(List.of("started", "succeeded"), recording.events);
+        assertEquals("", recording.renders.getFirst().requestUri());
     }
 
     @Test
@@ -384,6 +431,27 @@ class ThimRendererTest {
     }
 
     @Test
+    void redirectReturnValueHandlesNullContextPath() throws Exception {
+        var handler = new ThimReturnValueHandler(new ThimRenderer(List.of()));
+        var method = RedirectSample.class.getDeclaredMethod("redirect");
+        var parameter = new MethodParameter(method, -1);
+
+        var request = new MockHttpServletRequest("POST", "/save") {
+            @Override
+            public String getContextPath() {
+                return null;
+            }
+        };
+        var response = new MockHttpServletResponse();
+        var container = new ModelAndViewContainer();
+
+        handler.handleReturnValue(new ThimResult.Redirect("/done"), parameter, container, new ServletWebRequest(request, response));
+
+        assertTrue(container.isRequestHandled());
+        assertEquals("/done", response.getRedirectedUrl());
+    }
+
+    @Test
     void cachesContextPathInSpringRequestDataValues() throws Exception {
         var contextPathCalls = new AtomicInteger();
         var request = new MockHttpServletRequest("GET", "/app/") {
@@ -482,9 +550,9 @@ class ThimRendererTest {
     }
 
     private static final class FailingTemplateSet implements TemplateSet {
-        private final RuntimeException failure;
+        private final Exception failure;
 
-        private FailingTemplateSet(RuntimeException failure) {
+        private FailingTemplateSet(Exception failure) {
             this.failure = failure;
         }
 
@@ -495,7 +563,12 @@ class ThimRendererTest {
 
         @Override
         public void render(Object model, RenderContext context, HtmlOutput output) {
-            throw failure;
+            throw FailingTemplateSet.<RuntimeException>undeclared(failure);
+        }
+
+        @SuppressWarnings("unchecked")
+        private static <T extends Exception> T undeclared(Exception failure) throws T {
+            throw (T) failure;
         }
     }
 
