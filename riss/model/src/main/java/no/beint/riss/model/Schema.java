@@ -251,6 +251,49 @@ public final class Schema {
         return builder;
     }
 
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof Schema other)) return false;
+        return Objects.equals(ref, other.ref)
+                && Objects.equals(types, other.types)
+                && Objects.equals(format, other.format)
+                && Objects.equals(description, other.description)
+                && Objects.equals(example, other.example)
+                && Objects.equals(defaultValue, other.defaultValue)
+                && Objects.equals(enumValues, other.enumValues)
+                && Objects.equals(properties, other.properties)
+                && Objects.equals(required, other.required)
+                && Objects.equals(items, other.items)
+                && Objects.equals(additionalProperties, other.additionalProperties)
+                && Objects.equals(additionalPropertiesAllowed, other.additionalPropertiesAllowed)
+                && Objects.equals(oneOf, other.oneOf)
+                && Objects.equals(anyOf, other.anyOf)
+                && Objects.equals(minLength, other.minLength)
+                && Objects.equals(maxLength, other.maxLength)
+                && Objects.equals(minimum, other.minimum)
+                && Objects.equals(maximum, other.maximum)
+                && Objects.equals(exclusiveMinimum, other.exclusiveMinimum)
+                && Objects.equals(exclusiveMaximum, other.exclusiveMaximum)
+                && Objects.equals(multipleOf, other.multipleOf)
+                && Objects.equals(pattern, other.pattern)
+                && Objects.equals(minItems, other.minItems)
+                && Objects.equals(maxItems, other.maxItems)
+                && Objects.equals(minProperties, other.minProperties)
+                && Objects.equals(maxProperties, other.maxProperties);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(
+                ref, types, format, description, example, defaultValue,
+                enumValues, properties, required, items, additionalProperties,
+                additionalPropertiesAllowed, oneOf, anyOf, minLength, maxLength,
+                minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf,
+                pattern, minItems, maxItems, minProperties, maxProperties
+        );
+    }
+
     public static final class Builder {
         private String ref;
         private final List<String> types = new ArrayList<>();
@@ -356,9 +399,7 @@ public final class Schema {
 
         public Builder additionalPropertiesAllowed(boolean allowed) {
             this.additionalPropertiesAllowed = allowed;
-            if (!allowed) {
-                this.additionalProperties = null;
-            }
+            this.additionalProperties = null;
             return this;
         }
 

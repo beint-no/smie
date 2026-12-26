@@ -58,6 +58,51 @@ class ValidationSupportTest {
     }
 
     @Test
+    void digitsValidationHandlesFloatingPointValues() {
+        assertTrue(ValidationSupport.checkDigits(5.0, 3, 0));
+        assertTrue(ValidationSupport.checkDigits(0.0, 3, 0));
+        assertTrue(ValidationSupport.checkDigits(0.0, 0, 2));
+        assertTrue(ValidationSupport.checkDigits(0.0, 0, 0));
+        assertTrue(ValidationSupport.checkDigits(-0.0, 3, 0));
+        assertFalse(ValidationSupport.checkDigits(0.0, -1, 0));
+        assertFalse(ValidationSupport.checkDigits(5.5, 3, 0));
+        assertFalse(ValidationSupport.checkDigits(1000.0, 3, 0));
+        assertTrue(ValidationSupport.checkDigits(1e-5, 1, 5));
+        assertFalse(ValidationSupport.checkDigits(1e-6, 1, 5));
+        assertTrue(ValidationSupport.checkDigits(5.0f, 3, 0));
+        assertTrue(ValidationSupport.checkDigits(19.99f, 3, 2));
+        assertFalse(ValidationSupport.checkDigits(19.999f, 3, 2));
+        assertFalse(ValidationSupport.checkDigits(Float.NaN, 3, 2));
+        assertFalse(ValidationSupport.checkDigits(new BigDecimal("5.0"), 3, 0));
+    }
+
+    @Test
+    void floatDecimalBoundsMatchFloatRepresentation() {
+        var tenth = new BigDecimal("0.1");
+        assertTrue(ValidationSupport.decimalMax(0.1f, tenth, true));
+        assertFalse(ValidationSupport.decimalMin(0.1f, tenth, false));
+        assertFalse(ValidationSupport.decimalMax(Math.nextUp(0.1f), tenth, true));
+        var bound = new BigDecimal("0.7");
+        assertTrue(ValidationSupport.decimalMin(0.7f, bound, true));
+        assertFalse(ValidationSupport.decimalMax(0.7f, bound, false));
+        assertFalse(ValidationSupport.decimalMin(Math.nextDown(0.7f), bound, true));
+        assertFalse(ValidationSupport.decimalMax(Float.POSITIVE_INFINITY, new BigDecimal("1E+100"), true));
+    }
+
+    @Test
+    void negativeZeroIsZero() {
+        assertTrue(ValidationSupport.isPositiveOrZero(-0.0));
+        assertFalse(ValidationSupport.isNegative(-0.0));
+        assertTrue(ValidationSupport.isPositiveOrZero(-0.0f));
+        assertFalse(ValidationSupport.isNegative(-0.0f));
+        assertTrue(ValidationSupport.isNegativeOrZero(-0.0));
+        assertFalse(ValidationSupport.isPositive(-0.0));
+        assertFalse(ValidationSupport.isPositiveOrZero(-Double.MIN_VALUE));
+        assertFalse(ValidationSupport.isPositiveOrZero(Double.NaN));
+        assertFalse(ValidationSupport.isNegativeOrZero(Float.NaN));
+    }
+
+    @Test
     void numericBoundsAndSignChecks() {
         assertTrue(ValidationSupport.minLong(10, 10));
         assertFalse(ValidationSupport.minLong(9, 10));
