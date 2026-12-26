@@ -31,6 +31,8 @@ class MarkupRulesTest {
         assertEquals(listOf("THIM-INLINE-HANDLER"), codes("""<form hx-on::after-request="this.reset()"></form>"""))
         assertEquals(listOf("THIM-INLINE-HANDLER"), codes("""<form hx-on:htmx:after:swap="go()"></form>"""))
         assertEquals(listOf("THIM-INLINE-HANDLER"), codes("""<a href="javascript:void(0)">x</a>"""))
+        assertEquals(listOf("THIM-INLINE-HANDLER"), codes("""<svg><a xlink:href="javascript:void(0)"></a></svg>"""))
+        assertEquals(listOf("THIM-INLINE-HANDLER"), codes("""<a th:href="'javascript:void(0)'">x</a>"""))
         assertEquals(emptyList(), codes("""<a href="/one" data-on="x" hx-get="/next">x</a>"""))
     }
 

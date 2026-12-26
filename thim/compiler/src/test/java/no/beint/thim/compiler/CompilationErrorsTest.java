@@ -116,6 +116,34 @@ class CompilationErrorsTest {
         }
     }
 
+    @Test void srcdocXlinkHrefAndRawTextErrorsAreRejected() throws Exception {
+        var srcdoc = directory.resolve("unsafe-srcdoc");
+        write(srcdoc.resolve("src/main/java/sample/HomePage.java"), "package sample; public record HomePage(String html) {}\n");
+        write(srcdoc.resolve("src/main/resources/templates/home.html"), "<iframe th:srcdoc=\"${html}\"></iframe>\n");
+        var srcdocErrors = compile(srcdoc);
+        assertTrue(srcdocErrors.contains("THIM-CONTEXT-UNSUPPORTED"), srcdocErrors);
+
+        var xlink = directory.resolve("unsafe-xlink-href");
+        write(xlink.resolve("src/main/java/sample/HomePage.java"), "package sample; public record HomePage(String target) {}\n");
+        write(xlink.resolve("src/main/resources/templates/home.html"), "<svg><a th:xlink:href=\"${target}\"></a></svg>\n");
+        var xlinkErrors = compile(xlink);
+        assertTrue(xlinkErrors.contains("THIM-URL-TYPE"), xlinkErrors);
+
+        var trustedXlink = directory.resolve("trusted-xlink-href");
+        write(trustedXlink.resolve("src/main/java/sample/HomePage.java"),
+                "package sample; import no.beint.thim.TrustedUrl; public record HomePage(TrustedUrl target) {}\n");
+        write(trustedXlink.resolve("src/main/resources/templates/home.html"), "<svg><a th:xlink:href=\"${target}\"></a></svg>\n");
+        assertEquals("", compile(trustedXlink));
+
+        var scriptErrors = directory.resolve("unsafe-script-errors");
+        write(scriptErrors.resolve("src/main/java/sample/HomePage.java"),
+                "package sample; import no.beint.thim.FormErrors; public record HomePage(Form form, FormErrors errors) { public record Form(String email) {} }\n");
+        write(scriptErrors.resolve("src/main/resources/templates/home.html"),
+                "<form th:object=\"${form}\"><script type=\"application/json\" th:errors=\"*{email}\"></script></form>\n");
+        var rawErrors = compile(scriptErrors);
+        assertTrue(rawErrors.contains("THIM-CONTEXT-UNSUPPORTED"), rawErrors);
+    }
+
     private Path fixture(String name, String definition, String call) throws Exception {
         var project = directory.resolve(name);
         write(project.resolve("src/main/java/sample/HomePage.java"), "package sample; public record HomePage(ButtonProps button, @org.jetbrains.annotations.Nullable ButtonProps nullableButton, String title, Kind kind, @org.jetbrains.annotations.Nullable Kind nullableKind) {}\n");
