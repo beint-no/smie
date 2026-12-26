@@ -160,12 +160,12 @@ internal class ControllerScanner(
                     anyRequired = true
                 }
             }
+            val mediaTypes = mapping.consumes.ifEmpty { listOf("multipart/form-data") }
+            val bodySchema = objectSchema.build()
             return RequestBody(
                 null,
                 anyRequired,
-                mapOf(
-                    (mapping.consumes.singleOrNull() ?: "multipart/form-data") to MediaType(objectSchema.build()),
-                ),
+                mediaTypes.associateWith { MediaType(bodySchema) },
             )
         }
         val body = function.parameters.firstOrNull { it.annotation(Names.REQUEST_BODY) != null } ?: return null
@@ -204,16 +204,17 @@ internal class ControllerScanner(
             val description = annotation.string("description") ?: defaultDescription(code)
             val contents = annotation.annotations("content")
             if (contents.isEmpty()) {
-                val success = if (code.startsWith("2")) successResponse(function, mapping, location, description) else Response.of(description)
-                result[code] = if (code.startsWith("2") && success.content().isNotEmpty()) {
-                    Response(description, success.content())
+                result[code] = if (code.startsWith("2") && code != "204") {
+                    successResponse(function, mapping, location, description)
                 } else {
                     Response.of(description)
                 }
             } else {
                 val media = linkedMapOf<String, MediaType>()
                 contents.forEach { content ->
-                    val mediaType = content.string("mediaType") ?: mapping.produces.singleOrNull() ?: "application/json"
+                    val mediaTypes = listOfNotNull(content.string("mediaType"))
+                        .ifEmpty { mapping.produces }
+                        .ifEmpty { listOf("application/json") }
                     val schemaAnnotation = content.annotation("schema")
                     val implementation = schemaAnnotation?.type("implementation")
                     val implementationName = implementation?.declaration?.qualifiedName?.asString()
@@ -221,7 +222,7 @@ internal class ControllerScanner(
                         ?: implementation?.takeIf { implementationName !in IGNORE_IMPLEMENTATIONS }
                             ?.let { schemas.schema(it, location, usage = SchemaUsage.ROOT) }
                         ?: successSchema(function, location)
-                    media[mediaType] = MediaType(schema)
+                    mediaTypes.forEach { mediaType -> media[mediaType] = MediaType(schema) }
                 }
                 result[code] = Response(description, media)
             }
@@ -257,22 +258,25 @@ internal class ControllerScanner(
         location: String,
         description: String = "OK",
     ): Response {
-        val type = schemas.unwrap(function.returnType?.resolve() ?: return Response.of(description))
+        val raw = function.returnType?.resolve() ?: return Response.of(description)
+        val type = schemas.unwrap(raw)
         val qualified = type.declaration.qualifiedName?.asString()
         if (qualified == null || qualified in VOID_TYPES) {
             return Response.of(description)
         }
-        val media = mapping.produces.singleOrNull() ?: "application/json"
-        return Response(description, mapOf(media to MediaType(schemas.schema(type, location, usage = SchemaUsage.ROOT))))
+        val mediaTypes = mapping.produces.ifEmpty { listOf("application/json") }
+        val schema = schemas.schema(raw, location, usage = SchemaUsage.ROOT)
+        return Response(description, mediaTypes.associateWith { MediaType(schema) })
     }
 
     private fun successSchema(function: KSFunctionDeclaration, location: String): Schema {
-        val type = schemas.unwrap(function.returnType?.resolve() ?: return Schema.builder().type("object").build())
+        val raw = function.returnType?.resolve() ?: return Schema.builder().type("object").build()
+        val type = schemas.unwrap(raw)
         val qualified = type.declaration.qualifiedName?.asString()
         if (qualified == null || qualified in VOID_TYPES) {
             return Schema.builder().type("object").build()
         }
-        return schemas.schema(type, location, usage = SchemaUsage.ROOT)
+        return schemas.schema(raw, location, usage = SchemaUsage.ROOT)
     }
 
     private fun docResponses(controller: KSClassDeclaration, function: KSFunctionDeclaration): List<KSAnnotation> {
@@ -520,7 +524,16 @@ internal class ControllerScanner(
             )
         }
         val responses = LinkedHashMap(left.responses())
-        right.responses().forEach { (code, response) -> responses.putIfAbsent(code, response) }
+        right.responses().forEach { (code, response) ->
+            val existing = responses[code]
+            if (existing == null) {
+                responses[code] = response
+            } else if (response.content().isNotEmpty()) {
+                val mergedContent = LinkedHashMap(existing.content())
+                response.content().forEach(mergedContent::putIfAbsent)
+                responses[code] = Response(existing.description(), mergedContent)
+            }
+        }
         val summary = listOfNotNull(left.summary(), right.summary()).distinct().joinToString(" / ")
         val description = listOfNotNull(left.description(), right.description()).distinct().joinToString("\n\n")
         return Operation(

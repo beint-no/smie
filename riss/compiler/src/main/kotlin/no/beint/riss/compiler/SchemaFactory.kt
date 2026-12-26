@@ -8,6 +8,7 @@ import com.google.devtools.ksp.symbol.KSAnnotation
 import com.google.devtools.ksp.symbol.KSClassDeclaration
 import com.google.devtools.ksp.symbol.KSFunctionDeclaration
 import com.google.devtools.ksp.symbol.KSType
+import com.google.devtools.ksp.symbol.KSTypeAlias
 import com.google.devtools.ksp.symbol.KSTypeParameter
 import com.google.devtools.ksp.symbol.KSTypeReference
 import com.google.devtools.ksp.symbol.KSValueParameter
@@ -49,10 +50,10 @@ internal class SchemaFactory(
         doc: KSAnnotation? = docSchema(*annotated),
     ): Schema {
         val sources = annotated.filterNotNull()
-        val resolved = unwrap(bindings.resolve(type), bindings)
+        val (resolved, activeBindings) = unwrapBound(BoundType(type, bindings))
         // A ref on a collection describes its items; the item recursion below applies it.
         doc?.string("ref")?.takeIf { resolved.isError || !isCollection(resolved) }?.let {
-            return applyDoc(applyNullability(Schema.ref(normalizeRef(it)), type), doc)
+            return applyDoc(applyNullability(Schema.ref(normalizeRef(it)), resolved), location, doc)
         }
         if (resolved.isError || resolved.declaration.simpleName.asString() == "<ERROR>") {
             diagnostics.error("RISS-TYPE", location, "unresolved type", type.declaration)
@@ -77,39 +78,40 @@ internal class SchemaFactory(
             val itemType = argument?.takeUnless { it.variance == Variance.STAR }?.type
             val items = when {
                 itemType != null -> {
-                    val resolvedItem = itemType.resolve()
+                    val rawItem = itemType.resolve()
                     val directItemDoc = docSchema(itemType) ?: itemDoc
                     if (directItemDoc == null && itemRef != null) {
+                        val resolvedItem = unwrapBound(BoundType(rawItem, activeBindings)).type
                         applyNullability(Schema.ref(normalizeRef(itemRef)), resolvedItem)
                     } else {
-                        schema(resolvedItem, location, itemType, bindings = bindings, doc = directItemDoc)
+                        schema(rawItem, location, itemType, bindings = activeBindings, doc = directItemDoc)
                     }
                 }
                 itemRef != null -> Schema.ref(normalizeRef(itemRef))
                 else -> Schema.unconstrained()
             }
             return applyNullability(
-                applyConstraints(Schema.builder().type("array").items(items).build(), sources, outerDoc),
+                applyConstraints(Schema.builder().type("array").items(items).build(), location, sources, outerDoc),
                 resolved,
             )
         }
-        asMap(resolved)?.let { map ->
+        asMap(resolved, activeBindings, location)?.let { map ->
             val valueRef = map.valueRef
-            val value = valueRef?.resolve()?.let { bindings.resolve(it) }
-            val valueName = value?.declaration?.qualifiedName?.asString()
+            val value = valueRef?.resolve()?.let { unwrapBound(BoundType(it, activeBindings)) }
+            val valueName = value?.type?.declaration?.qualifiedName?.asString()
             val additional = when {
-                value == null || value.declaration is KSTypeParameter || valueName in ANY_TYPES || valueName in JSON_TREES ->
+                value == null || value.type.declaration is KSTypeParameter || valueName in ANY_TYPES || valueName in JSON_TREES ->
                     Schema.builder().type("object").additionalPropertiesAllowed(true).build()
                 else ->
                     Schema.builder()
                         .type("object")
-                        .additionalProperties(schema(value, location, valueRef, bindings = bindings))
+                        .additionalProperties(schema(value.type, location, valueRef, bindings = value.bindings))
                         .build()
             }
-            return applyNullability(applyConstraints(additional, sources, doc), resolved)
+            return applyNullability(applyConstraints(additional, location, sources, doc), resolved)
         }
         primitive(qualified)?.let { primitive ->
-            return applyNullability(applyConstraints(primitive, sources, doc), resolved)
+            return applyNullability(applyConstraints(primitive, location, sources, doc), resolved)
         }
         val classDeclaration = declaration as? KSClassDeclaration
             ?: run {
@@ -119,18 +121,26 @@ internal class SchemaFactory(
         if (Modifier.VALUE in classDeclaration.modifiers || Modifier.INLINE in classDeclaration.modifiers) {
             val underlying = classDeclaration.primaryConstructor?.parameters?.singleOrNull()?.type?.resolve()
             if (underlying != null) {
-                return applyNullability(
-                    schema(
-                        underlying, location, classDeclaration, *sources.toTypedArray(), usage = usage, bindings = bindings,
-                        doc = docSchema(classDeclaration) ?: doc,
-                    ),
-                    resolved,
+                val valueBindings = activeBindings.enter(classDeclaration, resolved)
+                val classDoc = docSchema(classDeclaration)
+                val inner = schema(
+                    underlying, location, classDeclaration, *sources.toTypedArray(), usage = usage, bindings = valueBindings,
+                    doc = classDoc,
                 )
+                val withDoc = if (doc != null && doc !== classDoc) applyDoc(inner, location, doc) else inner
+                return applyNullability(withDoc, resolved)
             }
         }
         jsonValueType(classDeclaration)?.let { valueType ->
             if (classDeclaration.classKind != ClassKind.ENUM_CLASS) {
-                return applyNullability(schema(valueType, location, classDeclaration, bindings = bindings), resolved)
+                val valueBindings = activeBindings.enter(classDeclaration, resolved)
+                val classDoc = docSchema(classDeclaration)
+                val inner = schema(
+                    valueType, location, classDeclaration, *sources.toTypedArray(), usage = usage, bindings = valueBindings,
+                    doc = classDoc,
+                )
+                val withDoc = if (doc != null && doc !== classDoc) applyDoc(inner, location, doc) else inner
+                return applyNullability(withDoc, resolved)
             }
         }
         if (classDeclaration.classKind == ClassKind.ENUM_CLASS) {
@@ -138,7 +148,7 @@ internal class SchemaFactory(
         }
         if (Modifier.SEALED in classDeclaration.modifiers) {
             return applyRefMetadata(
-                applyNullability(sealedSchema(classDeclaration, location, resolved, bindings), resolved),
+                applyNullability(sealedSchema(classDeclaration, location, resolved, activeBindings), resolved),
                 doc,
             )
         }
@@ -149,10 +159,10 @@ internal class SchemaFactory(
             implementationName != qualified &&
             implementationName !in IGNORE_IMPLEMENTATIONS
         ) {
-            return schema(implementation, location, *sources.toTypedArray(), usage = usage, bindings = bindings, doc = doc)
+            return schema(implementation, location, *sources.toTypedArray(), usage = usage, bindings = activeBindings, doc = doc)
         }
-        val nextBindings = bindings.enter(classDeclaration, resolved)
-        val name = componentName(classDeclaration, resolved, nextBindings)
+        val nextBindings = activeBindings.enter(classDeclaration, resolved)
+        val name = componentName(classDeclaration, nextBindings)
         if (name in inProgress || name in components) {
             return applyRefMetadata(applyNullability(Schema.ref(componentRef(name)), resolved), doc)
         }
@@ -163,13 +173,29 @@ internal class SchemaFactory(
         return applyRefMetadata(applyNullability(Schema.ref(componentRef(name)), resolved), doc)
     }
 
-    fun unwrap(type: KSType, bindings: Bindings = Bindings.EMPTY): KSType {
-        val qualified = type.declaration.qualifiedName?.asString() ?: return type
-        if (qualified in WRAPPERS && type.arguments.isNotEmpty()) {
-            val inner = type.arguments.first().type?.resolve() ?: return type
-            return unwrap(bindings.resolve(inner), bindings)
+    fun unwrap(type: KSType, bindings: Bindings = Bindings.EMPTY): KSType =
+        unwrapBound(BoundType(type, bindings)).type
+
+    private fun unwrapBound(bound: BoundType, seenAliases: MutableSet<String> = mutableSetOf()): BoundType {
+        val resolved = bound.bindings.resolveBound(bound.type)
+        val declaration = resolved.type.declaration
+        if (declaration is KSTypeAlias) {
+            val aliasName = declaration.qualifiedName?.asString()
+            if (aliasName != null && seenAliases.add(aliasName)) {
+                val target = declaration.type.resolve()
+                if (!target.isError) {
+                    val targetType = if (resolved.type.nullability == Nullability.NULLABLE) target.makeNullable() else target
+                    val nextBindings = resolved.bindings.enter(declaration.typeParameters, resolved.type)
+                    return unwrapBound(BoundType(targetType, nextBindings), seenAliases)
+                }
+            }
         }
-        return type
+        val qualified = declaration.qualifiedName?.asString() ?: return resolved
+        if (qualified in WRAPPERS && resolved.type.arguments.isNotEmpty()) {
+            val inner = resolved.type.arguments.first().type?.resolve() ?: return resolved
+            return unwrapBound(BoundType(inner, resolved.bindings), seenAliases)
+        }
+        return resolved
     }
 
     private fun untyped(
@@ -191,7 +217,7 @@ internal class SchemaFactory(
                 type.declaration,
             )
         }
-        return applyNullability(applyConstraints(Schema.unconstrained(), sources, doc), type)
+        return applyNullability(applyConstraints(Schema.unconstrained(), location, sources, doc), type)
     }
 
     private fun sealedSchema(
@@ -201,7 +227,7 @@ internal class SchemaFactory(
         bindings: Bindings,
     ): Schema {
         val nextBindings = bindings.enter(declaration, type)
-        val name = componentName(declaration, type, nextBindings)
+        val name = componentName(declaration, nextBindings)
         if (name in inProgress || name in components) {
             return Schema.ref(componentRef(name))
         }
@@ -290,8 +316,13 @@ internal class SchemaFactory(
                 }
                 .toList()
         }
+        val schemaType = if (propertyName != null) {
+            primitiveKind(jsonValue?.declaration?.qualifiedName?.asString()) ?: "string"
+        } else {
+            "string"
+        }
         val builder = Schema.builder()
-            .type(primitiveKind(jsonValue?.declaration?.qualifiedName?.asString()) ?: "string")
+            .type(schemaType)
             .enumValues(values)
         (doc?.string("description") ?: docSchema(declaration)?.string("description"))?.let(builder::description)
         return builder.build()
@@ -413,16 +444,38 @@ internal class SchemaFactory(
 
     private fun applyConstraints(
         schema: Schema,
+        location: String,
         sources: List<KSAnnotated>,
         doc: KSAnnotation?,
     ): Schema {
-        val next = applyDoc(schema, doc)
+        val next = applyDoc(schema, location, doc)
         if (sources.isEmpty()) return next
         val builder = next.toBuilder()
         val types = next.types()
         var minLength = next.minLength()
         var minItems = next.minItems()
         var minProperties = next.minProperties()
+        var minimum = next.minimum()
+        var maximum = next.maximum()
+        var exclusiveMinimum = next.exclusiveMinimum()
+        var exclusiveMaximum = next.exclusiveMaximum()
+
+        fun tightenMin(bound: BigDecimal) {
+            minimum = minimum?.let { maxOf(it, bound) } ?: bound
+        }
+
+        fun tightenMax(bound: BigDecimal) {
+            maximum = maximum?.let { minOf(it, bound) } ?: bound
+        }
+
+        fun tightenExclusiveMin(bound: BigDecimal) {
+            exclusiveMinimum = exclusiveMinimum?.let { maxOf(it, bound) } ?: bound
+        }
+
+        fun tightenExclusiveMax(bound: BigDecimal) {
+            exclusiveMaximum = exclusiveMaximum?.let { minOf(it, bound) } ?: bound
+        }
+
         sources.firstNotNullOfOrNull { it.annotationAny(Names.SIZE_ANNOTATIONS) }?.let { size ->
             val min = size.int("min")?.takeIf { it > 0 }
             val max = size.int("max")?.takeIf { it < Int.MAX_VALUE }
@@ -451,26 +504,26 @@ internal class SchemaFactory(
         minItems?.let(builder::minItems)
         minProperties?.let(builder::minProperties)
         sources.firstNotNullOfOrNull { it.annotationAny(Names.MIN_ANNOTATIONS)?.long("value") }?.let {
-            builder.minimum(BigDecimal.valueOf(it))
+            tightenMin(BigDecimal.valueOf(it))
         }
         sources.firstNotNullOfOrNull { it.annotationAny(Names.MAX_ANNOTATIONS)?.long("value") }?.let {
-            builder.maximum(BigDecimal.valueOf(it))
+            tightenMax(BigDecimal.valueOf(it))
         }
         sources.firstNotNullOfOrNull { it.annotationAny(Names.DECIMAL_MIN_ANNOTATIONS) }?.let { annotation ->
-            annotation.string("value")?.let { value ->
+            annotation.string("value")?.let(::parseDecimal)?.let { bound ->
                 if (annotation.bool("inclusive") == false) {
-                    builder.exclusiveMinimum(BigDecimal(value))
+                    tightenExclusiveMin(bound)
                 } else {
-                    builder.minimum(BigDecimal(value))
+                    tightenMin(bound)
                 }
             }
         }
         sources.firstNotNullOfOrNull { it.annotationAny(Names.DECIMAL_MAX_ANNOTATIONS) }?.let { annotation ->
-            annotation.string("value")?.let { value ->
+            annotation.string("value")?.let(::parseDecimal)?.let { bound ->
                 if (annotation.bool("inclusive") == false) {
-                    builder.exclusiveMaximum(BigDecimal(value))
+                    tightenExclusiveMax(bound)
                 } else {
-                    builder.maximum(BigDecimal(value))
+                    tightenMax(bound)
                 }
             }
         }
@@ -482,29 +535,34 @@ internal class SchemaFactory(
         }
         if (sources.any { it.hasAny(Names.POSITIVE_ANNOTATIONS) }) {
             if ("integer" in types) {
-                builder.minimum(BigDecimal.ONE)
+                tightenMin(BigDecimal.ONE)
             } else {
-                builder.exclusiveMinimum(BigDecimal.ZERO)
+                tightenExclusiveMin(BigDecimal.ZERO)
             }
         }
         if (sources.any { it.hasAny(Names.POSITIVE_OR_ZERO_ANNOTATIONS) }) {
-            builder.minimum(BigDecimal.ZERO)
+            tightenMin(BigDecimal.ZERO)
         }
         if (sources.any { it.hasAny(Names.NEGATIVE_ANNOTATIONS) }) {
             if ("integer" in types) {
-                builder.maximum(BigDecimal.valueOf(-1))
+                tightenMax(BigDecimal.valueOf(-1))
             } else {
-                builder.exclusiveMaximum(BigDecimal.ZERO)
+                tightenExclusiveMax(BigDecimal.ZERO)
             }
         }
         if (sources.any { it.hasAny(Names.NEGATIVE_OR_ZERO_ANNOTATIONS) }) {
-            builder.maximum(BigDecimal.ZERO)
+            tightenMax(BigDecimal.ZERO)
         }
+        minimum?.let(builder::minimum)
+        maximum?.let(builder::maximum)
+        exclusiveMinimum?.let(builder::exclusiveMinimum)
+        exclusiveMaximum?.let(builder::exclusiveMaximum)
         return builder.build()
     }
 
     private fun applyDoc(
         schema: Schema,
+        location: String,
         doc: KSAnnotation?,
     ): Schema {
         doc ?: return schema
@@ -516,14 +574,26 @@ internal class SchemaFactory(
         doc.string("defaultValue")?.let(builder::defaultValue)
         doc.int("minLength")?.takeIf { it > 0 }?.let(builder::minLength)
         doc.int("maxLength")?.takeIf { it > 0 && it < Int.MAX_VALUE }?.let(builder::maxLength)
-        doc.string("minimum")?.let { builder.minimum(BigDecimal(it)) }
-        doc.string("maximum")?.let { builder.maximum(BigDecimal(it)) }
-        doc.double("multipleOf")?.takeIf { it > 0 }?.let { builder.multipleOf(BigDecimal.valueOf(it)) }
+        doc.string("minimum")?.let { raw ->
+            parseDecimal(raw)?.let(builder::minimum)
+                ?: diagnostics.error("RISS-SCHEMA", location, "@Schema minimum '$raw' is not a valid decimal number", doc)
+        }
+        doc.string("maximum")?.let { raw ->
+            parseDecimal(raw)?.let(builder::maximum)
+                ?: diagnostics.error("RISS-SCHEMA", location, "@Schema maximum '$raw' is not a valid decimal number", doc)
+        }
+        doc.double("multipleOf")?.takeIf { it.isFinite() && it > 0 }?.let { builder.multipleOf(BigDecimal.valueOf(it)) }
         val allowable = doc.strings("allowableValues")
         if (allowable.isNotEmpty()) {
             builder.enumValues(allowable)
         }
         return builder.build()
+    }
+
+    private fun parseDecimal(value: String): BigDecimal? = try {
+        BigDecimal(value)
+    } catch (_: NumberFormatException) {
+        null
     }
 
     private fun primitive(qualified: String): Schema? {
@@ -617,14 +687,14 @@ internal class SchemaFactory(
         classifierIn(type, COLLECTION_TYPES) ||
             type.declaration.simpleName.asString().endsWith("Array") && type.arguments.isNotEmpty()
 
-    private fun asMap(type: KSType): MapArgs? {
+    private fun asMap(type: KSType, bindings: Bindings, location: String): MapArgs? {
         if (!classifierIn(type, MAP_TYPES)) return null
-        val key = typeArgument(type, 0)
+        val key = typeArgument(type, 0)?.let { unwrapBound(BoundType(it, bindings)).type }
         val keyName = key?.declaration?.qualifiedName?.asString()
         if (key != null && keyName != "kotlin.String" && keyName != "java.lang.String" && key.declaration !is KSTypeParameter) {
             diagnostics.error(
                 "RISS-TYPE",
-                null,
+                location,
                 "${type.declaration.qualifiedName?.asString()} keys must be String",
                 type.declaration,
             )
@@ -664,6 +734,11 @@ internal class SchemaFactory(
                 return property.type.resolve()
             }
         }
+        declaration.primaryConstructor?.parameters?.forEach { parameter ->
+            if (hasJsonValue(parameter)) {
+                return parameter.type.resolve()
+            }
+        }
         declaration.declarations.filterIsInstance<KSFunctionDeclaration>().forEach { function ->
             if (has(function, Names.JSON_VALUE)) {
                 return function.returnType?.resolve()
@@ -672,25 +747,44 @@ internal class SchemaFactory(
         return null
     }
 
-    private fun jsonValuePropertyName(declaration: KSClassDeclaration): String? =
+    private fun jsonValuePropertyName(declaration: KSClassDeclaration): String? {
         declaration.getDeclaredProperties()
             .firstOrNull { hasJsonValue(it) || it.getter?.let(::hasJsonValue) == true }
             ?.simpleName
             ?.asString()
-            ?: declaration.primaryConstructor
-                ?.parameters
-                ?.firstOrNull(::hasJsonValue)
-                ?.name
-                ?.asString()
+            ?.let { return it }
+        declaration.primaryConstructor
+            ?.parameters
+            ?.firstOrNull(::hasJsonValue)
+            ?.name
+            ?.asString()
+            ?.let { return it }
+        val fn = declaration.declarations
+            .filterIsInstance<KSFunctionDeclaration>()
+            .firstOrNull { has(it, Names.JSON_VALUE) && it.parameters.isEmpty() }
+            ?: return null
+        val paramNames = declaration.primaryConstructor
+            ?.parameters
+            ?.mapNotNull { it.name?.asString() }
+            ?.toSet()
+            .orEmpty()
+        val fnName = fn.simpleName.asString()
+        if (fnName in paramNames) return fnName
+        if (fnName.startsWith("get") && fnName.length > 3 && fnName[3].isUpperCase()) {
+            val prop = fnName[3].lowercaseChar() + fnName.substring(4)
+            if (prop in paramNames) return prop
+        }
+        return null
+    }
 
     private fun hasJsonValue(annotated: KSAnnotated): Boolean = has(annotated, Names.JSON_VALUE)
 
-    private fun componentName(declaration: KSClassDeclaration, type: KSType, bindings: Bindings): String {
-        val identity = declaration.qualified() + specializationKey(declaration, type, bindings)
+    private fun componentName(declaration: KSClassDeclaration, bindings: Bindings): String {
+        val identity = declaration.qualified() + specializationKey(declaration, bindings)
         names[identity]?.let { return it }
         val docName = docSchema(declaration)?.string("name")
         val base = docName ?: declaration.simpleName.asString()
-        val specialized = specialize(base, declaration, type, bindings)
+        val specialized = specialize(base, declaration, bindings)
         val chosen = uniqueName(specialized)
         names[identity] = chosen
         usedNames += chosen
@@ -700,42 +794,57 @@ internal class SchemaFactory(
     private fun specialize(
         base: String,
         declaration: KSClassDeclaration,
-        type: KSType,
         bindings: Bindings,
     ): String {
         if (declaration.typeParameters.isEmpty()) return base
-        val args = declaration.typeParameters.mapIndexed { index, parameter ->
-            val bound = typeArgument(type, index)?.let(bindings::resolve) ?: bindings.get(parameter.name.asString())
-            typeArgName(bound, bindings)
+        val args = declaration.typeParameters.map { parameter ->
+            typeArgName(bindings.get(parameter.name.asString()))
         }
         return if (args.all { it == "Any" }) base else base + args.joinToString("") { "_$it" }
     }
 
     private fun specializationKey(
         declaration: KSClassDeclaration,
-        type: KSType,
         bindings: Bindings,
     ): String {
         if (declaration.typeParameters.isEmpty()) return ""
-        return declaration.typeParameters.mapIndexed { index, parameter ->
-            val bound = typeArgument(type, index)?.let(bindings::resolve) ?: bindings.get(parameter.name.asString())
-            typeArgName(bound, bindings)
+        return declaration.typeParameters.map { parameter ->
+            typeArgKey(bindings.get(parameter.name.asString()))
         }.joinToString(",", prefix = "<", postfix = ">")
     }
 
-    private fun typeArgName(type: KSType?, bindings: Bindings): String {
-        if (type == null || type.declaration is KSTypeParameter) return "Any"
+    private fun typeArgName(bound: BoundType?): String {
+        val resolved = bound?.let { unwrapBound(it) } ?: return "Any"
+        val type = resolved.type
+        if (type.declaration is KSTypeParameter) return "Any"
         val qualified = type.declaration.qualifiedName?.asString()
         if (qualified in ANY_TYPES || qualified in JSON_TREES) return "Any"
         val simple = type.declaration.simpleName.asString()
-        val args = type.arguments.mapNotNull { argument ->
+        val args = type.arguments.map { argument ->
             if (argument.variance == Variance.STAR || argument.type == null) {
                 "Any"
             } else {
-                typeArgName(bindings.resolve(argument.type!!.resolve()), bindings)
+                typeArgName(resolved.bindings.resolveBound(argument.type!!.resolve()))
             }
         }
         return if (args.isEmpty()) simple else simple + args.joinToString("") { "_$it" }
+    }
+
+    private fun typeArgKey(bound: BoundType?): String {
+        val resolved = bound?.let { unwrapBound(it) } ?: return "*"
+        val type = resolved.type
+        if (type.declaration is KSTypeParameter) return "*"
+        val qualified = type.declaration.qualifiedName?.asString() ?: type.declaration.simpleName.asString()
+        val nullMarker = if (type.nullability == Nullability.NULLABLE) "?" else ""
+        if (qualified in ANY_TYPES || qualified in JSON_TREES) return "Any$nullMarker"
+        val args = type.arguments.map { argument ->
+            if (argument.variance == Variance.STAR || argument.type == null) {
+                "*"
+            } else {
+                typeArgKey(resolved.bindings.resolveBound(argument.type!!.resolve()))
+            }
+        }
+        return if (args.isEmpty()) "$qualified$nullMarker" else "$qualified<${args.joinToString(",")}>$nullMarker"
     }
 
     private fun uniqueName(preferred: String): String {
@@ -762,34 +871,47 @@ internal class SchemaFactory(
 
     private fun componentRef(name: String): String = "#/schemas/$name"
 
+    internal data class BoundType(
+        val type: KSType,
+        val bindings: Bindings,
+    )
+
     internal class Bindings(
-        private val map: Map<String, KSType>,
+        private val map: Map<String, BoundType>,
     ) {
-        fun resolve(type: KSType): KSType {
+        fun resolveBound(type: KSType): BoundType {
             val declaration = type.declaration
             if (declaration is KSTypeParameter) {
-                val bound = map[declaration.name.asString()] ?: return type
-                return if (type.isMarkedNullable) bound.makeNullable() else bound
+                val bound = map[declaration.name.asString()] ?: return BoundType(type, this)
+                val resolvedType = if (type.isMarkedNullable) bound.type.makeNullable() else bound.type
+                return BoundType(resolvedType, bound.bindings)
             }
-            return type
+            return BoundType(type, this)
         }
 
-        fun get(name: String): KSType? = map[name]
+        fun get(name: String): BoundType? = map[name]
 
         fun enter(declaration: KSClassDeclaration, type: KSType): Bindings {
             if (declaration.typeParameters.isEmpty()) return this
-            val next = LinkedHashMap(map)
-            declaration.typeParameters.forEachIndexed { index, parameter ->
+            return enter(declaration.typeParameters, type, preserveOuter = Modifier.INNER in declaration.modifiers)
+        }
+
+        fun enter(
+            typeParameters: List<KSTypeParameter>,
+            type: KSType,
+            preserveOuter: Boolean = false,
+        ): Bindings {
+            if (typeParameters.isEmpty()) return if (preserveOuter) this else EMPTY
+            val next = if (preserveOuter) LinkedHashMap(map) else LinkedHashMap()
+            typeParameters.forEachIndexed { index, parameter ->
                 val argument = type.arguments.getOrNull(index)
                 val argumentType = argument?.type?.resolve()
-                val resolved = when {
+                val bound = when {
                     argument == null || argument.variance == Variance.STAR || argumentType == null -> null
-                    argumentType.declaration is KSTypeParameter ->
-                        map[(argumentType.declaration as KSTypeParameter).name.asString()]
-                    else -> argumentType
+                    else -> resolveBound(argumentType)
                 }
-                if (resolved != null && resolved.declaration !is KSTypeParameter) {
-                    next[parameter.name.asString()] = resolved
+                if (bound != null && bound.type.declaration !is KSTypeParameter) {
+                    next[parameter.name.asString()] = bound
                 } else {
                     next.remove(parameter.name.asString())
                 }

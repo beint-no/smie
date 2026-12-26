@@ -109,7 +109,10 @@ internal abstract class ContractFields {
             "maxItems" to schema.maxItems(),
             "minProperties" to schema.minProperties(),
             "maxProperties" to schema.maxProperties(),
-            "enum" to schema.enumValues().ifEmpty { null }?.let { values -> if ("null" in types) values + null else values },
+            "enum" to schema.enumValues().ifEmpty { null }?.let { values ->
+                val typed = values.map { literal(it, types) }
+                if ("null" in types) typed + null else typed
+            },
             "default" to literal(schema.defaultValue(), types),
             "example" to literal(schema.example(), types),
             "items" to schema.items()?.let(::schema),
@@ -150,7 +153,7 @@ internal abstract class ContractFields {
         return map
     }
 
-    private val NUMBER = Regex("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?")
+    private val NUMBER = Regex("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 }
 
 internal object CompactJsonWriter {

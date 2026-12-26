@@ -509,13 +509,39 @@ internal class ValidationCompiler(
     private fun annotationSources(property: KSPropertyDeclaration, ctorParams: Map<String, KSValueParameter>): List<KSAnnotated> =
         listOfNotNull(property, property.backingField, property.getter, ctorParams[property.simpleName.asString()], property.type)
 
-    private fun valueArgument(type: KSType, container: ContainerKind): KSTypeArgument? = when (container) {
-        ContainerKind.ITERABLE, ContainerKind.ARRAY -> type.arguments.firstOrNull()
-        ContainerKind.MAP -> type.arguments.getOrNull(1)
+    private fun valueArgument(type: KSType, container: ContainerKind): KSTypeArgument? {
+        var current = type
+        var paramArgs = emptyMap<String, KSTypeArgument>()
+        val seen = mutableSetOf<String>()
+        while (current.declaration is KSTypeAlias) {
+            val alias = current.declaration as KSTypeAlias
+            val name = alias.qualifiedName?.asString() ?: break
+            if (!seen.add(name)) break
+            val nextArgs = LinkedHashMap<String, KSTypeArgument>()
+            alias.typeParameters.forEachIndexed { index, parameter ->
+                val rawArg = current.arguments.getOrNull(index) ?: return@forEachIndexed
+                val resolvedParam = rawArg.type?.resolve()?.declaration as? KSTypeParameter
+                nextArgs[parameter.name.asString()] = if (resolvedParam != null) {
+                    paramArgs[resolvedParam.name.asString()] ?: rawArg
+                } else {
+                    rawArg
+                }
+            }
+            val resolved = alias.type.resolve()
+            if (resolved.isError) break
+            paramArgs = nextArgs
+            current = resolved
+        }
+        val rawArg = when (container) {
+            ContainerKind.ITERABLE, ContainerKind.ARRAY -> current.arguments.firstOrNull()
+            ContainerKind.MAP -> current.arguments.getOrNull(1)
+        } ?: return null
+        val param = rawArg.type?.resolve()?.declaration as? KSTypeParameter
+        return if (param != null) paramArgs[param.name.asString()] ?: rawArg else rawArg
     }
 
     private fun containerValueType(type: KSType, container: ContainerKind): KSType? =
-        valueArgument(unwrapAlias(type), container)?.type?.resolve()?.takeUnless { it.isError }
+        valueArgument(type, container)?.type?.resolve()?.takeUnless { it.isError }
 
     private fun recordExternalIfConstrained(type: KSType, requiredExternalTypes: MutableSet<String>) {
         val decl = unwrapAlias(type).declaration as? KSClassDeclaration ?: return
@@ -923,16 +949,17 @@ internal class ValidationCompiler(
             return if (bound != null && !bound.isError) jvmClassLiteral(bound) else "Any::class.java"
         }
         val qn = decl.qualifiedName?.asString() ?: return "Any::class.java"
-        val nullable = type.nullability == Nullability.NULLABLE
+        // Java boxed parameters (Integer, Long, ...) resolve to Kotlin types with PLATFORM nullability.
+        val boxed = type.nullability != Nullability.NOT_NULL
         return when (qn) {
-            "kotlin.Int" -> if (nullable) "Int::class.javaObjectType" else "Int::class.javaPrimitiveType!!"
-            "kotlin.Long" -> if (nullable) "Long::class.javaObjectType" else "Long::class.javaPrimitiveType!!"
-            "kotlin.Short" -> if (nullable) "Short::class.javaObjectType" else "Short::class.javaPrimitiveType!!"
-            "kotlin.Byte" -> if (nullable) "Byte::class.javaObjectType" else "Byte::class.javaPrimitiveType!!"
-            "kotlin.Double" -> if (nullable) "Double::class.javaObjectType" else "Double::class.javaPrimitiveType!!"
-            "kotlin.Float" -> if (nullable) "Float::class.javaObjectType" else "Float::class.javaPrimitiveType!!"
-            "kotlin.Boolean" -> if (nullable) "Boolean::class.javaObjectType" else "Boolean::class.javaPrimitiveType!!"
-            "kotlin.Char" -> if (nullable) "Char::class.javaObjectType" else "Char::class.javaPrimitiveType!!"
+            "kotlin.Int" -> if (boxed) "Int::class.javaObjectType" else "Int::class.javaPrimitiveType!!"
+            "kotlin.Long" -> if (boxed) "Long::class.javaObjectType" else "Long::class.javaPrimitiveType!!"
+            "kotlin.Short" -> if (boxed) "Short::class.javaObjectType" else "Short::class.javaPrimitiveType!!"
+            "kotlin.Byte" -> if (boxed) "Byte::class.javaObjectType" else "Byte::class.javaPrimitiveType!!"
+            "kotlin.Double" -> if (boxed) "Double::class.javaObjectType" else "Double::class.javaPrimitiveType!!"
+            "kotlin.Float" -> if (boxed) "Float::class.javaObjectType" else "Float::class.javaPrimitiveType!!"
+            "kotlin.Boolean" -> if (boxed) "Boolean::class.javaObjectType" else "Boolean::class.javaPrimitiveType!!"
+            "kotlin.Char" -> if (boxed) "Char::class.javaObjectType" else "Char::class.javaPrimitiveType!!"
             "kotlin.String" -> "String::class.java"
             "kotlin.Any" -> "Any::class.java"
             "kotlin.collections.List", "kotlin.collections.MutableList" -> "List::class.java"
@@ -940,18 +967,7 @@ internal class ValidationCompiler(
             "kotlin.collections.Collection", "kotlin.collections.MutableCollection" -> "Collection::class.java"
             "kotlin.collections.Iterable", "kotlin.collections.MutableIterable" -> "Iterable::class.java"
             "kotlin.collections.Map", "kotlin.collections.MutableMap" -> "Map::class.java"
-            "kotlin.Array" -> {
-                val arg = type.arguments.firstOrNull()?.type?.resolve()
-                val elemQn = arg?.declaration?.qualifiedName?.asString() ?: "Any"
-                val kotlinElem = when (elemQn) {
-                    "kotlin.String" -> "String"
-                    "kotlin.Int" -> "Int"
-                    "kotlin.Long" -> "Long"
-                    "kotlin.Any" -> "Any"
-                    else -> elemQn
-                }
-                "Array<$kotlinElem>::class.java"
-            }
+            "kotlin.Array" -> "Array<${kotlinArrayElementType(type.arguments.firstOrNull()?.type?.resolve())}>::class.java"
             "kotlin.ByteArray" -> "ByteArray::class.java"
             "kotlin.ShortArray" -> "ShortArray::class.java"
             "kotlin.IntArray" -> "IntArray::class.java"
@@ -961,6 +977,47 @@ internal class ValidationCompiler(
             "kotlin.BooleanArray" -> "BooleanArray::class.java"
             "kotlin.CharArray" -> "CharArray::class.java"
             else -> "$qn::class.java"
+        }
+    }
+
+    private fun kotlinArrayElementType(rawType: KSType?): String {
+        if (rawType == null || rawType.isError) return "Any"
+        val type = unwrapAlias(rawType)
+        val decl = type.declaration
+        if (decl is KSTypeParameter) {
+            val bound = decl.bounds.firstOrNull()?.resolve()
+            return if (bound != null && !bound.isError) kotlinArrayElementType(bound) else "Any"
+        }
+        val qn = decl.qualifiedName?.asString() ?: return "Any"
+        return when (qn) {
+            "kotlin.String" -> "String"
+            "kotlin.Int" -> "Int"
+            "kotlin.Long" -> "Long"
+            "kotlin.Short" -> "Short"
+            "kotlin.Byte" -> "Byte"
+            "kotlin.Double" -> "Double"
+            "kotlin.Float" -> "Float"
+            "kotlin.Boolean" -> "Boolean"
+            "kotlin.Char" -> "Char"
+            "kotlin.Any" -> "Any"
+            "kotlin.collections.List", "kotlin.collections.MutableList" -> "List<*>"
+            "kotlin.collections.Set", "kotlin.collections.MutableSet" -> "Set<*>"
+            "kotlin.collections.Collection", "kotlin.collections.MutableCollection" -> "Collection<*>"
+            "kotlin.collections.Iterable", "kotlin.collections.MutableIterable" -> "Iterable<*>"
+            "kotlin.collections.Map", "kotlin.collections.MutableMap" -> "Map<*, *>"
+            "kotlin.Array" -> "Array<${kotlinArrayElementType(type.arguments.firstOrNull()?.type?.resolve())}>"
+            "kotlin.ByteArray" -> "ByteArray"
+            "kotlin.ShortArray" -> "ShortArray"
+            "kotlin.IntArray" -> "IntArray"
+            "kotlin.LongArray" -> "LongArray"
+            "kotlin.FloatArray" -> "FloatArray"
+            "kotlin.DoubleArray" -> "DoubleArray"
+            "kotlin.BooleanArray" -> "BooleanArray"
+            "kotlin.CharArray" -> "CharArray"
+            else -> {
+                val typeParams = (decl as? KSClassDeclaration)?.typeParameters?.size ?: 0
+                if (typeParams > 0) "$qn<${List(typeParams) { "*" }.joinToString(", ")}>" else qn
+            }
         }
     }
 
