@@ -165,4 +165,81 @@ class MessageGeneratorTest {
         assertContains(manifest, "template\tYWNjb3VudC50aXRsZQ")
         assertFalse(manifest.contains("template\tYWNjb3VudC5ncmVldGluZw"))
     }
+
+    @Test
+    fun `object method names and java lang type namespaces compile cleanly`() {
+        Files.createDirectories(directory.resolve("en"))
+        Files.writeString(
+            directory.resolve("en/status.yaml"),
+            """
+            wait: Please wait
+            notify: You have an update
+            clone: Duplicate item
+            finalize: Complete order
+            to-string: Plain text
+            hash-code: Checksum
+            get-class: Kind
+            notify-all: Broadcast
+            """.trimIndent() + "\n",
+        )
+        Files.writeString(
+            directory.resolve("en/timer.yaml"),
+            """
+            wait:
+              _plural: seconds
+              one: Wait one second
+              other: "Wait {seconds} seconds"
+            """.trimIndent() + "\n",
+        )
+        Files.writeString(directory.resolve("en/string.yaml"), "empty: None\n")
+        Files.writeString(directory.resolve("en/illegal-argument-exception.yaml"), "title: Invalid input\n")
+
+        val catalog = MessageCatalog.load(directory, "en", listOf("en"))
+        val generator = MessageGenerator(catalog)
+        val generated = generator.generate("example", "Messages")
+        val source = directory.resolve("Messages.java")
+        Files.writeString(source, generated)
+        val classes = Files.createDirectory(directory.resolve("collision-classes"))
+        val compiler = ToolProvider.getSystemJavaCompiler()
+        val diagnostics = StringWriter()
+        compiler.getStandardFileManager(null, null, null).use { files ->
+            val runtime = Path.of(CompiledMessage::class.java.protectionDomain.codeSource.location.toURI())
+            assertTrue(
+                compiler.getTask(
+                    diagnostics,
+                    files,
+                    null,
+                    listOf("-Xlint:all", "-Werror", "-classpath", runtime.toString(), "-d", classes.toString()),
+                    null,
+                    files.getJavaFileObjects(source),
+                ).call(),
+                diagnostics.toString(),
+            )
+        }
+
+        val manifest = generator.usageManifest("example", "Messages", "test:catalog", enforceUnused = true)
+        assertContains(manifest, "\texample/Messages\$Status\twait_\t")
+        assertContains(manifest, "\texample/Messages\$Timer\twait_\t")
+        assertContains(manifest, "\texample/Messages\$String_\tempty\t")
+        assertContains(manifest, "\texample/Messages\$IllegalArgumentException_\ttitle\t")
+
+        URLClassLoader(arrayOf(classes.toUri().toURL()), javaClass.classLoader).use { loader ->
+            val messages = loader.loadClass("example.Messages")
+            val status = loader.loadClass("example.Messages\$Status")
+            val timer = loader.loadClass("example.Messages\$Timer")
+            val stringGroup = loader.loadClass("example.Messages\$String_")
+            val waitMessage = status.getMethod("wait_").invoke(null) as CompiledMessage
+            assertEquals("Please wait", waitMessage.resolve(Locale.ENGLISH))
+            val waitRef = status.getField("wait_Reference").get(null)
+            assertEquals(
+                "Please wait",
+                messages.getMethod("resolveReference", String::class.java, Locale::class.java)
+                    .invoke(null, waitRef, Locale.ENGLISH),
+            )
+            val pluralWait = timer.getMethod("wait_", Long::class.javaPrimitiveType).invoke(null, 3L) as CompiledMessage
+            assertEquals("Wait 3 seconds", pluralWait.resolve(Locale.ENGLISH))
+            val emptyMessage = stringGroup.getMethod("empty").invoke(null) as CompiledMessage
+            assertEquals("None", emptyMessage.resolve(Locale.ENGLISH))
+        }
+    }
 }

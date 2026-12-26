@@ -69,6 +69,7 @@ internal object Expressions {
                 }
                 else -> error("$context: only property paths are supported, found '$value'")
             }
+            require(position < body.length) { "$context: invalid expression '$value'" }
         }
         return PathExpression(segments)
     }
@@ -149,19 +150,25 @@ internal object Expressions {
         if (value.isBlank()) return emptyList()
         val result = mutableListOf<String>()
         var depth = 0
+        var inQuote = false
         var start = 0
         value.forEachIndexed { index, character ->
-            when (character) {
-                '{' -> depth++
-                '}' -> depth--
-                ',' -> if (depth == 0) {
-                    result.add(value.substring(start, index).trim())
-                    start = index + 1
+            if (inQuote) {
+                if (character == '\'') inQuote = false
+            } else {
+                when (character) {
+                    '\'' -> inQuote = true
+                    '{' -> depth++
+                    '}' -> depth--
+                    ',' -> if (depth == 0) {
+                        result.add(value.substring(start, index).trim())
+                        start = index + 1
+                    }
                 }
             }
             require(depth >= 0) { "$context: invalid message arguments" }
         }
-        require(depth == 0) { "$context: invalid message arguments" }
+        require(!inQuote && depth == 0) { "$context: invalid message arguments" }
         result.add(value.substring(start).trim())
         return result
     }

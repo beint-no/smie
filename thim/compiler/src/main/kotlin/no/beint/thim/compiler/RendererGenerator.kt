@@ -283,6 +283,13 @@ internal class RendererGenerator(
         requireDiagnostic(unsupported.isEmpty(), "THIM-ATTRIBUTE-UNSUPPORTED", element.location) {
             "<${element.name}> has unsupported attributes $unsupported"
         }
+        attributes.forEach { (name, value) ->
+            if (name.startsWith("th:")) {
+                requireDiagnostic(value != null, "THIM-ATTRIBUTE-EXPRESSION", attributeLocation(element, name)) {
+                    "$name requires a value"
+                }
+            }
+        }
         requireDiagnostic(
             !(attributes.containsKey("th:if") && attributes.containsKey("th:unless")),
             "THIM-CONDITION-CONFLICT",

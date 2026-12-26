@@ -71,7 +71,8 @@ internal class DocumentChecker(private val warn: (String) -> Unit) {
     }
 
     private fun generatedFieldId(element: ElementNode, expression: String): String? {
-        val fieldName = expression.trim().removePrefix("*{").removeSuffix("}")
+        val fieldName = expression.trim().removePrefix("*{").removeSuffix("}").trim()
+        if (fieldName.isEmpty()) return null
         val radio = element.name == "input" && element.attributes["type"]?.trim()?.lowercase() == "radio"
         return if (radio) element.attributes["value"]?.let { "$fieldName.$it" } else fieldName
     }

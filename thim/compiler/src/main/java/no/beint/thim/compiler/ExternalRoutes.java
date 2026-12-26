@@ -83,7 +83,8 @@ final class ExternalRoutes {
         lines.add(THIM_HEADER);
         lines.addAll(rows);
         var out = Paths.get(outputPath);
-        Files.createDirectories(out.getParent());
+        var parent = out.getParent();
+        if (parent != null) Files.createDirectories(parent);
         Files.write(out, lines, StandardCharsets.UTF_8);
     }
 

@@ -46,6 +46,33 @@ class DocumentCheckerTest {
         assertTrue(problems.any { it.contains("THIM-REFERENCE-UNKNOWN") && it.contains("for=") }, problems.toString())
     }
 
+    @Test
+    fun `th field with inner whitespace matches label for and detects duplicate ids`() {
+        val valid = check(
+            """
+            <html><body>
+            <form th:object="${'$'}{form}">
+              <label for="email">Email</label>
+              <input th:field="*{ email }">
+            </form>
+            </body></html>
+            """.trimIndent(),
+        )
+        assertTrue(valid.isEmpty(), valid.toString())
+
+        val duplicate = check(
+            """
+            <html><body>
+            <div id="email"></div>
+            <form th:object="${'$'}{form}">
+              <input th:field="*{ email }">
+            </form>
+            </body></html>
+            """.trimIndent(),
+        )
+        assertTrue(duplicate.any { it.contains("THIM-ID-DUPLICATE") }, duplicate.toString())
+    }
+
     private fun check(source: String): List<String> {
         val checker = DocumentChecker {}
         checker.check(TemplateParser("page", source).parse())

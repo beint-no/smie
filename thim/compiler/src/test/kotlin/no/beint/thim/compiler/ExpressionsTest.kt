@@ -54,4 +54,40 @@ class ExpressionsTest {
 
         assertTrue(problem.message.orEmpty().contains("duplicate message argument 'version'"))
     }
+
+    @Test
+    fun `trailing dot and safe navigation operators are rejected`() {
+        for (expression in listOf("\${user.}", "\${user?.}", "\${user.address.}")) {
+            assertFailsWith<IllegalArgumentException>(expression) {
+                Expressions.path(expression, "test")
+            }
+        }
+        for (expression in listOf("*{email.}", "*{email?.}")) {
+            assertFailsWith<IllegalArgumentException>(expression) {
+                Expressions.selection(expression, "test")
+            }
+        }
+    }
+
+    @Test
+    fun `url literals may contain commas and braces`() {
+        val sorted = Expressions.url("@{/orders(sort='createdAt,desc', page=2)}", "test")
+        assertEquals("/orders", sorted.path)
+        assertEquals(
+            listOf(
+                UrlParameter("sort", UrlLiteral("createdAt,desc")),
+                UrlParameter("page", UrlLiteral("2")),
+            ),
+            sorted.parameters,
+        )
+
+        val braces = Expressions.url("@{/search(q='{hello}', mode='a}b')}", "test")
+        assertEquals(
+            listOf(
+                UrlParameter("q", UrlLiteral("{hello}")),
+                UrlParameter("mode", UrlLiteral("a}b")),
+            ),
+            braces.parameters,
+        )
+    }
 }
