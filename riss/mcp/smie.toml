@@ -1,0 +1,9 @@
+main = "no.beint.riss.mcp.Main"
+
+[publish]
+name = "Riss MCP"
+description = "Independent JDK-only AgentsAPI-to-MCP compiler and tools server."
+
+[[test_runs]]
+name = "mcp"
+main = "no.beint.riss.mcp.McpTest"

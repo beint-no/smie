@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentsAPI 1",
+  "type": "object",
+  "required": ["agentsapi", "title"],
+  "properties": {
+    "agentsapi": { "const": 1 },
+    "title": { "$ref": "#/$defs/text" },
+    "version": { "type": "string", "description": "Service version, independent of the contract format." },
+    "description": { "type": "string" },
+    "guide": { "type": "string" },
+    "ui": { "$ref": "#/$defs/link" },
+    "mcp": { "$ref": "#/$defs/link" },
+    "servers": { "type": "array", "items": { "type": "object", "required": ["url"], "properties": {
+      "url": { "$ref": "#/$defs/link" }, "description": { "type": "string" }
+    }}},
+    "auth": { "$ref": "#/$defs/auth" },
+    "schemes": { "type": "object", "additionalProperties": { "type": "object", "required": ["type"], "properties": {
+      "type": { "$ref": "#/$defs/text" }, "scheme": { "type": "string" }, "bearerFormat": { "type": "string" },
+      "name": { "type": "string" }, "in": { "type": "string" }, "description": { "type": "string" }
+    }}},
+    "headers": { "$ref": "#/$defs/parameters" },
+    "responses": { "$ref": "#/$defs/responses" }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/directory" },
+    { "$ref": "#/$defs/overview" },
+    { "$ref": "#/$defs/catalog" }
+  ],
+  "$defs": {
+    "text": { "type": "string", "pattern": "\\S" },
+    "list": { "type": "array", "items": { "$ref": "#/$defs/text" } },
+    "link": { "type": "string", "minLength": 1, "format": "uri-reference" },
+    "count": { "type": "integer", "minimum": 0 },
+    "scope": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
+    "groups": { "type": "object", "propertyNames": { "$ref": "#/$defs/scope" }, "additionalProperties": { "$ref": "#/$defs/list" } },
+    "directory": {
+      "required": ["apis"],
+      "properties": { "apis": { "type": "object", "additionalProperties": {
+        "type": "object", "required": ["title", "get"],
+        "properties": {
+          "title": { "$ref": "#/$defs/text" }, "description": { "type": "string" }, "paths": { "type": "string" },
+          "get": { "$ref": "#/$defs/link" }, "ui": { "$ref": "#/$defs/link" },
+          "catalog": { "$ref": "#/$defs/link" }, "mcp": { "$ref": "#/$defs/link" },
+          "operations": { "$ref": "#/$defs/count" }, "topics": { "$ref": "#/$defs/groups" }
+        }
+      }}}
+    },
+    "overview": {
+      "required": ["operations", "topics", "get"],
+      "properties": {
+        "operations": { "$ref": "#/$defs/count" },
+        "topics": { "$ref": "#/$defs/groups" },
+        "get": {
+          "type": "object", "required": ["topics", "search", "operation", "schema"],
+          "properties": {
+            "topics": { "$ref": "#/$defs/link" }, "search": { "$ref": "#/$defs/text" },
+            "operation": { "$ref": "#/$defs/text" }, "schema": { "$ref": "#/$defs/text" }
+          }
+        }
+      }
+    },
+    "catalog": {
+      "required": ["operations", "topics", "schemas"],
+      "properties": {
+        "operations": { "type": "object", "additionalProperties": { "$ref": "#/$defs/operation" } },
+        "topics": { "type": "object", "additionalProperties": { "type": "string" } },
+        "schemas": { "type": "object", "additionalProperties": { "$ref": "#/$defs/schema" } }
+      }
+    },
+    "schema": { "$ref": "https://json-schema.org/draft/2020-12/schema", "description": "Resolve #/schemas/ references from this API's catalog root." },
+    "auth": { "type": "array", "items": { "type": "object", "additionalProperties": { "$ref": "#/$defs/list" } } },
+    "parameters": {
+      "type": "object", "additionalProperties": {
+        "type": "object", "required": ["schema"],
+        "properties": {
+          "schema": { "$ref": "#/$defs/schema" }, "description": { "type": "string" },
+          "required": { "type": "boolean" }, "requiredFor": { "$ref": "#/$defs/list" },
+          "scope": { "$ref": "#/$defs/scope" }, "style": { "type": "string" }, "explode": { "type": "boolean" }
+        }
+      }
+    },
+    "content": { "type": "object", "additionalProperties": {
+      "type": "object", "required": ["schema"], "properties": { "schema": { "$ref": "#/$defs/schema" } }
+    }},
+    "responses": { "type": "object", "additionalProperties": {
+      "type": "object", "properties": { "description": { "type": "string" }, "content": { "$ref": "#/$defs/content" } }
+    }},
+    "operation": {
+      "type": "object", "required": ["method", "path"],
+      "properties": {
+        "method": { "$ref": "#/$defs/text" }, "path": { "type": "string", "pattern": "^/" },
+        "title": { "type": "string" }, "description": { "type": "string" }, "deprecated": { "type": "boolean" },
+        "topics": { "$ref": "#/$defs/list" }, "keywords": { "$ref": "#/$defs/list" },
+        "scopes": { "type": "array", "items": { "$ref": "#/$defs/scope" } },
+        "auth": { "$ref": "#/$defs/auth" }, "headers": { "$ref": "#/$defs/list" },
+        "inputs": { "type": "object", "additionalProperties": { "$ref": "#/$defs/parameters" } },
+        "body": { "type": "object", "required": ["content"], "properties": {
+          "required": { "type": "boolean" }, "description": { "type": "string" }, "content": { "$ref": "#/$defs/content" }
+        }},
+        "returns": { "$ref": "#/$defs/responses" }, "sharedResponses": { "$ref": "#/$defs/list" },
+        "preconditions": { "$ref": "#/$defs/list" }, "effects": { "$ref": "#/$defs/list" },
+        "retry": { "$ref": "#/$defs/text" },
+        "outcomes": { "type": "array", "items": {
+          "type": "object", "required": ["condition", "action"],
+          "properties": { "condition": { "$ref": "#/$defs/text" }, "action": { "$ref": "#/$defs/text" } }
+        }}
+      }
+    },
+    "card": { "$ref": "#/$defs/operation", "required": ["id"], "properties": { "id": { "$ref": "#/$defs/text" } } },
+    "search": {
+      "type": "object", "required": ["total", "columns", "rows"],
+      "properties": {
+        "total": { "$ref": "#/$defs/count" }, "columns": { "$ref": "#/$defs/list", "uniqueItems": true },
+        "rows": { "type": "array", "items": { "type": "array" } },
+        "topicDescription": { "type": "string" }, "nextOffset": { "$ref": "#/$defs/count" }
+      }
+    }
+  }
+}

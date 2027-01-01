@@ -1,0 +1,6 @@
+[workspace]
+name = "vev-checks"
+group = "sample"
+version = "1"
+LIBRARY
+modules = ["first", "service", "app"]

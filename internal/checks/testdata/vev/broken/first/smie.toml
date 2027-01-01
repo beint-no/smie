@@ -1,0 +1,4 @@
+[vev]
+enabled = true
+package = "sample.first"
+migrations = "$ROOT/migration"

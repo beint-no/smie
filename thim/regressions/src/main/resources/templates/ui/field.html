@@ -1,0 +1,6 @@
+<div th:component="ui:wrapper"><th:block th:slot="default"></th:block></div>
+<div th:component="ui:email-field" th:props="sample.FieldProps">
+    <label for="email" th:text="${label}"></label>
+    <input type="email" th:field="*{email}">
+    <span class="error" th:errors="*{email}"></span>
+</div>

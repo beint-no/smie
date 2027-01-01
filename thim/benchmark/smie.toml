@@ -1,0 +1,25 @@
+main = "org.openjdk.jmh.Main"
+src_dirs = ["src/main/kotlin", "src/main/java", "src/jmh/java"]
+deps = [":runtime", ":compiler", "org.openjdk.jmh:jmh-core:1.37"]
+annotation_processors = ["org.openjdk.jmh:jmh-generator-annprocess:1.37"]
+
+[ksp]
+processors = [":compiler"]
+inputs = ["src/main/resources/templates", "src/main/resources/i18n"]
+
+[ksp.args]
+"thim.templates" = "$MODULE/src/main/resources/templates"
+"thim.messages" = "$MODULE/src/main/resources/i18n"
+"thim.defaultLocale" = "en"
+"thim.supportedLocales" = "en,nb"
+"thim.package" = "no.beint.thim.benchmark.generated"
+"thim.registry" = "BenchmarkTemplates"
+"thim.generateMessages" = "true"
+"thim.messagesName" = "BenchmarkMessages"
+"thim.generateRoutes" = "false"
+"thim.validateRoutes" = "false"
+"thim.modelPackages" = "no.beint.thim.benchmark.page"
+"thim.strictTemplates" = "true"
+"thim.failOnUnusedMessages" = "true"
+"thim.failOnUnusedFragments" = "true"
+"thim.strictModels" = "true"

@@ -1,0 +1,21 @@
+plugins = ["spring"]
+deps = [
+  ":spring",
+  "org.jetbrains.kotlin:kotlin-reflect",
+  "org.springframework.boot:spring-boot-starter-webmvc:4.2.1",
+]
+
+[ksp]
+processors = [":compiler"]
+inputs = ["src/main/resources/templates", "src/main/resources/i18n"]
+
+[ksp.args]
+"thim.templates" = "$MODULE/src/main/resources/templates"
+"thim.messages" = "$MODULE/src/main/resources/i18n"
+"thim.defaultLocale" = "en"
+"thim.supportedLocales" = "en,nb"
+"thim.package" = "no.beint.thim.example.generated"
+"thim.registry" = "ExampleTemplates"
+"thim.generateRoutes" = "true"
+"thim.generateMessages" = "false"
+"thim.modelPackages" = "no.beint.thim.example.page"

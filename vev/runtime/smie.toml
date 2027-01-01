@@ -1,0 +1,2 @@
+compile_only = ["postgresql"]
+test_runtime_only = ["postgresql"]

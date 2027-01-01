@@ -1,0 +1,13 @@
+main = "org.openjdk.jmh.Main"
+src_dirs = ["src/main/java", "src/jmh/java"]
+resource_dirs = ["../verification/src/main", "../test-fixtures/reai"]
+deps = [
+  ":runtime",
+  ":compiler",
+  ":verification",
+  ":reai-verification",
+  "postgresql",
+  "kotlin-compiler",
+  "org.openjdk.jmh:jmh-core:1.37",
+]
+annotation_processors = ["org.openjdk.jmh:jmh-generator-annprocess:1.37"]
